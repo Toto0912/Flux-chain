@@ -72,7 +72,6 @@ const useH5Mode = () => {
 const ProtectedRoute = ({ children, useSimpleLayout = false, skipLayout = false, adminOnly = false }: { children: React.ReactNode, useSimpleLayout?: boolean, skipLayout?: boolean, adminOnly?: boolean }) => {
   const authenticated = isLoggedIn();
   const isAdmin = tokenIsAdmin();
-  const isH5 = useH5Mode();
   const navigate = useNavigate();
   
   useEffect(() => {
@@ -85,33 +84,26 @@ const ProtectedRoute = ({ children, useSimpleLayout = false, skipLayout = false,
 
   if (!authenticated || (adminOnly && !isAdmin)) {
     return (
-      <div className="flex items-center justify-center min-h-screen bg-white dark:bg-black">
-        <div className="text-lg text-gray-700 dark:text-gray-200"></div>
-      </div>
+      <div className="min-h-screen bg-background" />
     );
   }
 
-  // 如果跳过布局，直接返回子组件
-  if (skipLayout) {
-    return <>{children}</>;
-  }
-
-  // 根据模式和页面类型选择布局
-  let Layout;
-  if (isH5 && useSimpleLayout) {
-    Layout = H5SimpleLayout;
-  } else if (isH5) {
-    Layout = H5Layout;
-  } else {
-    Layout = AdminLayout;
-  }
-  
-  return (
-    <Layout>
-      <Suspense fallback={<RouteLoadingFallback />}>{children}</Suspense>
-    </Layout>
-  );
+  if (skipLayout) return <>{children}</>;
+  return <RouteLayout useSimpleLayout={useSimpleLayout}>{children}</RouteLayout>;
 };
+
+function RouteLayout({ children, useSimpleLayout = false }: { children: React.ReactNode; useSimpleLayout?: boolean }) {
+  const isH5 = useH5Mode();
+  const Layout = isH5 ? (useSimpleLayout ? H5SimpleLayout : H5Layout) : AdminLayout;
+
+  return (
+    <Suspense fallback={<RouteLoadingFallback />}>
+      <Layout>
+        <Suspense fallback={<RouteLoadingFallback />}>{children}</Suspense>
+      </Layout>
+    </Suspense>
+  );
+}
 
 
 // 登录页面路由组件 - 已登录则重定向到dashboard
@@ -128,9 +120,7 @@ const LoginRoute = () => {
   
   if (authenticated) {
     return (
-      <div className="flex items-center justify-center min-h-screen bg-gray-100 dark:bg-black">
-        <div className="text-lg text-gray-700 dark:text-gray-200"></div>
-      </div>
+      <div className="min-h-screen bg-background" />
     );
   }
   
@@ -191,8 +181,8 @@ function App() {
       <Route
         path="/forward-chain"
         element={
-          <ProtectedRoute adminOnly={true}>
-            <ForwardChainPage />
+          <ProtectedRoute adminOnly skipLayout>
+            <ForwardChainPage Layout={RouteLayout} />
           </ProtectedRoute>
         }
       />

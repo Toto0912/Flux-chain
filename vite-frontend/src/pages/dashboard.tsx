@@ -327,7 +327,7 @@ export default function DashboardPage() {
   const getUsageColor = (percentage: number) => {
     if (percentage >= 90) return 'bg-red-500 dark:bg-red-600';
     if (percentage >= 70) return 'bg-orange-500 dark:bg-orange-600';
-    return 'bg-blue-500 dark:bg-blue-600';
+    return 'bg-primary';
   };
 
   const renderProgressBar = (percentage: number, size: 'sm' | 'md' = 'md', isUnlimited: boolean = false) => {
@@ -345,7 +345,7 @@ export default function DashboardPage() {
     
     return (
       <div className="w-full">
-        <div className={`w-full bg-gray-200 dark:bg-gray-800 rounded-full ${height}`}>
+        <div className={`w-full bg-default-200 rounded-full ${height}`}>
           <div 
             className={`${height} rounded-full transition-all duration-300 ${getUsageColor(percentage)}`}
             style={{ width: `${Math.min(percentage, 100)}%` }}
@@ -588,7 +588,7 @@ export default function DashboardPage() {
 
                           {/* 响应式统计卡片 */}
          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 lg:gap-4 mb-6 lg:mb-8">
-           <Card className="border border-gray-200 dark:border-default-200 shadow-md hover:shadow-lg transition-shadow">
+           <Card className="border border-default-200 shadow-md hover:shadow-lg transition-shadow">
              <CardBody className="p-3 lg:p-4">
                <div className="flex flex-col space-y-2">
                  <div className="flex items-center justify-between">
@@ -604,7 +604,7 @@ export default function DashboardPage() {
              </CardBody>
            </Card>
 
-           <Card className="border border-gray-200 dark:border-default-200 shadow-md hover:shadow-lg transition-shadow">
+           <Card className="border border-default-200 shadow-md hover:shadow-lg transition-shadow">
              <CardBody className="p-3 lg:p-4">
                <div className="flex flex-col space-y-2">
                  <div className="flex items-center justify-between">
@@ -636,7 +636,7 @@ export default function DashboardPage() {
              </CardBody>
            </Card>
 
-           <Card className="border border-gray-200 dark:border-default-200 shadow-md hover:shadow-lg transition-shadow">
+           <Card className="border border-default-200 shadow-md hover:shadow-lg transition-shadow">
              <CardBody className="p-3 lg:p-4">
                <div className="flex flex-col space-y-2">
                  <div className="flex items-center justify-between">
@@ -652,7 +652,7 @@ export default function DashboardPage() {
              </CardBody>
            </Card>
 
-           <Card className="border border-gray-200 dark:border-default-200 shadow-md hover:shadow-lg transition-shadow">
+           <Card className="border border-default-200 shadow-md hover:shadow-lg transition-shadow">
              <CardBody className="p-3 lg:p-4">
                <div className="flex flex-col space-y-2">
                  <div className="flex items-center justify-between">
@@ -676,7 +676,7 @@ export default function DashboardPage() {
          </div>
 
          {/* 24小时流量统计图表 */}
-         <Card className="mb-6 lg:mb-8 border border-gray-200 dark:border-default-200 shadow-md">
+         <Card className="mb-6 lg:mb-8 border border-default-200 shadow-md">
            <CardHeader className="pb-3">
              <div className="flex items-center gap-2">
                <svg className="w-5 h-5 text-primary" fill="currentColor" viewBox="0 0 20 20">
@@ -701,17 +701,17 @@ export default function DashboardPage() {
                    <div className="h-64 lg:h-80 w-full">
                      <ResponsiveContainer width="100%" height="100%">
                        <LineChart data={processFlowChartData()}>
-                         <CartesianGrid strokeDasharray="3 3" className="opacity-30" />
+                         <CartesianGrid stroke="hsl(var(--heroui-default-200))" strokeDasharray="3 3" />
                          <XAxis 
                            dataKey="time" 
-                           tick={{ fontSize: 12 }}
+                           tick={{ fontSize: 12, fill: 'hsl(var(--heroui-default-500))' }}
                            tickLine={false}
-                           axisLine={{ stroke: '#e5e7eb', strokeWidth: 1 }}
+                           axisLine={{ stroke: 'hsl(var(--heroui-default-300))' }}
                          />
                          <YAxis 
-                           tick={{ fontSize: 12 }}
+                           tick={{ fontSize: 12, fill: 'hsl(var(--heroui-default-500))' }}
                            tickLine={false}
-                           axisLine={{ stroke: '#e5e7eb', strokeWidth: 1 }}
+                           axisLine={{ stroke: 'hsl(var(--heroui-default-300))' }}
                            tickFormatter={(value) => {
                              if (value === 0) return '0';
                              if (value < 1024) return `${value}B`;
@@ -724,7 +724,7 @@ export default function DashboardPage() {
                            content={({ active, payload, label }) => {
                              if (active && payload && payload.length) {
                                return (
-                                 <div className="bg-white dark:bg-default-100 border border-default-200 rounded-lg shadow-lg p-3">
+                                 <div className="bg-content1 border border-default-200 rounded-lg shadow-lg p-3">
                                    <p className="font-medium text-foreground">{`时间: ${label}`}</p>
                                    <p className="text-primary">
                                      {`流量: ${formatFlow(payload[0]?.value as number || 0)}`}
@@ -738,10 +738,10 @@ export default function DashboardPage() {
                          <Line
                            type="monotone"
                            dataKey="flow"
-                           stroke="#8b5cf6"
+                           stroke="hsl(var(--heroui-primary))"
                            strokeWidth={3}
                            dot={false}
-                           activeDot={{ r: 4, stroke: '#8b5cf6', strokeWidth: 2, fill: '#fff' }}
+                           activeDot={{ r: 4, stroke: 'hsl(var(--heroui-primary))', strokeWidth: 2, fill: 'hsl(var(--heroui-content1))' }}
                          />
                        </LineChart>
                      </ResponsiveContainer>
@@ -753,7 +753,7 @@ export default function DashboardPage() {
 
                  {/* 隧道权限 - 管理员不显示 */}
          {!isAdmin && (
-          <Card className="mb-6 lg:mb-8 border border-gray-200 dark:border-default-200 shadow-md">
+          <Card className="mb-6 lg:mb-8 border border-default-200 shadow-md">
            <CardHeader className="pb-3">
              <div className="flex items-center gap-2">
                <svg className="w-5 h-5 text-primary" fill="currentColor" viewBox="0 0 20 20">
@@ -832,7 +832,7 @@ export default function DashboardPage() {
          )}
 
                  {/* 转发配置 */}
-         <Card className="border border-gray-200 dark:border-default-200 shadow-md">
+         <Card className="border border-default-200 shadow-md">
            <CardHeader className="pb-3">
              <div className="flex items-center gap-2">
                <svg className="w-5 h-5 text-primary" fill="currentColor" viewBox="0 0 20 20">
@@ -858,14 +858,14 @@ export default function DashboardPage() {
                    <div key={group.tunnelName} className="border border-gray-200 dark:border-default-100 rounded-lg p-3 lg:p-4">
                      <div className="flex items-center justify-between mb-3">
                        <h3 className="font-semibold text-foreground">{group.tunnelName}</h3>
-                       <span className="px-2 py-1 bg-primary-100 dark:bg-primary-500/20 text-primary-700 dark:text-primary-300 rounded-md text-sm">
+                       <span className="px-2 py-1 bg-primary/10 text-primary rounded-md text-sm">
                          {group.forwards.length} 个转发
                        </span>
                      </div>
                      
                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
                        {group.forwards.map((forward) => (
-                         <div key={forward.id} className="bg-white dark:bg-default-100/50 border border-gray-200 dark:border-default-200 rounded-lg p-3 hover:shadow-md transition-shadow">
+                         <div key={forward.id} className="bg-default-50 border border-default-200 rounded-lg p-3 hover:shadow-md transition-shadow">
                           <div className="space-y-3">
                             <div>
                               <h4 className="font-medium text-foreground text-sm mb-2 truncate">{forward.name}</h4>
@@ -886,7 +886,7 @@ export default function DashboardPage() {
                               </div>
                             </div>
                             
-                            <div className="pt-2 border-t border-gray-200 dark:border-default-200">
+                            <div className="pt-2 border-t border-default-200">
                               <div className="grid grid-cols-3 gap-1 text-xs">
                                 <div className="text-center">
                                   <div className="text-default-500 mb-1">上传</div>
@@ -948,4 +948,4 @@ export default function DashboardPage() {
       </div>
           
   );
-} 
+}

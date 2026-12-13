@@ -2,7 +2,9 @@ package relay
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"github.com/go-gost/x/internal/util/segment"
 	"net"
 	"strconv"
 	"time"
@@ -181,6 +183,23 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
 		return ErrBadVersion
 	}
 
+	// Consume both accepted and rejected local probes before any forwarding or business accounting.
+	if req.Cmd&relay.CmdMask == segment.Command {
+		resp.Status = relay.StatusUnauthorized
+		if req.Cmd == segment.Command && len(req.Features) == 1 {
+			if a, ok := req.Features[0].(*relay.UserAuthFeature); ok && a.Username == segment.Magic {
+				enc := base64.RawURLEncoding
+				if packet, err := enc.DecodeString(a.Password); err == nil {
+					if answer := segment.Answer(h.options.Service, packet); answer != nil {
+						resp.Status = relay.StatusOK
+						resp.Features = []relay.Feature{&relay.AddrFeature{AType: relay.AddrDomain, Host: enc.EncodeToString(answer)}}
+					}
+				}
+			}
+		}
+		_, err := resp.WriteTo(conn)
+		return err
+	}
 	var user, pass string
 	var address string
 	var networkID relay.NetworkID

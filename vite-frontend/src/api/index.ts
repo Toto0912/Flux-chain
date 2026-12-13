@@ -98,6 +98,8 @@ export const updateConfig = (name: string, value: string) => Network.post("/conf
 export const checkCaptcha = () => Network.post("/captcha/check");
 export const generateCaptcha = () => Network.post(`/captcha/generate`);
 export const verifyCaptcha = (data: { captchaId: string; trackData: string }) => Network.post("/captcha/verify", data); // 管理员转发链
+export const getChainTopology = <T,>(body: { id: number; knownSnapshotId?: string; snapshotId?: string; logicalEdgeId?: string; cursor?: number }, signal: AbortSignal) =>
+  Network.post<T>("/forward-chain/topology", body, signal);
 export const getForwardChainList = () => Network.post("/forward-chain/list");
 export const updateForwardChainOrder = (ids: number[]) => Network.post("/forward-chain/update-order", { ids });
 export type ForwardChainProbeStatus = {

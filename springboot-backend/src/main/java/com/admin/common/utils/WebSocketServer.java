@@ -54,6 +54,11 @@ public class WebSocketServer extends TextWebSocketHandler {
     private static final ConcurrentHashMap<Long, WebSocketSession> nodeSessions = new ConcurrentHashMap<>();
     
     // 存储等待响应的请求，key为requestId，value为CompletableFuture
+    private static final class SegmentReply extends CompletableFuture<GostDto> {
+        private final String responseType;
+        private SegmentReply(String type){responseType=type+"Response";}
+    }
+
     private static final ConcurrentHashMap<String, CompletableFuture<GostDto>> pendingRequests = new ConcurrentHashMap<>();
     
     // 缓存加密器实例，避免重复创建
@@ -74,8 +79,11 @@ public class WebSocketServer extends TextWebSocketHandler {
             }
             String requestId = body.getString("requestId");
             if (requestId != null) {
-                CompletableFuture<GostDto> pending = pendingRequests.remove(session.getId() + "/" + requestId);
-                if (pending != null) {
+                String key=session.getId()+"/"+requestId;
+                CompletableFuture<GostDto> pending=pendingRequests.get(key);
+                if (pending instanceof SegmentReply segment && (!segment.responseType.equals(body.getString("type"))
+                        || message.getPayloadLength()>8192))return;
+                if (pending != null && pendingRequests.remove(key,pending)) {
                     GostDto result = new GostDto();
                     result.setCode(Boolean.TRUE.equals(body.getBoolean("success")) ? 0 : "missing".equals(body.getString("errorKind")) ? 404 : "limiterMissing".equals(body.getString("errorKind")) ? 422 : "probeBusy".equals(body.getString("errorKind")) ? 429 : 1);
                     result.setMsg(Objects.toString(body.getString("message"), "节点回执缺少消息"));
@@ -84,7 +92,12 @@ public class WebSocketServer extends TextWebSocketHandler {
                 }
                 return;
             }
-            JSONObject targets = body.getJSONObject("chainBusinessTargets");
+            JSONObject fifo = body.getJSONObject(FIFO_TARGETS);
+            if (fifo != null) {
+                receiveFifoTargets(session, fifo);
+                return;
+            }
+            JSONObject targets = body.getJSONObject(BUSINESS_TARGETS);
             if (targets != null) {
                 receiveBusinessTargets(session, targets);
                 return;
@@ -108,6 +121,35 @@ public class WebSocketServer extends TextWebSocketHandler {
 
     private static final String BUSINESS_TARGETS = "chainBusinessTargets";
     private static final java.util.regex.Pattern EXIT_NAME = java.util.regex.Pattern.compile("fcx_[0-9]+_[a-f0-9]+");
+    private static final String FIFO_TARGETS = "chainFifoTargets";
+    private static final java.util.regex.Pattern FIFO_EXIT = java.util.regex.Pattern.compile("fcx_[0-9]+_[a-f0-9]+(?:_udp)?");
+    private record FifoSelection(String address, long received) {}
+
+    // These are the exit's current choices for new connections, independent
+    // of the last successful business connection or any probe destination.
+    @SuppressWarnings("unchecked")
+    private static void receiveFifoTargets(WebSocketSession session, JSONObject changes) {
+        if (changes.size() > 64) return;
+        var targets = (ConcurrentHashMap<String, FifoSelection>) session.getAttributes().computeIfAbsent(
+                FIFO_TARGETS, key -> new ConcurrentHashMap<String, FifoSelection>());
+        long now = System.nanoTime();
+        changes.forEach((name, value) -> {
+            if (name.length() > 100 || !FIFO_EXIT.matcher(name).matches() || !(value instanceof String address)) return;
+            if (address.isEmpty()) targets.remove(name);
+            else if (address.length() <= 300 && (targets.size() < 65535 || targets.containsKey(name)))
+                targets.put(name, new FifoSelection(address, now));
+        });
+    }
+
+    public static String fifoTarget(long nodeId, String sessionId, String endpoint) {
+        WebSocketSession session = nodeSessions.get(nodeId);
+        if (session == null || !session.isOpen() || !session.getId().equals(sessionId)) return null;
+        Object values = session.getAttributes().get(FIFO_TARGETS);
+        // Nodes renew unchanged selections every ten seconds.
+        if (values instanceof java.util.Map<?, ?> targets && targets.get(endpoint) instanceof FifoSelection target
+                && System.nanoTime() - target.received() < TimeUnit.SECONDS.toNanos(20)) return target.address();
+        return null;
+    }
 
     @SuppressWarnings("unchecked")
     private static void receiveBusinessTargets(WebSocketSession session, JSONObject changes) {
@@ -402,6 +444,13 @@ public class WebSocketServer extends TextWebSocketHandler {
             0, 4, 30, TimeUnit.SECONDS, new SynchronousQueue<>(),
             Thread.ofPlatform().daemon().name("bounded-ws-write-", 0).factory());
 
+    // Isolate the 16 probe workers from grant/cleanup admission. A short queue
+    // covers back-to-back sends while a just-completed writer is returning.
+    private static final ThreadPoolExecutor segmentWriters = new ThreadPoolExecutor(
+            16, 16, 30, TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(16),
+            Thread.ofPlatform().daemon().name("segment-ws-write-",0).factory());
+    static { segmentWriters.allowCoreThreadTimeOut(true); }
+
     private static GostDto limiterError(String message) {
         GostDto result = new GostDto();
         result.setCode(422);
@@ -453,7 +502,7 @@ public class WebSocketServer extends TextWebSocketHandler {
         }
         if (requiredCapability != null && (session == null || !Boolean.TRUE.equals(session.getAttributes().get(requiredCapability)))) {
             GostDto refused = new GostDto();
-            refused.setMsg("入口节点不能确认创建时暂停，请先升级节点");
+            refused.setMsg("chainSegmentProbeV1".equals(requiredCapability) ? "节点缺少分段探测能力" : "入口节点不能确认创建时暂停，请先升级节点");
             return refused;
         }
         Long until = cleanupDeadline.get();
@@ -487,7 +536,7 @@ public class WebSocketServer extends TextWebSocketHandler {
         String requestId = UUID.randomUUID().toString();
         
         // 创建CompletableFuture用于等待响应
-        CompletableFuture<GostDto> future = new CompletableFuture<>();
+        CompletableFuture<GostDto> future = type.endsWith("ChainSegmentV1") ? new SegmentReply(type) : new CompletableFuture<>();
         String pendingKey = nodeSession.getId() + "/" + requestId;
         synchronized(nodeLock(node_id)) {
             if (nodeSessions.get(node_id) != nodeSession) {
@@ -516,7 +565,9 @@ public class WebSocketServer extends TextWebSocketHandler {
                 long until = Math.min(deadline, now + TimeUnit.SECONDS.toNanos(10));
                 if (until <= now) throw new TimeoutException();
                 try {
-                    boundedWriters.execute(() -> {
+                    boolean probe = type.endsWith("ChainSegmentV1") || "TcpPing".equals(type)
+                            || "UdpStunProbe".equals(type) || "QuicUdpProbe".equals(type);
+                    (probe ? segmentWriters : boundedWriters).execute(() -> {
                         try {
                             sendToUser(nodeSession, message, nodeSecret, until);
                         } catch (Exception failure) {

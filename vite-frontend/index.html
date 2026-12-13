@@ -6,32 +6,17 @@
     
     <title>FluxChain</title>
     <script>
-      // 防止暗黑模式闪烁：在页面加载前立即应用系统主题
       (function() {
-        // 立即检测系统主题并应用
-        const isDarkMode = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-        
-        // 立即设置主题类，避免闪烁
-        if (isDarkMode) {
-          document.documentElement.classList.add('dark');
-          document.documentElement.style.colorScheme = 'dark';
-        } else {
-          document.documentElement.classList.remove('dark');
-          document.documentElement.style.colorScheme = 'light';
+        // 首屏遵循已选配色，加载后的变化由 ThemeProvider 处理。
+        let mode;
+        try {
+          mode = localStorage.getItem('fluxchain-theme');
+        } catch {
+          // 禁用本地存储时沿用系统设置。
         }
-        
-        // 监听系统主题变化
-        if (window.matchMedia) {
-          window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function(e) {
-            if (e.matches) {
-              document.documentElement.classList.add('dark');
-              document.documentElement.style.colorScheme = 'dark';
-            } else {
-              document.documentElement.classList.remove('dark');
-              document.documentElement.style.colorScheme = 'light';
-            }
-          });
-        }
+        const dark = mode === 'dark' ||
+          (mode !== 'light' && window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+        document.documentElement.classList.add(dark ? 'dark' : 'light');
         
         // 检测H5模式并设置标记，避免布局切换时的闪屏
         const isMobile = window.innerWidth <= 768;
@@ -47,35 +32,29 @@
       })();
     </script>
     <style>
-      /* 防止页面闪烁的基础样式 */
+      /* 首屏底色与 tailwind.config.js 的两套配色一致。 */
       :root {
-        --toaster-bg: #ffffff;
-        --toaster-color: #000000;
-        --toaster-border: #e5e7eb;
+        color-scheme: light;
+        background-color: #fbf7ef;
+        --toaster-bg: hsl(var(--heroui-content1));
+        --toaster-color: hsl(var(--heroui-foreground));
+        --toaster-border: hsl(var(--heroui-default-200));
       }
-      
+
       html.dark {
-        --toaster-bg: #374151;
-        --toaster-color: #ffffff;
-        --toaster-border: #4b5563;
+        color-scheme: dark;
+        background-color: #071b30;
       }
-      
-      /* 默认浅色主题样式 */
+
       body {
         margin: 0;
         padding: 0;
-        background-color: #ffffff;
-        color: #000000;
+        background-color: hsl(var(--heroui-background));
+        color: hsl(var(--heroui-foreground));
         transition: background-color 0.2s ease, color 0.2s ease;
         /* 禁用弹性滚动 */
         overscroll-behavior: none;
         -webkit-overflow-scrolling: touch;
-      }
-      
-      /* 暗色主题样式 */
-      html.dark body {
-        background-color: #000000;
-        color: #ffffff;
       }
       
       #root {
@@ -107,23 +86,6 @@
         overscroll-behavior: none;
       }
       
-      /* 防止布局切换时的闪屏 */
-      .h5-mode #root {
-        background-color: #ffffff;
-      }
-      
-      .h5-mode.dark #root {
-        background-color: #000000;
-      }
-      
-      .pc-mode #root {
-        background-color: #ffffff;
-      }
-      
-      .pc-mode.dark #root {
-        background-color: #000000;
-      }
-            
       /* 移动端滚动优化 */
       @media (max-width: 768px) {
         html, body {

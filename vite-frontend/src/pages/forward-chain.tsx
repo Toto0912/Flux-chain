@@ -12,15 +12,20 @@ import { closestCenter, DndContext, KeyboardSensor, PointerSensor, useSensor, us
 import { arrayMove, rectSortingStrategy, SortableContext, sortableKeyboardCoordinates, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import toast from "react-hot-toast";
+
 import { createForwardChain, deleteForwardChain, getForwardChainList, getNodeList, requestForwardChainProbe, setForwardChainStatus, updateForwardChain, updateForwardChainOrder, type ForwardChainProbeStatus } from "@/api";
 import { UDP_ECHO_PORT, UdpEchoInstall, parseUdpEchoPort } from "@/components/udp-echo-install";
 import { writeClipboard } from "@/utils/clipboard";
 import { targetKey, normalizeTarget, validTarget } from "@/utils/fields";
+import {
+  ChainTopology,
+  type ChainTopologySummary,
+} from "@/components/forward-chain-topology";
 
 type NodeItem = { id: number; name: string; serverIp: string; status: number; portSta: number; portEnd: number };
 type HopForm = { nodeIds: number[] };
 type PathHop = { nodeName: string; port?: number };
-type ProbeSample = { target: string; latencyMs?: number | null; error?: string | null };
+type ProbeSample = { target?: string; latencyMs?: number | null; error?: string | null };
 type ChainPath = { name: string; hops: PathHop[]; available: boolean; latencyMs?: number | null; error?: string | null; probeTarget?: string | null; probeSamples?: ProbeSample[]; activeTarget?: string; activeTargetLatency?: number | null; pathPending?: boolean; probeWarning?: string; pairPending?: boolean };
 type ProbeMode = "tcp" | "udp_stun" | "udp_echo";
 type LoadStrategy = "fifo" | "round" | "rand" | "latency";
@@ -40,6 +45,7 @@ type ChainItem = {
   strategy?: LoadStrategy | string | null;
   protocol: string;
   probeMode?: ProbeMode;
+  topologySummary?: ChainTopologySummary;
   udpEchoPort?: number;
   hopsJson: string;
   pathsJson: string;
@@ -117,27 +123,37 @@ const chainTargets = (chain: ChainItem): string[] => {
   return chain.targetHost && chain.targetPort ? [formatAddress(chain.targetHost, chain.targetPort)] : [];
 };
 
-function pathTargetLabel(targets: string[], strategy: LoadStrategy, path: ChainPath, mode?: ProbeMode, lastBusinessTarget?: string | null): string {
+function pathTargetLabel(
+  targets: string[],
+  strategy: LoadStrategy,
+  path: ChainPath,
+  chain: ChainItem,
+): string {
+  const { lastBusinessTarget, topologySummary } = chain;
+
   if (targets.length === 0) return "目标待确认";
-  if (targets.length === 1) return targets[0];
   if (strategy === "round" || strategy === "rand") {
-    return lastBusinessTarget && targets.includes(lastBusinessTarget) ? lastBusinessTarget : "暂无业务目标记录";
+    return lastBusinessTarget && targets.includes(lastBusinessTarget)
+      ? lastBusinessTarget
+      : "暂无业务目标记录";
   }
+  if (targets.length === 1) return targets[0];
   if (strategy === "latency") {
     if (path.pairPending) return "目标待节点确认";
+
     return path.activeTarget || "等待首次组合探测";
   }
-  if (strategy === "fifo" && path.available && path.probeTarget && validTarget(path.probeTarget) && mode !== "udp_stun") {
-    const probeKey = targetKey(path.probeTarget);
-    const matched = targets.filter(target => {
-      if (!validTarget(target)) return false;
-      const key = targetKey(target);
-      return mode === "udp_echo"
-        ? splitTargetHostPort(key).host === splitTargetHostPort(probeKey).host
-        : key === probeKey;
-    });
-    if (matched.length > 0) return matched.join(" / ");
+  if (strategy === "fifo" && chain.probeMode !== "udp_stun") {
+    const address = topologySummary?.fifoTarget?.address;
+
+    return chain.status === 1 &&
+      !path.pathPending &&
+      address &&
+      targets.includes(address)
+      ? address
+      : "目标待出口确认";
   }
+
   return targets.join(" / ");
 }
 
@@ -179,24 +195,36 @@ type ChainCardProps = {
   sortDisabled: boolean;
   requestingProbe: boolean;
   onShowTargets: (title: string, targets: string[]) => void;
+  onTopology: () => void;
   onEdit: () => void;
   onProbe: () => void;
   onToggle: () => void;
   onDelete: () => void;
 };
 
-function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTargets, onEdit, onProbe, onToggle, onDelete }: ChainCardProps) {
+function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTargets, onTopology, onEdit, onProbe, onToggle, onDelete }: ChainCardProps) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } =
     useSortable({ id: chain.id, disabled: sortDisabled });
-  const paths = parseJson<ChainPath[]>(chain.pathsJson, []);
-  const selected = paths[chain.selectedPathIndex];
+  const saved = parseJson<ChainPath[] | null>(chain.pathsJson, null);
+  const selectedIndex = chain.selectedPathIndex ?? 0;
+  // Keep deployment indices intact. Filtering out a broken row would shift every later path.
+  const paths = Array.isArray(saved) && saved.every(path =>
+    Array.isArray(path?.hops) && path.hops.length > 0 && path.hops.every(hop => hop && typeof hop === "object") &&
+    (path.probeSamples == null || (Array.isArray(path.probeSamples) && path.probeSamples.every(s =>
+      s && typeof s === "object" && (s.target == null || typeof s.target === "string")
+    )))
+  ) ? saved : [];
+  const selected = paths[selectedIndex];
+  const invalidPaths = saved !== paths || (paths.length > 0 && !selected);
   const targets = chainTargets(chain);
   const strategy = normalizedStrategy(chain.strategy);
   const udpProbe = chain.probeMode === "udp_stun" || chain.probeMode === "udp_echo";
   const benchmarkTarget = selected?.probeTarget || paths[0]?.probeTarget;
   const hasSamples = !!selected?.probeSamples?.length;
   const pairMode = strategy === "latency" && targets.length > 1;
-  const probeDescription = pairMode
+  const probeDescription = chain.topologySummary?.effectivePlan !== "full"
+    ? "分段估算用于筛选候选，选路只使用整链实测。未验证的路径不计为失败。"
+    : pairMode
     ? "每轮测量所有候选路径与目标。路径详情显示该路径的最低测量值；当前组合按切换阈值保持或切换。UDP 回显按目标主机测量，同一主机的多个业务端口共享回显延迟。"
     : hasSamples
     ? "先比较本轮可达目标数，再按所有并列路径共同可达目标的平均延迟和切换阈值选路。各路径展示自身可达样本的平均值。"
@@ -212,6 +240,8 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
   const probePending = probeState === "QUEUED" || probeState === "RUNNING";
   const flow = formatFlow((chain.inFlow || 0) + (chain.outFlow || 0));
   const displayedLatency = pairMode ? selected?.activeTargetLatency : selected?.latencyMs;
+  const historical = selected?.probeWarning || !running ||
+    ["WAITING", "RUNNING", "STALE", "PAUSED"].includes(chain.topologySummary?.state || "");
   const latency = selected?.available && displayedLatency != null ? latencyLabel(displayedLatency, udpProbe) : "—";
   const targetSummary = targets.length > 1 ? `${targets[0]} (+${targets.length - 1})` : (targets[0] || formatAddress(chain.targetHost, chain.targetPort));
 
@@ -256,12 +286,36 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
             </div>
           </dl>
           <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><dt className="text-default-500">{pairMode ? "当前组合延迟" : hasSamples ? "可达目标平均延迟" : "探测延迟"}</dt><dd className="font-medium tabular-nums text-primary">{latency}</dd></div>
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+              <dt className="text-default-500">{pairMode ? "当前组合延迟" : hasSamples ? "可达目标平均延迟" : "探测延迟"}</dt>
+              <dd className="font-medium tabular-nums text-primary">{historical && latency !== "—" && "上次记录 · "}{latency}</dd>
+            </div>
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><dt className="text-default-500">入口流量</dt><dd className="font-medium tabular-nums">{flow}</dd></div>
-            <div className="col-span-2 flex items-start gap-2"><dt className="shrink-0 text-default-500">当前路径</dt><dd className="min-w-0 break-all" title={targets.length > 1 && (strategy === "round" || strategy === "rand") ? "最近一次业务连接选中的目标" : undefined}>
-              {selected?.pathPending && "入口待节点确认，上次确认路径："}{selected ? [pathLabel(selected), pathTargetLabel(targets, strategy, selected, chain.probeMode, chain.lastBusinessTarget)].filter(Boolean).join(" → ") : "等待探测"}
-            </dd></div>
+            <div className="col-span-2 flex items-start gap-2">
+              <dt className="shrink-0 text-default-500">当前路径</dt>
+              <dd
+                className="min-w-0 break-all"
+                title={
+                  strategy === "round" || strategy === "rand"
+                    ? "最近一次业务连接选中的目标"
+                    : undefined
+                }
+              >
+                {selected?.pathPending && "入口待节点确认，上次确认路径："}
+                {selected
+                  ? [
+                      pathLabel(selected),
+                      pathTargetLabel(targets, strategy, selected, chain),
+                    ]
+                      .filter(Boolean)
+                      .join(" → ")
+                  : invalidPaths
+                    ? "路径配置异常，请核对链配置"
+                    : "等待探测"}
+              </dd>
+            </div>
           </dl>
+          <Button size="sm" variant="flat" color="primary" className="self-start" onPress={onTopology}>延迟拓扑</Button>
           {selected?.probeWarning && <p role="status" className="text-xs text-warning">{selected.probeWarning}</p>}
           <details className="min-w-0 border-t border-divider pt-2">
             <summary className="cursor-pointer break-words py-0.5 text-xs text-default-600 hover:text-foreground">查看所有路径探测结果{paths.length > 0 && <span className="ml-2 tabular-nums text-default-500">{paths.length} 条</span>}</summary>
@@ -269,13 +323,13 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
               <p className="break-words text-default-500">{probeDescription}</p>
               {paths.length === 0 ? <p className="text-default-500">等待探测</p> : paths.map((path, index) => (
                 <div key={path.name} className="flex min-w-0 flex-wrap justify-between gap-x-3 gap-y-1 rounded-md border border-divider px-2 py-1.5">
-                  <span className="min-w-0 break-words">{index === chain.selectedPathIndex && <span className="mr-1.5 text-primary">当前</span>}{pathLabel(path)}</span>
+                  <span className="min-w-0 break-words">{index === selectedIndex && <span className="mr-1.5 text-primary">当前</span>}{pathLabel(path)}</span>
                   <span className="min-w-0 break-words tabular-nums text-default-600">
-                    {path.probeSamples && `可达 ${path.probeSamples.filter(s => s.latencyMs != null).length}/${path.probeSamples.length} · `}
+                    {!!path.probeSamples?.length && `可达 ${path.probeSamples.filter(s => s.latencyMs != null).length}/${path.probeSamples.length} · `}
                     {path.available && path.latencyMs != null ? latencyLabel(path.latencyMs, udpProbe) : (path.error || "等待探测/不可用")}
                   </span>
-                  {path.probeSamples?.map(sample => (
-                    <div key={sample.target} className="w-full break-all text-default-500">{sample.target} · {sample.latencyMs == null ? sample.error || "不可达" : latencyLabel(sample.latencyMs, udpProbe)}</div>
+                  {path.probeSamples?.map((sample, column) => (
+                    <div key={sample.target ?? column} className="w-full break-all text-default-500">{sample.target || `目标 T${column + 1}`} · {sample.latencyMs == null ? sample.error || "不可达" : latencyLabel(sample.latencyMs, udpProbe)}</div>
                   ))}
                 </div>
               ))}
@@ -337,7 +391,7 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
   );
 }
 
-export default function ForwardChainPage() {
+export default function ForwardChainPage({ Layout }: { Layout: React.ComponentType<{ children: React.ReactNode }> }) {
   const [loading, setLoading] = useState(true);
   const [chains, setChains] = useState<ChainItem[]>([]);
   const [nodes, setNodes] = useState<NodeItem[]>([]);
@@ -347,6 +401,8 @@ export default function ForwardChainPage() {
   const [viewMode, setViewMode] = useState<ViewMode>(() => window.localStorage.getItem(viewModeKey) === "grouped" ? "grouped" : "direct");
   const [savingOrder, setSavingOrder] = useState(false);
   const [requestingProbes, setRequestingProbes] = useState<Set<number>>(() => new Set());
+  const [topologyId, showTopology] = useState<number | null>(null);
+  const topologyChain = chains.find(c => c.id === topologyId);
   const [targetModal, setTargetModal] = useState<{ title: string; targets: string[] } | null>(null);
   const orderPending = useRef(false);
   const lastLoad = useRef(0);
@@ -371,8 +427,10 @@ export default function ForwardChainPage() {
   };
   useEffect(() => {
     void reload();
-    const timer = window.setInterval(() => void reload(), 5000);
-    return () => window.clearInterval(timer);
+    const refreshVisible = () => { if (!document.hidden) void reload(); };
+    const timer = window.setInterval(refreshVisible, 5000);
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", refreshVisible); };
   }, []);
 
   const toggleViewMode = () => {
@@ -440,7 +498,11 @@ export default function ForwardChainPage() {
     if (!chain) { setForm(emptyForm()); setOpen(true); return; }
     const seen = new Set([chain.inNodeId]);
     let removedDuplicates = false;
-    const hops = parseJson<HopForm[]>(chain.hopsJson, []).map(h => ({ nodeIds: (h.nodeIds || []).filter(id => {
+    const savedHops = parseJson<HopForm[] | null>(chain.hopsJson, null);
+    if (!Array.isArray(savedHops) || savedHops.some(h => !Array.isArray(h?.nodeIds))) {
+      toast("跳点配置异常，请重新确认每一跳的候选服务器");
+    }
+    const hops = (Array.isArray(savedHops) ? savedHops : []).map(h => ({ nodeIds: (Array.isArray(h?.nodeIds) ? h.nodeIds : []).filter(id => {
       if (seen.has(id)) { removedDuplicates = true; return false; }
       seen.add(id);
       return true;
@@ -533,13 +595,13 @@ export default function ForwardChainPage() {
         {items.map(chain => <ChainCard key={chain.id} chain={chain} entryNode={nodesById.get(chain.inNodeId)}
           sortDisabled={savingOrder || items.length < 2} requestingProbe={requestingProbes.has(chain.id)}
           onShowTargets={(title, targets) => setTargetModal({ title, targets })}
-          onEdit={() => edit(chain)} onProbe={() => void probe(chain)} onToggle={() => void toggle(chain)}
+          onTopology={() => showTopology(chain.id)} onEdit={() => edit(chain)} onProbe={() => void probe(chain)} onToggle={() => void toggle(chain)}
           onDelete={() => void remove(chain)} />)}
       </div>
     </SortableContext>
   );
 
-  return <div className="min-w-0 p-3 sm:p-4 md:p-6 space-y-5">
+  const content = <div className="min-w-0 p-3 sm:p-4 md:p-6 space-y-5">
     <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
       <div className="min-w-0"><h1 className="text-2xl font-bold">转发链</h1><p className="text-small text-default-500 mt-1">按目标策略探测候选路径，为新连接选路。</p></div>
       <div className="flex shrink-0 items-center gap-2">
@@ -636,8 +698,8 @@ export default function ForwardChainPage() {
           <>
             <Select label="选路探测方式" selectedKeys={[form.probeMode]}
               description={form.probeMode === "udp_echo"
-                ? `测量每条候选路径到目标服务器 ${parseUdpEchoPort(form.udpEchoPort).effectivePort}/UDP 的往返延迟。`
-                : form.probeMode === "udp_stun" ? `测量每条候选路径到 ${stunTarget} 的 UDP 往返延迟。`
+                ? `测量到目标服务器 ${parseUdpEchoPort(form.udpEchoPort).effectivePort}/UDP 的往返延迟。`
+                : form.probeMode === "udp_stun" ? `测量到 ${stunTarget} 的 UDP 往返延迟。`
                   : form.protocol === "quic" ? "通过当前 QUIC 路径测量到业务目标的 TCP 建连耗时。" : "通过配套 TCP 链路测量到业务目标的建连耗时。"}
               onSelectionChange={keys => {
                 const mode = Array.from(keys)[0];
@@ -680,7 +742,7 @@ export default function ForwardChainPage() {
             </Select>
             {form.hops.length > 1 && <Button color="danger" variant="light" className="self-end sm:self-auto shrink-0" aria-label={`移除第 ${i + 1} 跳`} onPress={() => setForm(f => ({ ...f, hops: f.hops.filter((_, index) => index !== i) }))}>移除</Button>}
           </div>)}
-          <p className="text-tiny text-default-500">同一条链中，入口和各跳候选服务器不能重复。系统会探测所有候选组合；路径数量较多时会限制同时探测数。</p>
+          <p className="text-tiny text-default-500">同一条链中，入口和各跳候选服务器不能重复。</p>
         </div>
         <div className="grid gap-3">
           <Textarea
@@ -702,10 +764,10 @@ export default function ForwardChainPage() {
               description={disableLatencyStrategy
                 ? "UDP STUN 按到 STUN 服务的往返延迟选路，无法衡量业务目标覆盖率。出口支持主备、轮询和随机；最低延迟策略需要 TCP 建连或 UDP 回显。"
                 : form.strategy === "round" || form.strategy === "rand"
-                  ? "每轮所有路径都探测全部目标（UDP 回显按主机去重）。优先选可达数多的路径；数目相同时，比较共同可达目标的平均延迟并应用切换阈值。出口按所选策略分配连接。"
+                  ? "优先选择可达目标更多的路径。可达数相同时，比较共同可达目标的平均延迟，改善超过阈值才切换。UDP 回显按主机去重。"
                   : form.strategy === "latency"
-                    ? "每轮比较全部路径与全部目标，选择实测延迟最低的组合。当前组合失效时直接切换；仍可用时，改善超过切换阈值才切换。"
-                    : "优先探测第一个目标，所有路径均失败才按顺序换下一个，直至找到可用目标或试完整个列表。UDP 回显按不同主机计数。出口按目标顺序主备切换。"}
+                    ? "在整链验证通过的路径和目标组合中选择延迟最低的组合。当前组合仍可用时，改善超过阈值才切换。"
+                    : "按填写顺序优先使用第一个可达目标。UDP 回显按主机去重。"}
               onSelectionChange={keys => {
                 const selected = Array.from(keys)[0] as LoadStrategy | undefined;
                 if (selected) setForm(f => ({ ...f, strategy: selected }));
@@ -747,4 +809,10 @@ export default function ForwardChainPage() {
       </ModalContent>
     </Modal>
   </div>;
+
+  // 只让列表随桌面和手机布局切换，保留拓扑弹窗和选中节点。
+  return <>
+    <Layout>{content}</Layout>
+    {topologyChain && <ChainTopology key={topologyChain.id} chain={topologyChain} close={() => showTopology(null)} />}
+  </>;
 }

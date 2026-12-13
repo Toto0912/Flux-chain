@@ -1,10 +1,12 @@
 package com.admin.common.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.Data;
 import javax.validation.constraints.*;
 import java.util.List;
 
 @Data
+@JsonIgnoreProperties("probePlan") // Older panels may still send this retired setting.
 public class ForwardChainDto {
     public static final int MIN_PROBE_INTERVAL_MS = 5000;
     public static final int MAX_TARGETS = 4;

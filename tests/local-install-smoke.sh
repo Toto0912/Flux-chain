@@ -63,8 +63,9 @@ case "$*" in
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.5\tsha256:old115\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\tv1.1.4\tsha256:old114\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.6-rc1\tsha256:oldrc1\n'
-      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.0\tsha256:newer120\n'
-      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.1\tsha256:newer121\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.0\tsha256:old120\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.1\tsha256:current121\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.2\tsha256:newer122\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\tlatest\tsha256:latesttag\n'
       printf 'ghcr.io/toto0912/flux-chain-frontend\t<none>\tsha256:danglingfe\n'
       printf 'nginx\tlatest\tsha256:nginx1\n'
@@ -152,8 +153,10 @@ grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1.1.6-rc1$' "$TEST_TMP/docker.
 grep -q '^rmi sha256:danglingfe$' "$TEST_TMP/docker.calls"
 grep -q '^rmi sha256:danglingoci$' "$TEST_TMP/docker.calls"
 ! grep -q ':1.2.0-rc.1$' "$TEST_TMP/docker.calls"
-! grep -q ':1\.2\.0$' "$TEST_TMP/docker.calls"
-! grep -q ':1\.2\.1$' "$TEST_TMP/docker.calls"
+grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.0$' "$TEST_TMP/docker.calls"
+if grep -Eq '^rmi .*:1\.2\.[12]$' "$TEST_TMP/docker.calls"; then
+  echo 'FAIL cleanup removed current or newer image' >&2; exit 1
+fi
 ! grep -q 'latest' "$TEST_TMP/docker.calls"
 ! grep -q 'nginx' "$TEST_TMP/docker.calls"
 ! grep -q 'volume' "$TEST_TMP/docker.calls"

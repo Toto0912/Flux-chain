@@ -44,6 +44,7 @@ type options struct {
 	observerPeriod  time.Duration
 	logger          logger.Logger
 	preferredTarget func(string) bool
+	fifoTarget      func() string
 	targetHealth    *forwardhealth.Monitor
 }
 
@@ -130,6 +131,17 @@ func PreferredTargetOption(set func(string) bool) Option {
 
 func (s *defaultService) SetPreferredTarget(addr string) bool {
 	return s.options.preferredTarget != nil && s.options.preferredTarget(addr)
+}
+
+func FIFOTargetOption(read func() string) Option {
+	return func(opts *options) { opts.fifoTarget = read }
+}
+
+func (s *defaultService) FIFOTarget() string {
+	if s.options.fifoTarget == nil {
+		return ""
+	}
+	return s.options.fifoTarget()
 }
 
 func TargetHealthOption(monitor *forwardhealth.Monitor) Option {

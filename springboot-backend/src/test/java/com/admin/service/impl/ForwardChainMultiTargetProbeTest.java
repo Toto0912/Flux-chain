@@ -93,6 +93,7 @@ class ForwardChainMultiTargetProbeTest {
             JSONObject dataPayload = responder.apply(command);
             if (dataPayload != null && dataPayload.getBooleanValue("omitReply")) return null;
             JSONObject reply = new JSONObject();
+            reply.put("type", command.getString("type")+"Response");
             reply.put("requestId", command.getString("requestId"));
             reply.put("success", true);
             reply.put("message", "OK");
@@ -134,9 +135,7 @@ class ForwardChainMultiTargetProbeTest {
         chain.setTargetPort(80);
         chain.setRemoteAddr("10.0.0.1:80,10.0.0.2:80,10.0.0.3:80,10.0.0.4:80");
         chain.setStrategy(strategy);
-        chain.setHopsJson("[{\"nodeIds\":[2,3]}]");
-        chain.setEndpointPortsJson("{\"2\":28200,\"3\":28201}");
-        chain.setPathsJson("[{\"name\":\"fcroute_10_0\",\"hops\":[{\"nodeId\":2}]},{\"name\":\"fcroute_10_1\",\"hops\":[{\"nodeId\":3}]}]");
+        setSingleHopPaths(chain, 28200, 28201);
         chain.setProbeTimeoutMs(2000);
         chain.setSwitchThresholdMs(500);
         chain.setSelectedPathIndex(0);
@@ -191,8 +190,7 @@ class ForwardChainMultiTargetProbeTest {
         chain.setSelectedPathIndex(0);
         chain.setProbeTimeoutMs(2000);
         chain.setSwitchThresholdMs(10);
-        chain.setPathsJson("[{\"name\":\"p0\",\"hops\":[{\"nodeId\":2,\"host\":\"exit0\",\"port\":2000,\"endpointName\":\"fcx_12_0\"}]},"
-                + "{\"name\":\"p1\",\"hops\":[{\"nodeId\":3,\"host\":\"exit1\",\"port\":3000,\"endpointName\":\"fcx_12_1\"}]}]");
+        setSingleHopPaths(chain, 2000, 3000);
         when(mapper.selectById(12L)).thenReturn(chain);
         doAnswer(call -> {
             var wrapper = (com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<?>) call.getArgument(1);
@@ -210,7 +208,7 @@ class ForwardChainMultiTargetProbeTest {
             JSONObject data = cmd.getJSONObject("data");
             String address = data.getString("ip");
             double ms = 120;
-            if ("p1".equals(data.getString("chain"))) {
+            if ("fcroute_12_1".equals(data.getString("chain"))) {
                 if ("d".equals(address)) ms = 20;
                 if ("a".equals(address)) ms = cycle[0] == 1 ? 10 : cycle[0] >= 2 ? 9 : 100;
             }
@@ -267,7 +265,7 @@ class ForwardChainMultiTargetProbeTest {
         chain.setSwitchThresholdMs(1000);
         chain.setSelectedPathIndex(0);
         chain.setUpdatedTime(1000L);
-        chain.setPathsJson("[{\"name\":\"p0\",\"hops\":[]},{\"name\":\"p1\",\"hops\":[]}]");
+        setSingleHopPaths(chain, 2000, 3000);
         when(mapper.selectById(12L)).thenReturn(chain);
         doAnswer(call -> {
             var update = (com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<?>) call.getArgument(1);
@@ -286,16 +284,16 @@ class ForwardChainMultiTargetProbeTest {
             String target = data.getString("ip");
             measured.computeIfAbsent(path, key -> new ArrayList<>()).add(target);
             JSONObject reply = new JSONObject();
-            reply.put("success", path.equals("p0") || target.equals("a"));
-            reply.put("averageTime", path.equals("p0") ? 100d : 1d);
+            reply.put("success", path.equals("fcroute_12_0") || target.equals("a"));
+            reply.put("averageTime", path.equals("fcroute_12_0") ? 100d : 1d);
             return reply;
         });
         List<String> expected = List.of("a","b","c","d");
         for (int round = 0; round < 2; round++) {
             ForwardChainProbeStatus status = ReflectionTestUtils.invokeMethod(service, "runProbeCycle", 12L);
             assertEquals(ForwardChainProbeStatus.State.KEPT, status.state());
-            assertEquals(expected, measured.get("p0"));
-            assertEquals(expected, measured.get("p1"));
+            assertEquals(expected, measured.get("fcroute_12_0"));
+            assertEquals(expected, measured.get("fcroute_12_1"));
             JSONArray saved = JSONArray.parseArray(chain.getPathsJson());
             assertEquals(4, saved.getJSONObject(0).getJSONArray("probeSamples").size());
             assertEquals(1d, saved.getJSONObject(1).getDouble("latencyMs"));
@@ -320,9 +318,7 @@ class ForwardChainMultiTargetProbeTest {
         if (!deployment.equals("two-hosts")) targets += ",10.0.0.3:8001,10.0.0.4:8001";
         chain.setRemoteAddr(targets);
         chain.setStrategy("round");
-        chain.setHopsJson("[{\"nodeIds\":[2]}]");
-        chain.setEndpointPortsJson("{\"format\":2,\"endpoints\":[{\"nodeId\":2,\"port\":28200,\"stunPort\":28201}]}");
-        chain.setPathsJson("[{\"name\":\"fcroute_11_0\",\"hops\":[{\"nodeId\":2,\"host\":\"198.51.100.2\",\"port\":28200,\"stunPort\":28201}]}]");
+        setSingleHopPaths(chain, 28200);
         chain.setProbeTimeoutMs(2000);
         chain.setSwitchThresholdMs(500);
         chain.setSelectedPathIndex(0);
@@ -340,11 +336,6 @@ class ForwardChainMultiTargetProbeTest {
         when(mapper.selectById(11L)).thenReturn(chain);
 
         if (deployment.equals("legacy-four-hosts")) {
-            JSONObject config = JSONObject.parseObject(chain.getEndpointPortsJson());
-            JSONObject exit = config.getJSONArray("endpoints").getJSONObject(0);
-            exit.put("suffixNodeIds", List.of(2));
-            exit.put("name", "fcx_11_test");
-            chain.setEndpointPortsJson(config.toJSONString());
             installCommandResponder(2L, "exit-secret", cmd -> {
                 assertEquals("UpdateService", cmd.getString("type"));
                 JSONObject md = cmd.getJSONArray("data").getJSONObject(0).getJSONObject("handler").getJSONObject("metadata");
@@ -376,6 +367,44 @@ class ForwardChainMultiTargetProbeTest {
         List<Integer> expected = deployment.equals("two-hosts") ? List.of(0, 1) : List.of(0, 1, 2, 3);
         assertEquals(expected, targetIndexes);
     }
+
+    // Use the deployed route names and endpoint table even when exercising legacy nodes.
+    private static void setSingleHopPaths(ForwardChain chain, int... ports) {
+        var routes = new JSONArray();
+        var config = new JSONObject();
+        var endpoints = new JSONArray();
+        var nodeIds = new ArrayList<Integer>();
+        for (int i = 0; i < ports.length; i++) {
+            int node = i + 2;
+            nodeIds.add(node);
+            var hop = JSONObject.of("nodeId", node, "host", "192.0.2." + node, "port", ports[i]);
+            if ("udp".equals(chain.getProtocol())) {
+                String suffix = String.valueOf(node);
+                String name = "fcx_" + chain.getId() + "_" + suffix;
+                hop.put("suffixKey", suffix);
+                hop.put("endpointName", name);
+                var endpoint = JSONObject.of("nodeId", node, "name", name, "port", ports[i],
+                        "suffixKey", suffix, "suffixNodeIds", List.of(node));
+                if (!"tcp".equals(chain.getProbeMode())) {
+                    hop.put("stunPort", ports[i] + 1);
+                    endpoint.put("stunPort", ports[i] + 1);
+                }
+                endpoints.add(endpoint);
+            } else {
+                config.put(String.valueOf(node), ports[i]);
+            }
+            routes.add(JSONObject.of("name", "fcroute_" + chain.getId() + "_" + i, "hops", List.of(hop)));
+        }
+        if (!endpoints.isEmpty()) {
+            config.put("format", 2);
+            config.put("endpoints", endpoints);
+        }
+        chain.setProbeIntervalMs(300000);
+        chain.setHopsJson(JSONArray.of(JSONObject.of("nodeIds", nodeIds)).toJSONString());
+        chain.setPathsJson(routes.toJSONString());
+        chain.setEndpointPortsJson(config.toJSONString());
+    }
+
     private ForwardChain twoPathChain(long id,String strategy) {
         ForwardChain chain=new ForwardChain();
         chain.setId(id);chain.setStatus(1);chain.setInNodeId(1L);chain.setInPort(28100);
@@ -383,8 +412,7 @@ class ForwardChainMultiTargetProbeTest {
         chain.setRemoteAddr("alpha.example:80,beta.example:80");chain.setTargetHost("alpha.example");chain.setTargetPort(80);
         chain.setSelectedPathIndex(0);chain.setUpdatedTime(1000L);
         chain.setProbeTimeoutMs(2000);chain.setSwitchThresholdMs(100);
-        chain.setHopsJson("[{\"nodeIds\":[2,3]}]");chain.setEndpointPortsJson("{\"2\":28200,\"3\":28201}");
-        chain.setPathsJson("[{\"name\":\"p0\",\"hops\":[{\"nodeId\":2,\"port\":28200}]},{\"name\":\"p1\",\"hops\":[{\"nodeId\":3,\"port\":28201}]}]");
+        setSingleHopPaths(chain, 28200, 28201);
         when(mapper.selectById(id)).thenReturn(chain);
         return chain;
     }
@@ -406,7 +434,7 @@ class ForwardChainMultiTargetProbeTest {
         var failFinal = new java.util.concurrent.atomic.AtomicBoolean(failSave);
         persistPaths(chain, failFinal);
         var first = new java.util.concurrent.atomic.AtomicBoolean(true);
-        var live = new java.util.concurrent.atomic.AtomicReference<>("p0");
+        var live = new java.util.concurrent.atomic.AtomicReference<>("fcroute_51_0");
         var updates = new ArrayList<String>();
         installCommandResponder(1, "entry-secret", cmd -> {
             JSONObject out = new JSONObject();
@@ -418,13 +446,13 @@ class ForwardChainMultiTargetProbeTest {
             } else {
                 String path = cmd.getJSONObject("data").getString("chain");
                 boolean next = first.get() || nextWinner.equals("new");
-                out.put("success", (first.get() || !nextWinner.equals("none")) && path.equals(next ? "p1" : "p0"));
+                out.put("success", (first.get() || !nextWinner.equals("none")) && path.equals(next ? "fcroute_51_1" : "fcroute_51_0"));
                 out.put("averageTime", 10.0);
             }
             return out;
         });
         assertEquals(ForwardChainProbeStatus.State.FAILED, cycle(chain).state());
-        assertEquals("p1", live.get());
+        assertEquals("fcroute_51_1", live.get());
         assertTrue(JSONArray.parseArray(chain.getPathsJson()).getJSONObject(0).getBooleanValue("pathPending"));
         first.set(false);
         // Recreate the panel service; only database state and live node sessions survive.
@@ -434,14 +462,154 @@ class ForwardChainMultiTargetProbeTest {
         ReflectionTestUtils.setField(service, "probeExecutor", executor);
         var result = cycle(chain);
         assertNotEquals(ForwardChainProbeStatus.State.FAILED, result.state());
-        String expected = nextWinner.equals("new") ? "p1" : "p0";
-        assertEquals(List.of("p1", expected), updates);
+        String expected = nextWinner.equals("new") ? "fcroute_51_1" : "fcroute_51_0";
+        assertEquals(List.of("fcroute_51_1", expected), updates);
         assertEquals(expected, live.get());
         assertFalse(JSONArray.parseArray(chain.getPathsJson()).getJSONObject(0).getBooleanValue("pathPending"));
     }
 
     private ForwardChainProbeStatus cycle(ForwardChain chain) {
         return ReflectionTestUtils.invokeMethod(service, "runProbeCycle", chain.getId());
+    }
+
+    private ForwardChain segmentedFixture() {
+        var c = twoPathChain(77, "fifo");
+        c.setRemoteAddr("alpha.example:80");
+        return c;
+    }
+
+    private void installSegmentSessions(java.util.List<String> commands, String condition)throws Exception{
+        for(long n=1;n<=3;n++) {
+            long node=n;
+            installCommandResponder(node,"seg-"+node,cmd->{
+                String type=cmd.getString("type");
+                commands.add(type);
+                if("UpdateService".equals(type))return new JSONObject();
+                var q=cmd.getJSONObject("data");
+                if("TcpPing".equals(type))return JSONObject.of("success",true,"averageTime",
+                    q.getString("chain").endsWith("_0")?400:10);
+                JSONObject answer=new JSONObject();
+                for(String key:List.of("chainId","deploymentId","roundId","edgeId"))answer.put(key,q.get(key));
+                if(type.startsWith("Prepare")) answer.put("ticket","a".repeat(64));
+                else{
+                    answer.put("state","UP");answer.put("phase",q.containsKey("targetRef")?"TARGET":"LOCAL_ACK");
+                    answer.put("latencyMs",2);
+                    if("mismatch".equals(condition))answer.put("roundId","stale");
+                    if("disconnect".equals(condition)&&node==2)nodeSessions().remove(2L);
+                    if("cancel".equals(condition)) {
+                        com.admin.service.segment.SegmentStore store=(com.admin.service.segment.SegmentStore)
+                                ReflectionTestUtils.getField(service,"segments");
+                        store.invalidate(77L);
+                    }
+                }
+                return answer;
+            });
+            if ((node == 3 && "legacy".equals(condition)) || (node == 1 && "legacy-entry".equals(condition))) continue;
+            for(String cap:List.of("chainSegmentProbeV1","localAck","targetProbe","segment_tcp","segment_tls"))
+                nodeSessions().get(node).getAttributes().put(cap,true);
+            if (node == 2 && "missing-transport".equals(condition))
+                nodeSessions().get(node).getAttributes().remove("segment_tls");
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"normal,4", "legacy,0", "legacy-entry,0", "missing-transport,0"})
+    void automaticallyUsesSegmentProbesAndRecoversAfterUpgrade(String condition, int probes) throws Exception {
+        var chain = segmentedFixture();
+        var calls = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        installSegmentSessions(calls, condition);
+        persistPaths(chain, new java.util.concurrent.atomic.AtomicBoolean());
+        assertEquals(ForwardChainProbeStatus.State.SWITCHED, cycle(chain).state());
+        assertEquals(probes, java.util.Collections.frequency(calls, "ProbeChainSegmentV1"));
+        assertEquals(2, java.util.Collections.frequency(calls, "TcpPing"));
+        assertEquals(1, java.util.Collections.frequency(calls, "UpdateService"));
+        var data = (JSONObject) service.topology(77L, null, null, null, null).getData();
+        if (probes == 0) {
+            assertFalse(calls.contains("PrepareChainSegmentV1"));
+            assertEquals("full", data.getString("effectivePlan"));
+            assertTrue(data.getString("degradedReason").contains("节点能力不足"));
+            assertEquals(0, data.getIntValue("sampleCount"));
+            chain.setSelectedPathIndex(1);
+            installSegmentSessions(calls, "normal");
+            data = (JSONObject) service.topology(77L, null, null, null, null).getData();
+            assertEquals("WAITING", data.getString("state"));
+            assertEquals(ForwardChainProbeStatus.State.KEPT, cycle(chain).state());
+            assertEquals(4, java.util.Collections.frequency(calls, "ProbeChainSegmentV1"));
+            assertEquals(1, java.util.Collections.frequency(calls, "UpdateService"));
+            data = (JSONObject) service.topology(77L, null, null, null, null).getData();
+        }
+        assertEquals("segmented", data.getString("effectivePlan"));
+        assertEquals(4, data.getIntValue("sampleCount"));
+    }
+
+    @Test
+    void missingEndpointDoesNotTriggerUnverifiedFallback() throws Exception {
+        var chain = segmentedFixture();
+        chain.setEndpointPortsJson("{\"3\":28201}");
+        var calls = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        installSegmentSessions(calls, "normal");
+        assertEquals(ForwardChainProbeStatus.State.FAILED, cycle(chain).state());
+        assertTrue(calls.isEmpty());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"mismatch","disconnect","cancel"})
+    void untrustedRoundCannotWrite(String condition)throws Exception{
+        var chain=segmentedFixture();
+        var calls=new java.util.concurrent.CopyOnWriteArrayList<String>();
+        installSegmentSessions(calls,condition);
+        var result=cycle(chain);
+        assertFalse(calls.contains("UpdateService"));
+        assertTrue(result.state()==ForwardChainProbeStatus.State.FAILED || result.state()==ForwardChainProbeStatus.State.CANCELLED);
+        var d=(JSONObject)service.topology(77L,null,null,null,null).getData();
+        assertFalse(d.toJSONString().contains("a".repeat(64)));
+        if("cancel".equals(condition))assertEquals("WAITING",d.getString("state"));
+    }
+
+    @Test
+    void exhaustedSegmentBudgetPreservesRouteWithoutFallingBackAndCanRecover() throws Exception {
+        var chain = segmentedFixture();
+        var calls = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        installSegmentSessions(calls, "normal");
+        persistPaths(chain, new java.util.concurrent.atomic.AtomicBoolean());
+        var noCapacity = mock(ForwardChainProbeExecutor.class, invocation -> {
+            if (invocation.getMethod().getName().equals("probeSegments")) return null;
+            return invocation.getMethod().invoke(executor, invocation.getArguments());
+        });
+        ReflectionTestUtils.setField(service, "probeExecutor", noCapacity);
+        assertEquals(ForwardChainProbeStatus.State.FAILED, cycle(chain).state());
+        assertFalse(calls.contains("UpdateService"));
+        assertFalse(calls.contains("TcpPing"));
+        var info = (JSONObject) service.topology(77L,null,null,null,null).getData();
+        assertEquals("PARTIAL", info.getString("state"));
+        assertEquals(4, info.getJSONArray("samples").size());
+        for (var item : info.getJSONArray("samples").toJavaList(JSONObject.class)) {
+            assertEquals("UNKNOWN", item.getString("state"));
+            assertEquals("ROUND_BUDGET", item.getString("reason"));
+        }
+        ReflectionTestUtils.setField(service, "probeExecutor", executor);
+        assertEquals(ForwardChainProbeStatus.State.SWITCHED, cycle(chain).state());
+        assertEquals(1, java.util.Collections.frequency(calls, "UpdateService"));
+        assertEquals(4, java.util.Collections.frequency(calls, "ProbeChainSegmentV1"));
+        info = (JSONObject) service.topology(77L,null,null,null,null).getData();
+        assertEquals("READY", info.getString("state"));
+        installSegmentSessions(calls, "legacy");
+        info = (JSONObject) service.topology(77L,null,null,null,null).getData();
+        assertEquals("WAITING", info.getString("state"));
+        assertNull(info.get("samples"));
+    }
+
+    @Test void segmentedFinalWriteFailureReconcilesOldRoute()throws Exception {
+        var chain=segmentedFixture();
+        var calls=new java.util.concurrent.CopyOnWriteArrayList<String>();
+        installSegmentSessions(calls,"normal");
+        persistPaths(chain,new java.util.concurrent.atomic.AtomicBoolean(true));
+        assertEquals(ForwardChainProbeStatus.State.FAILED,cycle(chain).state());
+        var d=(JSONObject)service.topology(77L,null,null,null,null).getData();
+        assertTrue(d.getJSONObject("selected").getBooleanValue("pending"));
+        assertEquals(0,d.getJSONObject("selected").getIntValue("pathIndex"));
+        assertEquals(ForwardChainProbeStatus.State.KEPT,cycle(chain).state());
+        assertFalse(JSONArray.parseArray(chain.getPathsJson()).getJSONObject(0).getBooleanValue("pathPending"));
     }
 
     @Test
@@ -453,7 +621,7 @@ class ForwardChainMultiTargetProbeTest {
         installCommandResponder(1, "entry-secret", cmd -> {
             if ("UpdateService".equals(cmd.getString("type"))) { updates.incrementAndGet(); return null; }
             JSONObject data = cmd.getJSONObject("data");
-            boolean current = "p0".equals(data.getString("chain"));
+            boolean current = "fcroute_52_0".equals(data.getString("chain"));
             boolean failed = current && "alpha.example".equals(data.getString("ip"));
             JSONObject out = new JSONObject();
             if (failed && busy.get()) out.put("replyError", "节点探测并发已满，请稍后重试");
@@ -482,7 +650,7 @@ class ForwardChainMultiTargetProbeTest {
             if ("UpdateService".equals(cmd.getString("type"))) { updates.incrementAndGet(); return null; }
             JSONObject out = new JSONObject();
             out.put("success", true);
-            out.put("averageTime", "p1".equals(cmd.getJSONObject("data").getString("chain")) ? 5 : 500);
+            out.put("averageTime", "fcroute_65_1".equals(cmd.getJSONObject("data").getString("chain")) ? 5 : 500);
             return out;
         });
         installCommandResponder(3, "exit-3", cmd -> JSONObject.of("replyError", "出口未确认"));
@@ -503,15 +671,12 @@ class ForwardChainMultiTargetProbeTest {
         var chain = twoPathChain(54, "round");
         chain.setProtocol("udp");
         chain.setProbeMode("udp_echo");
-        chain.setPathsJson(chain.getPathsJson().replace("\"port\":", "\"stunPort\":12345,\"port\":"));
+        setSingleHopPaths(chain, 12343, 12344);
         persistPaths(chain, new java.util.concurrent.atomic.AtomicBoolean());
         var counts = new java.util.concurrent.ConcurrentHashMap<String, Integer>();
         var replace = new java.util.concurrent.atomic.AtomicBoolean(false);
         var original = nodeSessions().get(2L);
         original.getAttributes().remove("chainMultiTarget");
-        chain.setPathsJson(chain.getPathsJson().replaceFirst("12345", "12344")
-                .replace("\"nodeId\":2", "\"host\":\"first\",\"nodeId\":2")
-                .replace("\"nodeId\":3", "\"host\":\"second\",\"nodeId\":3"));
         installCommandResponder(1, "entry-secret", cmd -> {
             if ("UpdateService".equals(cmd.getString("type"))) return null;
             String data = cmd.getJSONObject("data").toJSONString();
@@ -599,7 +764,7 @@ class ForwardChainMultiTargetProbeTest {
     void disconnectedIncumbentFailsOverToHealthyExit(String strategy) throws Exception {
         var chain=twoPathChain(81, strategy);
         persistPaths(chain, new java.util.concurrent.atomic.AtomicBoolean(false));
-        var active=new java.util.concurrent.atomic.AtomicReference<>("p0");
+        var active=new java.util.concurrent.atomic.AtomicReference<>("fcroute_81_0");
         var probes=new java.util.concurrent.atomic.AtomicInteger();
         var updates=new java.util.concurrent.atomic.AtomicInteger();
         try (var healthy = new java.net.ServerSocket(0, 32, java.net.InetAddress.getByName("127.0.0.1"))) {
@@ -617,7 +782,7 @@ class ForwardChainMultiTargetProbeTest {
                 }
                 assertEquals("TcpPing",command.getString("type"));
                 probes.incrementAndGet();
-                boolean isHealthyPath="p1".equals(command.getJSONObject("data").getString("chain"));
+                boolean isHealthyPath="fcroute_81_1".equals(command.getJSONObject("data").getString("chain"));
                 boolean ok=tcpReachable(isHealthyPath ? healthy.getLocalPort() : closedPort);
                 return JSONObject.of("success", ok, "averageTime", ok?8.0:0.0);
             });
@@ -625,7 +790,7 @@ class ForwardChainMultiTargetProbeTest {
             assertEquals(ForwardChainProbeStatus.State.SWITCHED,cycle(chain).state());
             assertTrue(probes.get()>0);
             assertEquals(1,updates.get());
-            assertEquals("p1",active.get());
+            assertEquals("fcroute_81_1",active.get());
             var oldPath=JSONArray.parseArray(chain.getPathsJson()).getJSONObject(0);
             assertNull(oldPath.get("available"));
             assertNull(oldPath.get("probeSamples"));
@@ -639,15 +804,9 @@ class ForwardChainMultiTargetProbeTest {
         chain.setProtocol("udp");
         chain.setProbeMode("udp_echo");
         chain.setRemoteAddr("a:80,b:80,c:80,d:80");
-        var paths = JSONArray.parseArray(chain.getPathsJson());
-        for (int i = 0; i < paths.size(); i++) {
-            var hop = paths.getJSONObject(i).getJSONArray("hops").getJSONObject(0);
-            hop.put("host","hop"+i);
-            hop.put("stunPort", 28001+i);
-        }
-        chain.setPathsJson(paths.toJSONString());
-        // Exit 2 has no recorded terminal probe stage. Exit 3 can upgrade its three-slot table.
-        chain.setEndpointPortsJson("{\"format\":2,\"endpoints\":[{\"nodeId\":3,\"suffixNodeIds\":[3],\"stunPort\":28002,\"name\":\"fcx_exit\"}]}");
+        setSingleHopPaths(chain, 27997, 28001);
+        // Only exit 3 acknowledges the upgrade from a three-slot echo table.
+        installCommandResponder(2, "exit-2", cmd -> JSONObject.of("replyError", "出口未确认"));
         installCommandResponder(3,"exit-3",cmd -> {
             assertEquals("UpdateService",cmd.getString("type"));
             return null;
@@ -656,7 +815,7 @@ class ForwardChainMultiTargetProbeTest {
         installCommandResponder(1,"entry-secret",cmd -> {
             if ("UpdateService".equals(cmd.getString("type"))) return null;
             var data = cmd.getJSONObject("data");
-            assertEquals("hop1:28002",data.getString("address"));
+            assertEquals("192.0.2.3:28002",data.getString("address"));
             indexes.add(data.getIntValue("targetIndex"));
             return JSONObject.of("success",true,"latencyMs",5);
         });
@@ -664,7 +823,8 @@ class ForwardChainMultiTargetProbeTest {
         assertEquals(List.of(0,1,2,3),indexes);
         var config = JSONObject.parseObject(chain.getEndpointPortsJson());
         assertFalse(config.containsKey("echoHosts"));
-        assertEquals(4, config.getJSONArray("endpoints").getJSONObject(0).getJSONArray("echoHosts").size());
+        assertNull(config.getJSONArray("endpoints").getJSONObject(0).get("echoHosts"));
+        assertEquals(4, config.getJSONArray("endpoints").getJSONObject(1).getJSONArray("echoHosts").size());
     }
 
     @Test

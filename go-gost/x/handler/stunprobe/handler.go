@@ -2,6 +2,7 @@ package stunprobe
 
 import (
 	"context"
+	"github.com/go-gost/x/internal/util/segment"
 	"net"
 	"strings"
 
@@ -17,6 +18,7 @@ func init() {
 }
 
 type probeHandler struct {
+	service     string
 	nextHop     string
 	echoTarget  string
 	echoTargets []string
@@ -24,8 +26,12 @@ type probeHandler struct {
 	echoKey     []byte
 }
 
-func newHandler(_ ...handler.Option) handler.Handler {
-	return &probeHandler{}
+func newHandler(opts ...handler.Option) handler.Handler {
+	var o handler.Options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return &probeHandler{service: o.Service}
 }
 
 func (h *probeHandler) Init(metadata md.Metadata) error {
@@ -67,6 +73,12 @@ func (h *probeHandler) Handle(ctx context.Context, conn net.Conn, _ ...handler.H
 	var packet [128]byte
 	n, err := conn.Read(packet[:])
 	if err != nil {
+		return err
+	}
+	if n >= 4 && string(packet[:4]) == segment.Magic {
+		if ack := segment.Answer(h.service, packet[:n]); ack != nil {
+			_, err = conn.Write(ack)
+		}
 		return err
 	}
 	reply, err := stunprobe.RelayTargets(ctx, h.nextHop, h.echoTargets, h.echoTarget, packet[:n], h.key, h.echoKey)

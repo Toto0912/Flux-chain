@@ -1,44 +1,95 @@
-import React, { useEffect } from 'react';
-import { useTheme } from '@heroui/use-theme';
+import type { ReactNode } from "react";
 
-interface ThemeProviderProps {
-  children: React.ReactNode;
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useState,
+} from "react";
+
+export type ThemeMode = "light" | "dark" | "system";
+
+// 旧版 heroui-theme 保存的是当时的系统颜色，不能视为用户主动选择。
+const storageKey = "fluxchain-theme";
+const ThemeContext = createContext<{
+  mode: ThemeMode;
+  setMode: (mode: ThemeMode) => void;
+} | null>(null);
+
+function readMode(): ThemeMode {
+  try {
+    const value = localStorage.getItem(storageKey);
+
+    return value === "light" || value === "dark" ? value : "system";
+  } catch {
+    return "system";
+  }
 }
 
-export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
-  const { theme, setTheme } = useTheme();
+export function ThemeProvider({ children }: { children: ReactNode }) {
+  const [mode, setCurrentMode] = useState(readMode);
+
+  useLayoutEffect(() => {
+    const media =
+      mode === "system"
+        ? window.matchMedia?.("(prefers-color-scheme: dark)")
+        : undefined;
+    const apply = () => {
+      const dark = mode === "dark" || !!media?.matches;
+      const root = document.documentElement;
+
+      root.classList.toggle("dark", dark);
+      root.classList.toggle("light", !dark);
+    };
+
+    apply();
+    if (!media) return;
+
+    if (media.addEventListener) {
+      media.addEventListener("change", apply);
+
+      return () => media.removeEventListener("change", apply);
+    }
+
+    // 兼容仅支持 addListener 的旧版 WebView。
+    media.addListener(apply);
+
+    return () => media.removeListener(apply);
+  }, [mode]);
 
   useEffect(() => {
-    // 确保主题与HTML class同步
-    const updateThemeClass = (currentTheme: string) => {
-      if (currentTheme === 'dark') {
-        document.documentElement.classList.add('dark');
-        document.documentElement.style.colorScheme = 'dark';
-      } else {
-        document.documentElement.classList.remove('dark');
-        document.documentElement.style.colorScheme = 'light';
+    const syncTabs = (event: StorageEvent) => {
+      if (event.key === storageKey || event.key === null) {
+        setCurrentMode(readMode());
       }
     };
 
-    // 始终跟随系统主题
-    const systemTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    if (systemTheme !== theme) {
-      setTheme(systemTheme);
+    window.addEventListener("storage", syncTabs);
+
+    return () => window.removeEventListener("storage", syncTabs);
+  }, []);
+
+  function setMode(next: ThemeMode) {
+    setCurrentMode(next);
+    try {
+      localStorage.setItem(storageKey, next);
+    } catch {
+      // 存储不可写时，本页仍可切换配色。
     }
+  }
 
-    // 监听主题变化
-    updateThemeClass(theme);
+  return (
+    <ThemeContext.Provider value={{ mode, setMode }}>
+      {children}
+    </ThemeContext.Provider>
+  );
+}
 
-    // 监听系统主题变化
-    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-    const handleThemeChange = (e: MediaQueryListEvent) => {
-      const newTheme = e.matches ? 'dark' : 'light';
-      setTheme(newTheme);
-    };
+export function useThemeMode() {
+  const value = useContext(ThemeContext);
 
-    mediaQuery.addEventListener('change', handleThemeChange);
-    return () => mediaQuery.removeEventListener('change', handleThemeChange);
-  }, [theme, setTheme]);
+  if (!value) throw new Error("useThemeMode requires ThemeProvider");
 
-  return <>{children}</>;
-}; 
+  return value;
+}

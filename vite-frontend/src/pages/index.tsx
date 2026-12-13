@@ -140,19 +140,11 @@ export default function IndexPage() {
         }
       };
 
-      // 检测暗黑模式
-      const isDarkMode = document.documentElement.classList.contains('dark') || 
-                        document.documentElement.getAttribute('data-theme') === 'dark' ||
-                        window.matchMedia('(prefers-color-scheme: dark)').matches;
-      
-      // 根据主题调整颜色
-      const trackColor = isDarkMode ? "#4a5568" : "#7db0be"; // 暗黑模式使用更深的灰蓝色
-      
       const style: CaptchaStyle = {
         bgUrl: bgImage,
         logoUrl: null,
-        moveTrackMaskBgColor: trackColor,
-        moveTrackMaskBorderColor: trackColor
+        moveTrackMaskBgColor: "var(--captcha-track)",
+        moveTrackMaskBorderColor: "var(--captcha-track)"
       };
 
       tacInstanceRef.current = new window.TAC(config, style);
@@ -311,10 +303,10 @@ export default function IndexPage() {
       {/* 版权信息 - 固定在底部，不占据布局空间 */}
       
                <div className="fixed inset-x-0 bottom-4 text-center py-4">
-               <p className="text-xs text-gray-400 dark:text-gray-500">
+               <p className="text-xs text-default-500">
                  <ProductAttribution />
                </p>
-               <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
+               <p className="text-xs text-default-500 mt-1">
                  v{ isWebView ? siteConfig.app_version : siteConfig.version}
                </p>
              </div>
@@ -331,13 +323,7 @@ export default function IndexPage() {
                 <div 
                   id="captcha-container" 
                   ref={captchaContainerRef}
-                  className="w-full flex justify-center"
-                  style={{
-                    filter: document.documentElement.classList.contains('dark') || 
-                           document.documentElement.getAttribute('data-theme') === 'dark' ||
-                           window.matchMedia('(prefers-color-scheme: dark)').matches 
-                           ? 'brightness(0.8) contrast(0.9)' : 'none'
-                  }}
+                  className="w-full flex justify-center [--captcha-track:#7db0be] dark:[--captcha-track:#4a5568] dark:brightness-80 dark:contrast-90"
                 />
               </div>
           </div>

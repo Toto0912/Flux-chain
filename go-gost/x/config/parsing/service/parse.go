@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"strings"
@@ -336,6 +337,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 	}
 
 	var setPreferredTarget func(string) bool
+	var fifoTarget func() string
 	var health *forwardhealth.Monitor
 	if forwarder, ok := h.(handler.Forwarder); ok {
 		var err error
@@ -358,6 +360,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		if p, ok := hop.(interface{ SetPreferredTarget(string) bool }); ok {
 			setPreferredTarget = p.SetPreferredTarget
 		}
+		fifoTarget = chainFIFOTarget(cfg, hop)
 		forwarder.Forward(hop)
 	}
 
@@ -394,10 +397,37 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		xservice.LoggerOption(serviceLogger),
 		xservice.TargetHealthOption(health),
 		xservice.PreferredTargetOption(setPreferredTarget),
+		xservice.FIFOTargetOption(fifoTarget),
 	)
 
 	serviceLogger.Infof("listening on %s/%s", s.Addr().String(), s.Addr().Network())
 	return s, nil
+}
+
+// Only the panel's local, ordered FIFO exits can be read without consuming a
+// rotation, drawing a random target, or inventing a request for a matcher.
+func chainFIFOTarget(cfg *config.ServiceConfig, exit hop.Hop) func() string {
+	f := cfg.Forwarder
+	if !strings.HasPrefix(cfg.Name, "fcx_") || exit == nil || f == nil || f.Hop != "" || f.Name != "" ||
+		f.Selector == nil || f.Selector.Strategy != "fifo" || len(f.Nodes) < 2 {
+		return nil
+	}
+	for _, n := range f.Nodes {
+		if n == nil || n.Matcher != nil || n.Filter != nil || n.Bypass != "" || len(n.Bypasses) != 0 ||
+			n.Host != "" || n.Path != "" || n.Protocol != "" {
+			return nil
+		}
+	}
+	network := "tcp"
+	if cfg.Handler.Type == "udp" {
+		network = "udp"
+	}
+	return func() string {
+		if n := exit.Select(context.Background(), hop.NetworkSelectOption(network)); n != nil {
+			return n.Addr
+		}
+		return ""
+	}
 }
 
 func parseForwarder(cfg *config.ForwarderConfig, log logger.Logger, health *forwardhealth.Monitor) (hop.Hop, error) {

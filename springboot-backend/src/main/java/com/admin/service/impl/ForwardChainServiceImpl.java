@@ -16,6 +16,7 @@ import com.admin.common.utils.WebSocketServer;
 import com.admin.entity.ForwardChain;
 import com.admin.entity.Node;
 import com.admin.mapper.ForwardChainMapper;
+import com.admin.service.segment.*;
 import com.admin.service.ForwardChainService;
 import com.admin.service.ForwardChainProbeExecutor;
 import com.admin.service.NodePortUsageService;
@@ -55,6 +56,17 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
     private static final String UDP_STUN = "udp_stun";
     private static final String UDP_ECHO = "udp_echo";
     private static final int UDP_ECHO_PORT = 19302;
+    private final SegmentStore segments = new SegmentStore();
+
+    @Override
+    public R topology(Long id, String known, String snapshot, String edge, Integer cursor) {
+        if (id == null) return R.err("缺少转发链ID");
+        ForwardChain chain = getById(id);
+        if (chain == null) return R.err("转发链不存在");
+        if (hasJournal(id)) return R.err("链资源正在协调");
+        return segments.read(chain, known, snapshot, edge, cursor, lastBusinessTarget(chain));
+    }
+
     @Resource private NodeService nodeService;
     @Resource private NodePortUsageService portUsageService;
     @Resource private ForwardChainProbeExecutor probeExecutor;
@@ -71,6 +83,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             chains = baseMapper.selectDisplayList();
         }
         for (ForwardChain chain : chains) {
+            chain.setTopologySummary(segments.summary(chain));
             chain.setManualProbe(probeStatuses.get(chain.getId()));
             chain.setLastBusinessTarget(lastBusinessTarget(chain));
         }
@@ -236,10 +249,11 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 ? GostUtil.ResumeService(entry.getId(), SERVICE_PREFIX + id)
                 : GostUtil.PauseService(entry.getId(), SERVICE_PREFIX + id);
         if (!success(result)) return R.err(result == null ? "节点无响应" : result.getMsg());
+        segments.invalidate(id);
         chain.setStatus(status);
         chain.setUpdatedTime(System.currentTimeMillis());
         update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ForwardChain>().eq("id", id)
-                .set("status", status).set("updated_time", chain.getUpdatedTime()));
+                .set("status", status).set(status == 1, "last_probe_time", 0L).set("updated_time", chain.getUpdatedTime()));
         if (status == 0) probeExecutor.cancelQueued(id);
         return R.ok(getById(id));
     }
@@ -1062,6 +1076,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         return journal.queryForObject("SELECT kind FROM chain_cleanup WHERE chain_id=?",String.class,id);
     }
     private void beginJournal(ForwardChain chain,String kind,ForwardChain previous) {
+        segments.invalidate(chain.getId());
         journal.update("INSERT INTO chain_cleanup(chain_id,kind,resources,previous_config) VALUES(?,?,?,?)",
                 chain.getId(),kind,JSON.toJSONString(resources(chain)),previous==null?null:JSON.toJSONString(previous));
     }
@@ -1153,7 +1168,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         // must not continually requeue earlier IDs ahead of unstarted chains.
         for (ForwardChain chain : list(new QueryWrapper<ForwardChain>()
                 .select("id", "last_probe_time", "probe_interval_ms").eq("status", 1).notInSql("id","SELECT chain_id FROM chain_cleanup").orderByAsc("last_probe_time", "id"))) {
-            if (chain.getLastProbeTime() != null && now - chain.getLastProbeTime() < chain.getProbeIntervalMs()) continue;
+            if (!segments.needsFirstRound(chain) && chain.getLastProbeTime() != null && now - chain.getLastProbeTime() < chain.getProbeIntervalMs()) continue;
             probeExecutor.submitIfIdle(chain.getId(), () -> runProbeCycle(chain.getId()));
         }
     }
@@ -1169,7 +1184,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 .map(ForwardChainTargets::extractHost).distinct().count() > hosts.size();
         if (Objects.equals(config.getJSONArray("echoHosts"), hosts)
                 || (!legacyAliases && config.getIntValue("echoHostCount", 3) >= hosts.size())) return true;
-        if (!sameDeployment(chain, getById(chain.getId())) || hasJournal(chain.getId())) return false;
+        if (!sameProbeState(chain, getById(chain.getId())) || hasJournal(chain.getId())) return false;
         List<String> addresses = hosts.stream().map(h -> formatAddress(h, normalizeUdpEchoPort(chain.getUdpEchoPort()))).toList();
         JSONArray endpoints = config.getJSONArray("endpoints");
         if (endpoints == null) return false;
@@ -1248,18 +1263,27 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         return ids.containsValue(null) ? null : new ProbeSessions(ids);
     }
 
-    private synchronized ForwardChainProbeStatus incompleteRound(ForwardChain snapshot, String message) {
+    private ForwardChainProbeStatus incompleteRound(ForwardChain snapshot, String message) {
+        return saveProbeWarning(snapshot, message, null);
+    }
+
+    private synchronized ForwardChainProbeStatus saveProbeWarning(ForwardChain snapshot, String message,
+                                                                 List<ProbeSessions> staleBackups) {
         ForwardChain current = getById(snapshot.getId());
-        if (!sameDeployment(snapshot, current) || hasJournal(snapshot.getId())) {
+        if (!sameProbeState(snapshot, current) || hasJournal(snapshot.getId())) {
             return new ForwardChainProbeStatus(State.CANCELLED, "转发链配置或状态已变更，本轮结果已作废");
         }
         JSONArray previous = JSON.parseArray(current.getPathsJson());
+        if (staleBackups != null) {
+            for (int i = 0; i < previous.size(); i++)
+                if (!trusted(staleBackups.get(i))) clearUnverifiedSamples(previous.getJSONObject(i));
+        }
         previous.getJSONObject(validPathIndex(current, previous)).put("probeWarning", message);
         if (!update(new LambdaUpdateWrapper<ForwardChain>().eq(ForwardChain::getId, current.getId())
                 .set(ForwardChain::getPathsJson, previous.toJSONString()))) {
             return new ForwardChainProbeStatus(State.FAILED, message + "，提示保存失败");
         }
-        return new ForwardChainProbeStatus(State.FAILED, message);
+        return new ForwardChainProbeStatus(staleBackups == null ? State.FAILED : State.KEPT, message);
     }
 
     private ForwardChainProbeStatus runProbeCycle(Long id) {
@@ -1274,10 +1298,72 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             update(new LambdaUpdateWrapper<ForwardChain>().eq(ForwardChain::getId, id)
                     .set(ForwardChain::getLastProbeTime, System.currentTimeMillis()));
         }
-        JSONArray paths = JSON.parseArray(chain.getPathsJson());
-        if (paths == null || paths.isEmpty()) {
-            return new ForwardChainProbeStatus(State.FAILED, "转发链没有可探测的候选路径");
+        Node entry = nodeService.getById(chain.getInNodeId());
+        JSONArray paths;
+        SegmentRound round;
+        synchronized (this) {
+            if (!sameProbeState(chain, getById(id)) || hasJournal(id))
+                return new ForwardChainProbeStatus(State.CANCELLED, "部署已更换");
+            try {
+                paths = JSON.parseArray(chain.getPathsJson());
+                int index = Objects.requireNonNullElse(chain.getSelectedPathIndex(), 0);
+                if (paths == null || paths.isEmpty() || index < 0 || index >= paths.size()
+                        || paths.getJSONObject(index) == null) {
+                    segments.rejectDeployment(id);
+                    return new ForwardChainProbeStatus(State.FAILED, "候选路径为空或已确认路径下标无效，请核对链配置");
+                }
+                round = segments.start(chain, entry == null ? "入口" : entry.getName());
+            } catch (RuntimeException malformed) {
+                segments.rejectDeployment(id);
+                return new ForwardChainProbeStatus(State.FAILED, "部署路径或端点配置异常，请核对链配置");
+            }
         }
+        try {
+            if (round.graph.invalid) {
+                round.warnings.add("部署路径或端点配置不匹配，本轮未发包");
+                if (round.graph.paths.size() == paths.size() && !round.graph.targets.isEmpty()) {
+                    round.samples = new LinkedHashMap<>();
+                    for (String key : round.graph.edges.keySet())
+                        round.samples.put(key, SegmentRound.Sample.unknown("MISSING_ENDPOINT"));
+                    segments.publish(round, chain, "KEPT_UNCERTAIN");
+                } else {
+                    segments.rejectDeployment(id);
+                }
+                return incompleteRound(chain, "部署路径或端点配置不匹配");
+            }
+            ForwardChainProbeStatus result = measureRoutes(chain, paths, round);
+            if (result.state() == State.CANCELLED || round.cancelled) return result;
+            ForwardChain saved = getById(id);
+            if (saved == null || hasJournal(id) || !Objects.equals(1, saved.getStatus()) || round.cancelled) return result;
+            if (round.verifier == null) {
+                int old = validPathIndex(chain, paths);
+                var previous = JSON.parseArray(chain.getPathsJson()).getJSONObject(old);
+                round.verifier = new RouteVerifier(round, old, previous.getString("activeTarget"));
+                if (!round.useSegments()) {
+                    var confirmed = JSON.parseArray(saved.getPathsJson());
+                    int index = validPathIndex(saved, confirmed);
+                    round.verifier.recordFallback(round, index, confirmed.getJSONObject(index).getString("activeTarget"));
+                }
+            }
+            if (result.state() == State.FAILED)
+                round.warnings.add(round.verifier.uncertain ? "证据不足，保留上次确认路径" : "本轮未完成，请核对节点状态和回执");
+            segments.publish(round, saved, decisionReason(result, round.verifier));
+            return result;
+        } finally {
+            segments.finish(round);
+        }
+    }
+
+    private static String decisionReason(ForwardChainProbeStatus result, RouteVerifier v) {
+        if (result.state() == State.FAILED || v.uncertain) return "KEPT_UNCERTAIN";
+        if (v.checked.values().stream().noneMatch(a -> a.ms() != null)) return "NO_VERIFIED_PATH";
+        if (result.state() != State.SWITCHED) return "KEPT_THRESHOLD";
+        if (v.improvement != null || !v.hasIncumbent) return "SWITCHED_LATENCY";
+        return v.coverage ? "SWITCHED_COVERAGE" : "SWITCHED_FAILURE";
+    }
+
+    private ForwardChainProbeStatus measureRoutes(ForwardChain chain,JSONArray paths,SegmentRound round) {
+        Long id=chain.getId();
         try {
             // Collect the entire round before publishing results and choosing a path.
             List<String> targets = ForwardChainTargets.effectiveTargets(chain);
@@ -1287,7 +1373,8 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 return new ForwardChainProbeStatus(State.FAILED, "转发链缺少可探测的目标地址");
             }
             ProbeSessions entrySession = probeSessions(chain, List.of());
-            if (entrySession == null) return incompleteRound(chain, PROBE_SESSION_WARNING);
+            if (entrySession == null || !round.current(chain.getInNodeId()) || !round.stillValid())
+                return incompleteRound(chain, PROBE_SESSION_WARNING);
             Map<Long, ProbeSessions> exitSessions = new HashMap<>();
             List<Long> pathExits = new ArrayList<>();
             for (int i = 0; i < paths.size(); i++) {
@@ -1305,6 +1392,8 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 }
             }
             List<ProbeSessions> pathSessions = pathExits.stream().map(exit -> exit == null ? entrySession : exitSessions.get(exit)).toList();
+            if (round.useSegments()) return verifySegments(round, paths, pathSessions, stunKey);
+            // Only compatibility and capacity fallback measure every path without segment commands.
             boolean pairs = !udpStun && targets.size() > 1 && "latency".equals(chain.getStrategy());
             boolean coverage = !udpStun && targets.size() > 1
                     && ("round".equals(chain.getStrategy()) || "rand".equals(chain.getStrategy()));
@@ -1323,12 +1412,12 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 if (attempt > 0) {
                     synchronized (this) {
                         ForwardChain current = getById(id);
-                        if (!sameDeployment(chain, current) || hasJournal(id)) {
+                        if (!sameProbeState(chain, current) || hasJournal(id)) {
                             return new ForwardChainProbeStatus(State.CANCELLED, "转发链配置或状态已变更，本轮结果已作废");
                         }
                     }
                 }
-                if (!entrySession.current()) return incompleteRound(chain, PROBE_SESSION_WARNING);
+                if (!round.current(chain.getInNodeId())) return incompleteRound(chain, PROBE_SESSION_WARNING);
                 final int targetIndex = attempt;
                 final String probeTargetLabel;
                 final String tcpHost;
@@ -1348,15 +1437,20 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                     tcpHost = ForwardChainTargets.extractHost(targetAddr);
                     tcpPort = ForwardChainTargets.extractPort(targetAddr);
                 }
+                // A worker that did not complete must never contribute a previous round's reading.
+                var readings = new RouteVerifier.Reading[paths.size()];
                 probeExecutor.probePaths(paths.size(), index -> {
-                    if (trusted(pathSessions.get(index))) {
-                        WebSocketServer.withProbeSessions(entrySession.ids(), () -> {
+                    if (!round.cancelled && trusted(pathSessions.get(index))) {
+                        WebSocketServer.withProbeSessions(round.sessions, () -> {
                             probePath(chain, paths.getJSONObject(index), stunKey, targetIndex, tcpHost, tcpPort, probeTargetLabel);
+                            readings[index] = reading(paths.getJSONObject(index));
                             return null;
                         });
                     }
                 });
+                if (round.cancelled)return new ForwardChainProbeStatus(State.CANCELLED,"部署已更换");
                 boolean anyAvailable = false;
+                boolean inconclusive = false;
                 for (int i = 0; i < paths.size(); i++) {
                     JSONObject path = paths.getJSONObject(i);
                     if (!trusted(pathSessions.get(i))) {
@@ -1365,16 +1459,22 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                         continue;
                     }
                     if (path.getBooleanValue("probeBusy")) return incompleteRound(chain, "节点探测并发已满，本轮采样未完成，等待下次探测");
+                    var actual = readings[i];
+                    if (actual == null) return incompleteRound(chain, "路径采样未完成，保留上次确认路径");
+                    inconclusive |= "UNKNOWN".equals(actual.state());
+                    round.fallbackReadings.put(new RouteVerifier.Pair(i, targetIndex), actual);
                     anyAvailable |= Boolean.TRUE.equals(path.getBoolean("available"));
                     if (coverage || pairs) {
                         rows.get(i).add(path.getDouble("latencyMs"));
                         JSONObject sample = new JSONObject();
                         sample.put("target", probeTargetLabel);
+                        sample.put("state", actual.state());
                         sample.put("latencyMs", path.getDouble("latencyMs"));
                         sample.put("error", path.getString("error"));
                         path.getJSONArray("probeSamples").add(sample);
                     }
                 }
+                if (inconclusive) return incompleteRound(chain, "整链探测结果待核实，保留上次确认路径");
                 if (!coverage && !pairs && anyAvailable) break;
             }
             if (coverage || pairs) {
@@ -1384,18 +1484,37 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                             .mapToDouble(Double::doubleValue).summaryStatistics();
                     path.put("available", stats.getCount() > 0);
                     path.put("latencyMs", stats.getCount() == 0 ? null : pairs ? stats.getMin() : stats.getAverage());
-                    path.put("error", stats.getCount() == 0 ? "本轮采样目标均不可达" : null);
+                    var samples = path.getJSONArray("probeSamples");
+                    boolean incomplete = samples == null || samples.stream()
+                            .anyMatch(s -> "UNKNOWN".equals(((JSONObject) s).getString("state")));
+                    path.put("error", stats.getCount() > 0 ? null : incomplete ? "本轮采样结果待核实" : "本轮采样目标均不可达");
                     path.remove("probeTarget");
                 }
             }
             int current = validPathIndex(chain, paths);
             Long currentExit = pathExits.get(current);
-            boolean keepDisconnected = currentExit != null && !trusted(pathSessions.get(current)) && !WebSocketServer.online(currentExit)
+            boolean checkDisconnected = currentExit != null && !trusted(pathSessions.get(current)) && !WebSocketServer.online(currentExit)
                     && paths.stream().anyMatch(p -> Boolean.TRUE.equals(((JSONObject)p).getBoolean("available")))
-                    && entrySession.current() && incumbentStillReachable(chain, paths.getJSONObject(current), targets, stunKey, entrySession);
+                    && entrySession.current();
+            var disconnected = checkDisconnected
+                    ? checkIncumbent(chain, paths.getJSONObject(current), targets, stunKey, entrySession)
+                    : null;
             synchronized (this) {
-                if (!entrySession.current()) return incompleteRound(chain, PROBE_SESSION_WARNING);
-                return applyProbeResults(chain, paths, rows, pathSessions, keepDisconnected);
+                if (round.cancelled)return new ForwardChainProbeStatus(State.CANCELLED,"部署已更换");
+                if (!round.stillValid()) {
+                    // Indexed probes already isolate a replaced exit. Discard its old measurements
+                    // even when it was only a backup, without changing the confirmed route.
+                    if (trusted(pathSessions.get(current)) && round.current(chain.getInNodeId())
+                            && pathSessions.stream().anyMatch(s -> s != null && !s.current())) {
+                        return saveProbeWarning(chain, PROBE_SESSION_WARNING, pathSessions);
+                    }
+                    return incompleteRound(chain, PROBE_SESSION_WARNING);
+                }
+                if (disconnected == IncumbentStatus.UNKNOWN)
+                    return incompleteRound(chain, "当前出口控制连接已断开，入口探测结果待核实，保留上次确认路径");
+                var frozen = new ProbeSessions(Map.copyOf(round.sessions));
+                var pinned = pathSessions.stream().map(s -> s == null ? null : frozen).toList();
+                return applyProbeResults(chain, paths, rows, pinned, disconnected == IncumbentStatus.REACHABLE);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -1404,34 +1523,131 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         }
     }
 
+    private RouteVerifier.Reading reading(JSONObject p) {
+        boolean ok=p.getBooleanValue("available");
+        boolean unknown=p.getBooleanValue("probeBusy")||p.getBooleanValue("inconclusive");
+        return new RouteVerifier.Reading(ok?"UP":unknown?"UNKNOWN":"DOWN",ok?p.getDouble("latencyMs"):null,System.currentTimeMillis());
+    }
+
+    private ForwardChainProbeStatus verifySegments(SegmentRound r,JSONArray paths,List<ProbeSessions> sessions,String stunKey)
+            throws InterruptedException {
+        var chain=r.chain;
+        r.collect(probeExecutor);
+        if(r.cancelled)return new ForwardChainProbeStatus(State.CANCELLED,"链配置已变更");
+        int old=validPathIndex(chain,paths);
+        var incumbent=paths.getJSONObject(old);
+        var v=new RouteVerifier(r,old,incumbent.getString("activeTarget"));
+        r.verifier=v;
+        if(!r.current(chain.getInNodeId()) || !r.stillValid())return incompleteRound(chain,PROBE_SESSION_WARNING);
+        if(r.samples.values().stream().anyMatch(s->"ROUND_BUDGET".equals(s.reason())||"BUSY".equals(s.reason()))) {
+            v.uncertain=true;
+            return incompleteRound(chain,"本轮探测预算耗尽或节点繁忙，保留当前路径");
+        }
+        // The segment collection deadline has already sealed its samples. Bound verification separately.
+        long verifyUntil = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(r.budgetMs());
+        boolean indexedEcho = r.graph.echo && "udp".equals(chain.getProtocol()) && r.graph.targets.size() > 1;
+        v.verify(probeExecutor,pair->{
+            if(r.cancelled||!r.current(chain.getInNodeId())||System.nanoTime()>=verifyUntil||Thread.currentThread().isInterrupted())return null;
+            // An exit that did not acknowledge its echo table may map an index to a different host.
+            if (indexedEcho && !trusted(sessions.get(pair.path()))) return null;
+            String target=r.graph.targets.get(pair.target());
+            var p=new JSONObject(paths.getJSONObject(pair.path()));
+            WebSocketServer.withBudget(verifyUntil, () -> WebSocketServer.withProbeSessions(r.sessions, () -> {
+                probePath(chain, p, stunKey, pair.target(), ForwardChainTargets.extractHost(target),
+                        ForwardChainTargets.extractPort(target), r.graph.stun ? null : target);
+                return true;
+            }));
+            return reading(p);
+        });
+        synchronized(this){
+            var latest=getById(chain.getId());
+            if(r.cancelled || !sameProbeState(chain,latest) || hasJournal(chain.getId()))
+                return new ForwardChainProbeStatus(State.CANCELLED,"部署或已确认路径已变更");
+            boolean pending=incumbent.getBooleanValue("pathPending")||incumbent.getBooleanValue("pairPending");
+            // A failed first pin has no confirmed target to restore. Reconfirm both ends
+            // with a verified pair, even if the first target is still down.
+            r.reconciling = pending;
+            if (pending && v.hasIncumbent) v.winner = v.current;
+            var chosen=r.graph.paths.get(v.winner.path());
+            boolean missing=chosen.links().stream().anyMatch(id->!r.current(r.graph.edges.get(id).destNodeId()));
+            boolean stillUp=v.checked.entrySet().stream().anyMatch(e->e.getKey().path()==old&&e.getValue().ms()!=null);
+            if(v.uncertain||!r.stillValid()||System.nanoTime()>=verifyUntil||
+                    missing||!trusted(sessions.get(v.winner.path()))||
+                    (stillUp && r.samples.values().stream().anyMatch(s->"UNKNOWN".equals(s.state())))){
+                r.verificationBudgetExhausted = System.nanoTime() >= verifyUntil;
+                v.uncertain=true;
+                return incompleteRound(chain,"分段或整链证据不足，保留上次确认路径");
+            }
+            List<List<Double>> rows=new ArrayList<>();
+            for(int i=0;i<paths.size();i++){
+                var p=paths.getJSONObject(i);
+                p.remove("probeWarning");p.remove("probeSamples");p.remove("probeTarget");p.remove("probeBusy");
+                p.remove("inconclusive");
+                p.remove("lastProbeTime");p.remove("latencyMs");p.remove("available");
+                var list=new JSONArray();
+                var stats=new DoubleSummaryStatistics();
+                var row=new ArrayList<Double>();
+                for(int t=0;t<v.width;t++){
+                    var a=v.at(i,t);
+                    row.add(a==null?null:a.ms());
+                    if(a==null)continue;
+                    p.put("lastProbeTime",a.at());
+                    String address=r.graph.targets.get(t);
+                    if(!v.pairs&&!v.coverage&&!r.graph.stun)p.put("probeTarget",address);
+                    list.add(JSONObject.of("target",address,"latencyMs",a.ms(),"state",a.state(),
+                            "error",a.ms()==null?"整链验证失败":null));
+                    if(a.ms()!=null)stats.accept(a.ms());
+                }
+                if(v.coverage||v.pairs) {rows.add(row);p.put("probeSamples",list);}
+                p.put("verified",!list.isEmpty());
+                p.put("error",list.isEmpty()?"本轮未验证":stats.getCount()==0?"整链验证失败":null);
+                if(!list.isEmpty())p.put("available",stats.getCount()>0);
+                if(stats.getCount()>0)p.put("latencyMs",v.coverage?stats.getAverage():stats.getMin());
+            }
+            // Freeze the sessions on the actual command thread, including single-target chains.
+            var pinned=new ArrayList<>(sessions);
+            pinned.set(v.winner.path(),new ProbeSessions(Map.copyOf(r.sessions)));
+            return commitResults(chain,paths,rows,pinned,false,v);
+        }
+    }
+
     // Evidence from a disconnected incumbent is only used to avoid a disruptive
     // switch. It is never used as a latency or coverage sample.
-    private boolean incumbentStillReachable(ForwardChain chain, JSONObject incumbent, List<String> targets,
+    private enum IncumbentStatus { REACHABLE, DOWN, UNKNOWN }
+
+    private IncumbentStatus checkIncumbent(ForwardChain chain, JSONObject incumbent, List<String> targets,
                                            String key, ProbeSessions entry) {
         boolean udp = usesUdpProbe(chain);
-        if (udp && "quic".equals(chain.getProtocol())) return false;
+        if (udp && "quic".equals(chain.getProtocol())) return IncumbentStatus.UNKNOWN;
         String pinned = configuredTarget(targets, incumbent.getString("activeTarget"));
         if (udp && (targets.isEmpty() || (pinned != null && UDP_ECHO.equals(chain.getProbeMode())
                 && !ForwardChainTargets.hostKey(ForwardChainTargets.extractHost(pinned)).equals(
-                        ForwardChainTargets.hostKey(ForwardChainTargets.extractHost(targets.get(0))))))) return false;
+                ForwardChainTargets.hostKey(ForwardChainTargets.extractHost(targets.get(0))))))) return IncumbentStatus.UNKNOWN;
         List<String> checks = udp ? targets.subList(0, 1) : pinned == null ? targets : List.of(pinned);
         for (String target : checks) {
-            if (!entry.current()) break;
+            if (!entry.current()) return IncumbentStatus.UNKNOWN;
             JSONObject sample = new JSONObject(incumbent);
             String host = ForwardChainTargets.extractHost(target);
             WebSocketServer.withProbeSessions(entry.ids(), () -> {
                 probePath(chain, sample, key, 0, host, ForwardChainTargets.extractPort(target), target);
                 return null;
             });
-            if (entry.current() && sample.getBooleanValue("available")) return true;
+            if (!entry.current() || sample.getBooleanValue("inconclusive") || sample.getBooleanValue("probeBusy"))
+                return IncumbentStatus.UNKNOWN;
+            if (sample.getBooleanValue("available")) return IncumbentStatus.REACHABLE;
         }
-        return false;
+        return IncumbentStatus.DOWN;
     }
 
     private synchronized ForwardChainProbeStatus applyProbeResults(ForwardChain chain, JSONArray fresh, List<List<Double>> rows, List<ProbeSessions> pathSessions, boolean keepDisconnected) {
+        return commitResults(chain,fresh,rows,pathSessions,keepDisconnected,null);
+    }
+
+    private ForwardChainProbeStatus commitResults(ForwardChain chain,JSONArray fresh,List<List<Double>> rows,
+            List<ProbeSessions> pathSessions,boolean keepDisconnected,RouteVerifier verified) {
         Long id = chain.getId();
         ForwardChain updated = getById(id);
-        if (!sameDeployment(chain, updated) || hasJournal(id)) {
+        if (!sameProbeState(chain, updated) || hasJournal(id)) {
             return new ForwardChainProbeStatus(State.CANCELLED, "转发链配置或状态已变更，本轮结果已作废");
         }
 
@@ -1456,9 +1672,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             return new ForwardChainProbeStatus(saved && keepDisconnected ? State.KEPT : State.FAILED, saved ? message : "保存探测结果失败");
         }
         if (!rows.isEmpty() && "latency".equals(updated.getStrategy())) {
-            return applyFastestPair(updated, fresh, rows, oldSelected, pathSessions);
+            return applyFastestPair(updated, fresh, rows, oldSelected, pathSessions, verified);
         }
-        int selected = rows.isEmpty()
+        int selected = verified!=null ? verified.winner.path() : rows.isEmpty()
                 ? ForwardChainSelection.choosePath(latencies, availability, oldSelected, updated.getSwitchThresholdMs())
                 : ForwardChainSelection.chooseByCoverage(rows, oldSelected, updated.getSwitchThresholdMs());
         ProbeSessions sessions = pathSessions.get(selected);
@@ -1498,7 +1714,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         return saved ? result : new ForwardChainProbeStatus(State.FAILED, "保存探测结果失败");
     }
 
-    private ForwardChainProbeStatus applyFastestPair(ForwardChain chain, JSONArray paths, List<List<Double>> rows, int oldPath, List<ProbeSessions> pathSessions) {
+    private ForwardChainProbeStatus applyFastestPair(ForwardChain chain, JSONArray paths, List<List<Double>> rows, int oldPath, List<ProbeSessions> pathSessions,RouteVerifier verified) {
         List<String> targets = ForwardChainTargets.effectiveTargets(chain);
         boolean echo = UDP_ECHO.equals(chain.getProbeMode());
         List<String> hosts = echo ? ForwardChainTargets.distinctHosts(targets).stream().map(ForwardChainTargets::hostKey).toList() : List.of();
@@ -1510,7 +1726,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         Double incumbentTime = null;
         int selected = oldPath;
         String target = oldTarget;
-        for (int i = 0; i < rows.size(); i++) {
+        if (verified == null) for (int i = 0; i < rows.size(); i++) {
             for (int j = 0; j < targets.size(); j++) {
                 String address = targets.get(j);
                 int column = echo ? hosts.indexOf(ForwardChainTargets.hostKey(ForwardChainTargets.extractHost(address))) : j;
@@ -1527,6 +1743,18 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         if (incumbentTime != null && incumbentTime - best <= chain.getSwitchThresholdMs()) {
             selected = oldPath;
             target = oldTarget;
+        }
+        if(verified!=null){
+            selected=verified.winner.path();
+            int column=verified.winner.target();
+            target=oldTarget;
+            var reading = verified.at(selected, column);
+            if (reading != null && reading.ms() != null) {
+                best = reading.ms();
+                if(!echo)target=targets.get(column);
+                else if(oldTarget==null||!ForwardChainTargets.hostKey(ForwardChainTargets.extractHost(oldTarget)).equals(hosts.get(column)))
+                    target=targets.stream().filter(a->ForwardChainTargets.hostKey(ForwardChainTargets.extractHost(a)).equals(hosts.get(column))).findFirst().orElseThrow();
+            }
         }
         ProbeSessions sessions = pathSessions.get(selected);
         if (!trusted(sessions)) return incompleteRound(chain, PROBE_SESSION_WARNING);
@@ -1598,6 +1826,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         Long entryId = chain.getInNodeId();
         path.put("available", false);
         path.put("latencyMs", null);
+        path.remove("inconclusive");
+        path.remove("probeBusy");
+        path.remove("verified");
         path.put("error", "该路径探测未完成");
         path.put("probeTarget", probeTargetLabel);
         try {
@@ -1626,9 +1857,14 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 path.put("probeBusy", true);
                 return;
             }
-            Double latency = data.getDouble(udpProbe ? "latencyMs" : "averageTime");
-            boolean ok = success(result) && Boolean.TRUE.equals(data.getBoolean("success"))
-                    && latency != null && Double.isFinite(latency) && latency >= 0;
+            Object raw = data.get(udpProbe ? "latencyMs" : "averageTime");
+            Double latency = raw instanceof Number n ? n.doubleValue() : null;
+            boolean inconclusive = data.getBooleanValue("inconclusive");
+            boolean ok = success(result) && Boolean.TRUE.equals(data.get("success")) && !inconclusive
+                    && latency != null && Double.isFinite(latency) && latency >= 0 && latency <= chain.getProbeTimeoutMs();
+            boolean measuredFailure = success(result) ? Boolean.FALSE.equals(data.get("success"))
+                    : Boolean.TRUE.equals(data.get("dataFailure"));
+            if (!ok && (inconclusive || !measuredFailure)) path.put("inconclusive", true);
             path.put("available", ok);
             path.put("latencyMs", ok ? latency : null);
             String error = data.getString("errorMessage");
@@ -1637,9 +1873,17 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         } catch (Exception e) {
             path.put("available", false);
             path.put("latencyMs", null);
+            path.put("inconclusive",true);
             path.put("error", "探测失败：" + e.getMessage());
         }
         path.put("lastProbeTime", System.currentTimeMillis());
+    }
+
+    // A pending acknowledgement can change without a redeployment or updated_time change.
+    private boolean sameProbeState(ForwardChain snapshot, ForwardChain current) {
+        return sameDeployment(snapshot, current)
+                && Objects.equals(snapshot.getSelectedPathIndex(), current.getSelectedPathIndex())
+                && Objects.equals(snapshot.getPathsJson(), current.getPathsJson());
     }
 
     private boolean sameDeployment(ForwardChain snapshot, ForwardChain current) {

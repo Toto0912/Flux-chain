@@ -24,6 +24,13 @@ public class ForwardChainController {
     @LogAnnotation @RequireRole @PostMapping("/update-order")
     public R updateOrder(@RequestBody OrderRequest body) { return service.updateOrder(body.ids()); }
 
+    public record TopologyRequest(Long id, String knownSnapshotId, String snapshotId, String logicalEdgeId, Integer cursor) {}
+
+    @RequireRole @PostMapping("/topology")
+    public R topology(@RequestBody TopologyRequest body) {
+        return service.topology(body.id(), body.knownSnapshotId(), body.snapshotId(), body.logicalEdgeId(), body.cursor());
+    }
+
     @LogAnnotation @RequireRole @PostMapping("/probe")
     public R probe(@RequestBody ProbeRequest body) { return service.requestProbe(body.id()); }
 

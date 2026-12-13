@@ -97,7 +97,7 @@ const Network = {
     });
   },
 
-  post: function<T = any>(path: string = '', data: any = {}): Promise<ApiResponse<T>> {
+  post: function<T = any>(path: string = '', data: any = {}, signal?: AbortSignal): Promise<ApiResponse<T>> {
     return new Promise(function(resolve) {
       // 如果baseURL是默认值且是WebView环境，说明没有设置面板地址
       if (baseURL === '') {
@@ -106,6 +106,7 @@ const Network = {
       }
 
       axios.post(path, data, {
+        signal,
         timeout: 30000,
         headers: {
           "Authorization": window.localStorage.getItem('token'),

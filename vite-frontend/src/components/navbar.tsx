@@ -9,6 +9,7 @@ import { isWebViewFunc } from '@/utils/panel';
 import { useNavigate } from "react-router-dom";
 
 import { Logo } from "@/components/icons";
+import { ThemeSwitcher } from "@/components/theme-switcher";
 import { siteConfig, getCachedConfig } from "@/config/site";
 
 export const Navbar = () => {
@@ -64,21 +65,21 @@ export const Navbar = () => {
 
   return (
     <>
-      <HeroUINavbar maxWidth="xl" position="sticky" height="60px" className="shrink-0">
-        <NavbarContent className="basis-1/5 sm:basis-full" justify="start">
-          <NavbarBrand className="gap-2 max-w-fit">
+      <HeroUINavbar maxWidth="full" position="sticky" height="60px" className="shrink-0">
+        <NavbarContent className="min-w-0 flex-1" justify="start">
+          <NavbarBrand className="min-w-0">
             <Link
-              className="flex justify-start items-center gap-2 max-w-[200px] sm:max-w-none"
+              className="flex min-w-0 items-center gap-2"
               color="foreground"
               href="/"
             >
-              <Logo size={24} />
+              <Logo className="shrink-0" size={24} />
               <p className="font-bold text-inherit truncate">{appName}</p>
             </Link>
           </NavbarBrand>
         </NavbarContent>
 
-        <NavbarContent className="basis-1/5 sm:basis-full" justify="end">
+        <NavbarContent className="shrink-0 grow-0 gap-2" justify="end">
           {/* WebView设置图标 */}
           {isWebView && (
             <button
@@ -92,6 +93,7 @@ export const Navbar = () => {
               </svg>
             </button>
           )}
+          <ThemeSwitcher />
         </NavbarContent>
       </HeroUINavbar>
     </>

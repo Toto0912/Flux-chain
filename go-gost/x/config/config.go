@@ -27,6 +27,20 @@ var (
 	globalMux sync.RWMutex
 )
 
+// ServiceSnapshot avoids copying all route combinations for each physical probe.
+func ServiceSnapshot(name string) *ServiceConfig {
+	globalMux.RLock()
+	defer globalMux.RUnlock()
+	if global != nil {
+		for _, s := range global.Services {
+			if s != nil && s.Name == name {
+				return cloneValue(reflect.ValueOf(s)).Interface().(*ServiceConfig)
+			}
+		}
+	}
+	return nil
+}
+
 func Global() *Config {
 	globalMux.RLock()
 	defer globalMux.RUnlock()

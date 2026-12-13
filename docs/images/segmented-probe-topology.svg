@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 606" width="1280" height="606" role="img" aria-labelledby="topoTitle topoDesc">
+  <title id="topoTitle">FluxChain 延迟拓扑设计示意</title>
+  <desc id="topoDesc">入口 E 到中转 A 超时。当前路径从 E 经过 B 和 C 到 T1，分段估算 111.8 毫秒，整链实测 118.6 毫秒。全部为示例数据。</desc>
+  <defs>
+    <linearGradient id="sky" x2=".84" y2="1">
+      <stop stop-color="var(--net-canvas,#fbf7ef)"/><stop offset=".5" stop-color="var(--net-wash,#fcf9f2)"/><stop offset="1" stop-color="var(--net-end,#f5f7ef)"/>
+    </linearGradient>
+    <linearGradient id="sea" x1="0" x2="1" y1="0" y2="0">
+      <stop stop-color="var(--net-blue,#1264bf)"/><stop offset="1" stop-color="var(--net-path,#008575)"/>
+    </linearGradient>
+    <linearGradient id="badge" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#14c7ae"/><stop offset="1" stop-color="#2080ed"/>
+    </linearGradient>
+    <filter id="soft" x="-60%" y="-60%" width="220%" height="230%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+    <style>
+      @media screen and (prefers-color-scheme: dark) { svg:root { --net-canvas:#071b30;--net-wash:#091f35;--net-end:#09283a;--net-card:#102a43;--net-selected:#0e3842;--net-ink:#ecf5ff;--net-quiet:#adc5db;--net-label:#c3dcf1;--net-border:#284965;--net-outline:#416482;--net-blue:#73c6ff;--net-sky:#153f60;--net-focus:#87d5ff;--net-line:#547f9c;--net-unknown:#98b3cd;--net-chip:#1c3b56;--net-icon:#a1bfd6;--net-green:#67f3ce;--net-path:#43e2c2;--net-mint:#10463f;--net-mintBorder:#257765;--net-down:#ff9099;--net-badText:#ffabb0;--net-badBg:#533142;--net-badCard:#342738;--net-badBorder:#b65e70;--net-shade:#010f1d } }
+
+      .topo text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: var(--net-ink,#302e2a) }
+      .topo .title { font-size: 25px; font-weight: 700 }
+      .topo .meta { font-size: 16px; fill: var(--net-quiet,#665f55) }
+      .topo .kind { font-size: 16px; fill: var(--net-quiet,#665f55); font-weight: 500 }
+      .topo .name { font-size: 19px; font-weight: 700 }
+      .topo .big { font-family: "Segoe UI", Arial, sans-serif; font-size: 30px; font-weight: 700 }
+      .topo .reading { font-size: 16px; font-weight: 600; fill: var(--net-label,#445b71) }
+      .topo .pillBad { fill:var(--net-badBg,#ffe8e7);stroke:var(--net-badBorder,#f09da3) }
+      .topo .blue { fill: var(--net-blue,#1264bf) }
+      .topo .mint { fill: var(--net-green,#006858) }
+      .topo .coral { fill: var(--net-badText,#ad2839) }
+      .topo .edge { fill: none; stroke: var(--net-line,#8ba1b1); stroke-width: 2.5; stroke-linecap: round }
+      .topo .down { stroke: var(--net-down,#c8424d); stroke-width: 2.5; stroke-dasharray: 6 8 }
+      .topo .current { stroke: var(--net-path,#008575); stroke-width: 4 }
+      .topo .pill { fill: var(--net-card,#fffdf8); stroke: var(--net-outline,#d4d8da) }
+      .topo .pillOn { fill: var(--net-mint,#dbf5eb); stroke: var(--net-mintBorder,#86ceb9) }
+      .topo .icon { fill: none; stroke: var(--net-icon,#476983); stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round }
+      .topo .navyIcon { stroke: var(--net-blue,#1264bf) }
+      .topo .mintIcon { stroke: var(--net-green,#006858) }
+      .topo .alertIcon { stroke: var(--net-down,#c8424d) }
+      .topo .motion { pointer-events: none }
+      .topo .alt { display: none }
+      @media (prefers-reduced-motion: reduce), print { .topo .motion { display: none } }
+    </style>
+    <g id="base">
+      <circle cy="6" r="37" fill="var(--net-shade,#234c6a)" opacity=".12" filter="url(#soft)"/>
+      <circle r="36" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.5"/>
+    </g>
+    <g id="mintBase">
+      <circle r="44" fill="var(--net-mint,#dbf5eb)"/>
+      <circle r="36" fill="var(--net-card,#fffdf8)" stroke="var(--net-path,#008575)" stroke-width="2.5"/>
+    </g>
+    <g id="blueBase">
+      <circle r="44" fill="var(--net-sky,#e3f2ff)"/>
+      <circle r="36" fill="var(--net-card,#fffdf8)" stroke="var(--net-blue,#1264bf)" stroke-width="2.5"/>
+    </g>
+    <g id="rack">
+      <rect x="-16" y="-15" width="32" height="12" rx="4"/>
+      <rect x="-16" y="3" width="32" height="12" rx="4"/>
+      <path d="M-10-9H-9M-10 9H-9M4-9H10M4 9H10"/>
+    </g>
+    <g id="exit">
+      <path d="M2-15H-12Q-16-15-16-11V11Q-16 15-12 15H2M-4 0H17M9-8L17 0L9 8"/>
+    </g>
+    <clipPath id="plotArea"><rect x="16" y="100" width="1248" height="440"/></clipPath>
+    <g id="spark">
+      <circle r="10" fill="#3dd3bf" opacity=".23"/><circle r="5" fill="white" stroke="var(--net-path,#008575)" stroke-width="2.4"/>
+    </g>
+  </defs>
+  <g class="topo">
+    <rect x="1" y="1" width="1278" height="604" rx="26" fill="var(--net-card,#fffdf8)" stroke="var(--net-border,#e8e1d5)" stroke-width="2"/>
+    <rect x="16" y="100" width="1248" height="440" rx="22" fill="url(#sky)"/>
+    <g transform="translate(36 28)">
+      <rect width="44" height="44" rx="14" fill="url(#badge)"/>
+      <g stroke="white" fill="none" stroke-width="2.4">
+        <path d="M13 22L31 12M13 22L31 32"/>
+        <circle cx="12" cy="22" r="4" fill="white"/><circle cx="31" cy="12" r="3.5"/><circle cx="31" cy="32" r="3.5"/>
+      </g>
+      <text x="59" y="19" class="title">延迟拓扑</text>
+      <text x="59" y="46" class="meta">TLS 链路 · TCP 建连 · 示例数据</text>
+    </g>
+    <g transform="translate(666 0)">
+      <path d="M202 29V71M401 29V71" stroke="var(--net-border,#e8e1d5)"/>
+      <text x="0" y="37" class="meta">当前路径</text>
+      <text x="0" y="71" class="name mint" id="routeLabel">E → B → C → T1</text>
+      <text x="238" y="37" class="meta">分段估算</text>
+      <text x="237" y="73" class="big blue"><tspan id="sumText">111.8</tspan><tspan dx="6" font-size="17">ms</tspan></text>
+      <text x="438" y="37" class="meta">整链实测</text>
+      <text x="437" y="73" class="big"><tspan id="realText">118.6</tspan><tspan dx="6" font-size="17">ms</tspan></text>
+    </g>
+    <g text-anchor="middle" class="labels">
+      <text x="106" y="140" class="kind">入口</text>
+      <text x="462" y="140" class="kind">第 1 跳 · 中转</text>
+      <text x="818" y="140" class="kind">第 2 跳 · 出口</text>
+      <text x="1174" y="140" class="kind">业务目标</text>
+    </g>
+    <g class="edge">
+      <path id="edgeEA" d="M142 313C254 313 305 215 426 215" class="down"/>
+      <path d="M498 215H782"/>
+      <path d="M498 215C605 215 673 423 782 423"/>
+      <path id="edgeBD" d="M498 423H782"/>
+      <path id="edgeDT" d="M854 423C970 423 1029 313 1138 313"/>
+      <path d="M142 313C254 313 305 423 426 423" style="stroke:url(#sea);stroke-width:4"/>
+      <path d="M498 423C605 423 673 215 782 215" style="stroke:var(--net-canvas,#fbf7ef);stroke-width:12"/>
+      <path id="edgeBC" class="current" d="M498 423C605 423 673 215 782 215"/>
+      <path id="edgeCT" class="current" d="M854 215C970 215 1029 313 1138 313"/>
+    </g>
+    <g class="motion" clip-path="url(#plotArea)">
+      <g>
+        <animateMotion dur="3.8s" repeatCount="indefinite" path="M142 313C254 313 305 423 426 423"/>
+        <circle r="10" fill="#2094ee" opacity=".18"/><circle r="5" fill="white" stroke="var(--net-blue,#1264bf)" stroke-width="2.4"/>
+      </g>
+      <g class="usual"><animateMotion dur="3.8s" begin="-2.5s" repeatCount="indefinite" path="M498 423C605 423 673 215 782 215"/><use href="#spark"/></g>
+      <g class="usual"><animateMotion dur="3.8s" begin="-1.2s" repeatCount="indefinite" path="M854 215C970 215 1029 313 1138 313"/><use href="#spark"/></g>
+      <g class="alt"><animateMotion dur="3.8s" begin="-2.5s" repeatCount="indefinite" path="M498 423H782"/><use href="#spark"/></g>
+      <g class="alt"><animateMotion dur="3.8s" begin="-1.2s" repeatCount="indefinite" path="M854 423C970 423 1029 313 1138 313"/><use href="#spark"/></g>
+    </g>
+    <g text-anchor="middle">
+      <g transform="translate(106 313)">
+        <use href="#blueBase"/>
+        <path d="M-1-15H12Q16-15 16-11V11Q16 15 12 15H-1M-17 0H5M-3-8L5 0L-3 8" class="icon navyIcon"/>
+        <text y="66" class="name">香港 E</text>
+        <text y="101" class="meta">探测起点</text>
+      </g>
+      <g transform="translate(462 215)">
+        <use href="#base"/><circle r="36" fill="var(--net-badCard,#fff9f7)" stroke="var(--net-badBorder,#f09da3)" stroke-width="2"/>
+        <use href="#rack" class="icon alertIcon"/>
+        <circle cx="27" cy="-25" r="11" fill="var(--net-down,#c8424d)" stroke="white" stroke-width="2"/>
+        <path d="M27-30V-25M27-21V-20" stroke="var(--net-card,#fffdf8)" stroke-width="2.8" stroke-linecap="round"/>
+        <text y="66" class="name">东京 A</text>
+        <g transform="translate(0 96)">
+          <rect x="-35" y="-16" width="70" height="32" rx="16" class="pillBad"/>
+          <text y="6" class="reading coral">超时</text>
+        </g>
+      </g>
+      <g transform="translate(462 423)">
+        <use href="#mintBase"/><use href="#rack" class="icon mintIcon"/>
+        <text y="66" class="name">东京 B</text>
+        <g transform="translate(0 96)">
+          <rect x="-47" y="-16" width="94" height="32" rx="16" class="pillOn"/>
+          <text y="6" class="reading mint">12.4 ms</text>
+        </g>
+      </g>
+      <g transform="translate(818 215)" id="stationC">
+        <use href="#mintBase"/><use href="#exit" class="icon mintIcon"/>
+        <text y="66" class="name">洛杉矶 C</text>
+        <g transform="translate(0 96)" id="readingC">
+          <rect x="-47" y="-16" width="94" height="32" rx="16" class="pillOn"/>
+          <text y="6" class="reading mint">96.3 ms</text>
+        </g>
+      </g>
+      <g transform="translate(818 423)" id="stationD">
+        <use href="#base"/><use href="#exit" class="icon"/>
+        <text y="66" class="name">西雅图 D</text>
+        <g transform="translate(0 96)" id="readingD">
+          <rect x="-47" y="-16" width="94" height="32" rx="16" class="pill"/>
+          <text y="6" class="reading">90.5 ms</text>
+        </g>
+      </g>
+      <g transform="translate(1174 313)">
+        <use href="#mintBase"/>
+        <g class="icon mintIcon"><circle r="17"/><ellipse rx="7.5" ry="17"/><path d="M-17 0H17M-13-11Q0-6 13-11M-13 11Q0 6 13 11"/></g>
+        <text y="66" class="name">T1</text>
+        <g transform="translate(0 96)" id="readingT">
+          <rect x="-47" y="-16" width="94" height="32" rx="16" class="pillOn"/>
+          <text y="6" class="reading mint">3.1 ms</text>
+        </g>
+      </g>
+    </g>
+    <g transform="translate(36 573)">
+      <path d="M0 0H39" class="edge current"/><text x="51" y="6" class="meta">已确认路径</text>
+      <path d="M174 0H213" class="edge"/><text x="225" y="6" class="meta">其他可达段</text>
+      <path d="M348 0H387" class="edge down"/><text x="399" y="6" class="meta">不可达</text>
+      <path d="M489 0H528" class="edge" style="stroke:var(--net-unknown,#60758c)" stroke-dasharray="3 7"/><text x="540" y="6" class="meta">状态未知</text>
+      <text x="1207" y="6" text-anchor="end" class="meta">单段耗时 · ms</text>
+    </g>
+  </g>
+</svg>

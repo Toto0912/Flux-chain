@@ -4,6 +4,7 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 
 import { Logo } from '@/components/icons';
+import { ThemeSwitcher } from '@/components/theme-switcher';
 
 interface TabItem {
   path: string;
@@ -116,20 +117,18 @@ export default function H5Layout({
   }, [location.pathname]);
 
   return (
-    <div className="flex flex-col min-h-screen bg-gray-100 dark:bg-black">
+    <div className="flex flex-col min-h-screen bg-background text-foreground">
       {/* 顶部导航栏 */}
-      <header className="bg-white dark:bg-black shadow-sm border-b border-gray-200 dark:border-gray-600 h-14 safe-top flex-shrink-0 flex items-center justify-between px-4 relative z-10">
-        <div className="flex items-center gap-2">
-          <Logo size={20} />
-          <h1 className="text-sm font-bold text-foreground">{siteName}</h1>
+      <header className="bg-content1 shadow-sm border-b border-divider h-14 safe-top flex-shrink-0 flex items-center justify-between gap-3 px-4 relative z-10">
+        <div className="flex min-w-0 items-center gap-2">
+          <Logo className="shrink-0" size={20} />
+          <h1 className="truncate text-sm font-bold">{siteName}</h1>
         </div>
-
-        <div className="flex items-center gap-2">
-        </div>
+        <ThemeSwitcher />
       </header>
 
       {/* 主内容区域 */}
-      <main className="min-w-0 flex-1 bg-gray-100 dark:bg-black">
+      <main className="min-w-0 flex-1">
         {children}
       </main>
 
@@ -137,7 +136,7 @@ export default function H5Layout({
       <div aria-hidden className="h-[calc(4rem+var(--safe-area-bottom))] flex-shrink-0" />
 
       {/* 底部Tabbar */}
-      <nav aria-label="主导航" className="bg-white dark:bg-black border-t border-gray-200 dark:border-gray-600 h-[calc(4rem+var(--safe-area-bottom))] safe-bottom flex-shrink-0 flex items-center justify-around px-1 fixed bottom-0 left-0 right-0 z-30">
+      <nav aria-label="主导航" className="bg-content1 border-t border-divider h-[calc(4rem+var(--safe-area-bottom))] safe-bottom flex-shrink-0 flex items-center justify-around px-1 fixed bottom-0 left-0 right-0 z-30">
         {filteredTabItems.map((item) => {
           const isActive = location.pathname === item.path;
           return (
@@ -149,8 +148,8 @@ export default function H5Layout({
                 flex min-w-0 flex-col items-center justify-center flex-1 h-full
                 transition-colors duration-200 min-h-[44px]
                 ${isActive 
-                  ? 'text-primary-600 dark:text-primary-400' 
-                  : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'
+                  ? 'text-primary'
+                  : 'text-default-500 hover:text-default-700'
                 }
               `}
             >

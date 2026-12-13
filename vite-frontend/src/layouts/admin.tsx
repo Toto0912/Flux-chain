@@ -10,6 +10,7 @@ import { Input } from "@heroui/input";
 import { toast } from 'react-hot-toast';
 
 import { Logo } from '@/components/icons';
+import { ThemeSwitcher } from '@/components/theme-switcher';
 import { getTelegramStatus, updatePassword } from '@/api';
 import { safeLogout } from '@/utils/logout';
 import { siteConfig } from '@/config/site';
@@ -281,7 +282,7 @@ export default function AdminLayout({
   });
 
   return (
-          <div className={`flex ${isMobile ? 'min-h-screen' : 'h-screen'} bg-gray-100 dark:bg-black`}>
+    <div className={`flex ${isMobile ? 'min-h-screen' : 'h-screen'} bg-background text-foreground`}>
       {/* 移动端遮罩层 */}
       {isMobile && mobileMenuVisible && (
         <button type="button" aria-label="关闭移动菜单"
@@ -295,9 +296,9 @@ export default function AdminLayout({
         ${isMobile ? 'fixed' : 'relative'} 
         ${isMobile && !mobileMenuVisible ? '-translate-x-full' : 'translate-x-0'}
         ${isMobile ? 'w-64' : 'w-72'} 
-        bg-white dark:bg-black 
+        bg-content1
         shadow-lg 
-        border-r border-gray-200 dark:border-gray-600
+        border-r border-divider
         z-50 
         transition-transform duration-300 ease-in-out
         flex flex-col
@@ -328,8 +329,8 @@ export default function AdminLayout({
                        w-full flex items-center gap-3 px-4 py-3 rounded-lg text-left
                        transition-colors duration-200 min-h-[44px]
                        ${isActive 
-                         ? 'bg-primary-100 dark:bg-primary-600/20 text-primary-600 dark:text-primary-300' 
-                         : 'text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-900'
+                         ? 'bg-primary/10 text-primary'
+                         : 'text-default-700 hover:bg-default-100'
                        }
                      `}
                    >
@@ -347,7 +348,7 @@ export default function AdminLayout({
                 {/* 底部版权信息 */}
         <div className="px-4 py-2 pb-4 mt-auto flex-shrink-0">
           <div className="text-center">
-            <p className="text-xs text-gray-400 dark:text-gray-500">
+            <p className="text-xs text-default-500">
               <ProductAttribution />
             </p>
           </div>
@@ -357,7 +358,7 @@ export default function AdminLayout({
       {/* 主内容区域 */}
       <div className={`flex flex-col flex-1 ${isMobile ? 'min-h-0' : 'h-full overflow-hidden'}`}>
                  {/* 顶部导航栏 */}
-         <header className="bg-white dark:bg-black shadow-md border-b border-gray-200 dark:border-gray-600 h-14 flex items-center justify-between px-4 lg:px-6 relative z-10">
+        <header className="bg-content1 shadow-sm border-b border-divider h-14 flex items-center justify-between px-4 lg:px-6 relative z-10">
           <div className="flex items-center gap-4">
             {/* 移动端菜单按钮 */}
             {isMobile && (
@@ -374,12 +375,12 @@ export default function AdminLayout({
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 items-center gap-3">
             {/* 用户菜单 */}
              <Dropdown placement="bottom-end">
                <DropdownTrigger>
-                 <Button variant="light" className="text-sm font-medium text-foreground">
-                   {username}
+                 <Button variant="light" className="min-w-0 text-sm font-medium text-foreground">
+                   <span className="truncate">{username}</span>
                    <svg className="w-4 h-4 ml-1" fill="currentColor" viewBox="0 0 20 20">
                      <path fillRule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clipRule="evenodd" />
                    </svg>
@@ -412,11 +413,12 @@ export default function AdminLayout({
                 </DropdownItem>
               </DropdownMenu>
             </Dropdown>
+            <ThemeSwitcher />
           </div>
         </header>
 
         {/* 主内容 */}
-        <main className={`flex-1 bg-gray-100 dark:bg-black ${isMobile ? '' : 'overflow-y-auto'}`}>
+        <main className={`flex-1 bg-background ${isMobile ? '' : 'overflow-y-auto'}`}>
           {children}
         </main>
       </div>
@@ -490,4 +492,4 @@ export default function AdminLayout({
       </Modal>
     </div>
   );
-} 
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/go-gost/x/internal/util/segment"
 	"io"
 	"net"
 	"net/http"
@@ -85,6 +86,7 @@ type TcpPingRequest struct {
 
 // TcpPingResponse TCP ping响应结构体
 type TcpPingResponse struct {
+	Inconclusive bool    `json:"inconclusive,omitempty"`
 	IP           string  `json:"ip"`
 	Port         int     `json:"port"`
 	Success      bool    `json:"success"`
@@ -237,7 +239,8 @@ func (w *WebSocketReporter) handleConnection(conn *websocket.Conn) {
 		w.connMutex.Unlock()
 	}()
 	// 主发送循环
-	var previousTargets map[string]string
+	var previousTargets, previousFIFO map[string]string
+	var refreshFIFO time.Time
 	ticker := time.NewTicker(w.pingInterval)
 	defer ticker.Stop()
 
@@ -263,22 +266,38 @@ func (w *WebSocketReporter) handleConnection(conn *websocket.Conn) {
 				fmt.Printf("❌ 发送系统信息失败: %v，准备重连\n", err)
 				return
 			}
-			current := businessTargets()
-			if err := w.reportTargetChanges(previousTargets, current); err != nil {
+			current, fifo := chainTargets()
+			if err := w.reportTargetChanges("chainBusinessTargets", previousTargets, current, false); err != nil {
 				return
 			}
-			previousTargets = current
+			// Renew unchanged selections too, so a stalled reporter cannot leave
+			// a permanent confirmation in the panel.
+			renew := time.Now().After(refreshFIFO)
+			if err := w.reportTargetChanges("chainFifoTargets", previousFIFO, fifo, renew); err != nil {
+				return
+			}
+			if renew {
+				refreshFIFO = time.Now().Add(10 * time.Second)
+			}
+			previousTargets, previousFIFO = current, fifo
 		}
 	}
 }
 
 // TCP and raw UDP may use separate services on the same exit node.
-func businessTargets() map[string]string {
+func chainTargets() (map[string]string, map[string]string) {
 	targets := make(map[string]string)
+	fifo := make(map[string]string)
 	latest := make(map[string]time.Time)
 	for name, svc := range registry.ServiceRegistry().GetAll() {
 		if !strings.HasPrefix(name, "fcx_") {
 			continue
+		}
+		// Keep native UDP and the companion TCP service separate.
+		if src, ok := svc.(interface{ FIFOTarget() string }); ok {
+			if address := src.FIFOTarget(); address != "" {
+				fifo[name] = address
+			}
 		}
 		observed, ok := svc.(interface{ LastBusinessTarget() (string, time.Time) })
 		if !ok {
@@ -290,15 +309,15 @@ func businessTargets() map[string]string {
 			targets[endpoint], latest[endpoint] = address, at
 		}
 	}
-	return targets
+	return targets, fifo
 }
 
 // Split changes into bounded frames. A new websocket starts with an empty
 // baseline, so reconnects publish the full current state.
-func (w *WebSocketReporter) reportTargetChanges(previous, current map[string]string) error {
+func (w *WebSocketReporter) reportTargetChanges(field string, previous, current map[string]string, renew bool) error {
 	changes := make(map[string]string)
 	for key, value := range current {
-		if previous[key] != value {
+		if renew || previous[key] != value {
 			changes[key] = value
 		}
 	}
@@ -316,7 +335,7 @@ func (w *WebSocketReporter) reportTargetChanges(previous, current map[string]str
 				break
 			}
 		}
-		if err := w.sendReport(map[string]any{"chainBusinessTargets": batch}); err != nil {
+		if err := w.sendReport(map[string]any{field: batch}); err != nil {
 			return err
 		}
 	}
@@ -418,6 +437,9 @@ func (w *WebSocketReporter) handleReceivedMessage(messageType int, message []byt
 			w.sendErrorResponse("ParseError", "命令格式无效")
 			return
 		}
+		if (cmd.Type == "PrepareChainSegmentV1" || cmd.Type == "ProbeChainSegmentV1") && (!encryptedWrapper.Encrypted || len(message) > 8192) {
+			return
+		}
 		if cmd.Type != "call" {
 			w.dispatchCommand(cmd)
 		}
@@ -445,7 +467,7 @@ func (w *WebSocketReporter) dispatchCommand(cmd CommandMessage) {
 
 func isProbeCommand(command string) bool {
 	switch command {
-	case "TcpPing", "QuicUdpProbe", "UdpStunProbe", "PrepareForwardUdpStun", "ForwardUdpStun", "ForwardTargetHealthStatus":
+	case "PrepareChainSegmentV1", "ProbeChainSegmentV1", "TcpPing", "QuicUdpProbe", "UdpStunProbe", "PrepareForwardUdpStun", "ForwardUdpStun", "ForwardTargetHealthStatus":
 		return true
 	default:
 		return false
@@ -528,6 +550,12 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 		tcpPingResult, err = w.handleTcpPing(cmd.Data)
 		response.Type = "TcpPingResponse"
 		response.Data = tcpPingResult
+	case "PrepareChainSegmentV1", "ProbeChainSegmentV1":
+		response.Type = cmd.Type + "Response"
+		response.Data, err = handleSegment(w.ctx, cmd.Type, cmd.Data)
+		if errors.Is(err, segment.Busy) {
+			response.ErrorKind = "probeBusy"
+		}
 	case "QuicUdpProbe":
 		response.Type = "QuicUdpProbeResponse"
 		response.Data, err = w.handleQuicUdpProbe(cmd.Data)
@@ -557,6 +585,9 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 	// 发送响应
 	if err != nil {
 		response.Success = false
+		if (cmd.Type == "QuicUdpProbe" || cmd.Type == "UdpStunProbe") && segmentDataFailure(err) {
+			response.Data = map[string]any{"success": false, "dataFailure": true}
+		}
 		if errors.Is(err, servicestate.ErrLimiterMissing) {
 			response.ErrorKind = "limiterMissing"
 		} else if errors.Is(err, servicestate.ErrMissing) {
@@ -1020,7 +1051,7 @@ func StartWebSocketReporterWithConfig(addr string, secret string, http int, tls 
 	return reporter
 }
 
-const probeCapabilities = "&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1"
+const probeCapabilities = "&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1&chainSegmentProbeV1=1&localAck=1&targetProbe=1&segment_tcp=1&segment_udp=1&segment_tls=1&segment_quic=1"
 
 func (w *WebSocketReporter) handleUdpStunProbe(data interface{}) (interface{}, error) {
 	var request struct {
@@ -1058,12 +1089,12 @@ func (w *WebSocketReporter) handleUdpStunProbe(data interface{}) (interface{}, e
 	if err != nil {
 		if request.Mode == "udp_echo" {
 			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-				return nil, fmt.Errorf("未收到目标服务器的 UDP 回显（探测超时，请检查目标端口服务状态与密钥）")
+				return nil, fmt.Errorf("未收到目标服务器的 UDP 回显（探测超时，请检查目标端口服务状态与密钥）: %w", err)
 			}
 			return nil, fmt.Errorf("UDP 回显探测失败：%w", err)
 		}
 		if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-			return nil, fmt.Errorf("未收到 Google STUN 应答（探测超时）")
+			return nil, fmt.Errorf("未收到 Google STUN 应答（探测超时）: %w", err)
 		}
 		return nil, fmt.Errorf("UDP STUN 探测失败：%w", err)
 	}
@@ -1120,6 +1151,9 @@ func (w *WebSocketReporter) handleTcpPing(data interface{}) (TcpPingResponse, er
 	// 转发链健康检查采用单次端到端 TCP 建连探测；普通诊断保持原有多次直连行为。
 	var avgTime, packetLoss float64
 	if req.Chain != "" {
+		if registry.ChainRegistry().Get(req.Chain) == nil {
+			return TcpPingResponse{Inconclusive: true, ErrorMessage: "转发链不存在"}, nil
+		}
 		avgTime, err = tcpPingThroughChain(ctx, req.Chain, req.IP, req.Port, req.Timeout)
 		if err == nil {
 			packetLoss = 0

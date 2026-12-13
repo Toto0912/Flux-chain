@@ -48,7 +48,9 @@ def main():
             raise SystemExit("Image archive is missing: " + str(image))
         entries = [(ROOT / p, p) for p in RESOURCES + ["panel_install.sh", "install.sh", "LICENSE", "README.md",
                    "vite-frontend/LICENSE", "springboot-backend/src/main/resources/fonts/OFL.txt",
-                   "docs/images/forward-chain-overview.png", "docs/images/forward-chain-create.png"]]
+                   "docs/分段探测使用说明.md",
+                   "docs/images/forward-chain-list.jpg", "docs/images/forward-chain-topology.jpg",
+                   "docs/images/forward-chain-focus.jpg"]]
         entries += [(image, "images/panel-images.tar.gz")]
         entries += [(args.nodes / ("gost-linux-" + arch), "artifacts/gost-linux-" + arch) for arch in ["amd64", "arm64"]]
         archive(out / f"fluxchain-offline-amd64-v{VERSION}.tar.gz", entries)

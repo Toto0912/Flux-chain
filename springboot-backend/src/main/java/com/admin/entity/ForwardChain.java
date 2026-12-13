@@ -25,6 +25,7 @@ public class ForwardChain extends BaseEntity {
     private String strategy;
     private String protocol;
     private String probeMode;
+    @TableField(exist = false) private java.util.Map<String, Object> topologySummary;
     private Integer udpEchoPort;
     private String hopsJson;
     private String pathsJson;

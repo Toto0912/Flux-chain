@@ -10,6 +10,7 @@ import java.util.List;
 public interface ForwardChainService extends IService<ForwardChain> {
     R listChains(Long currentAdminId);
     R updateOrder(List<Long> ids);
+    R topology(Long id, String knownSnapshotId, String snapshotId, String logicalEdgeId, Integer cursor);
     R requestProbe(Long id);
     R createChain(ForwardChainDto dto, Long userId);
     R updateChain(ForwardChainDto dto);

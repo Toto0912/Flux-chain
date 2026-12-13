@@ -1,0 +1,230 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 734" width="1280" height="734" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" role="img" aria-labelledby="dTitle dDesc">
+  <title id="dTitle">多候选拓扑 · 15 台候选服务器</title>
+  <desc id="dDesc">模拟数据。已确认路径 E → A3 → B2 → C4 → T1。分段估算 140.5 毫秒，整链实测 146.9 毫秒。图示 20 条区段，全图 60 条。</desc>
+  <defs>
+    <linearGradient id="dSky" x1="0" y1="0" x2=".89" y2="1"><stop stop-color="var(--net-canvas,#fbf7ef)"/><stop offset=".58" stop-color="var(--net-wash,#fcf9f2)"/><stop offset="1" stop-color="var(--net-end,#f5f7ef)"/></linearGradient>
+    <linearGradient id="dIntro" gradientUnits="userSpaceOnUse" x1="138" x2="265"><stop stop-color="var(--net-blue,#1264bf)"/><stop offset="1" stop-color="var(--net-path,#008575)"/></linearGradient>
+    <linearGradient id="dLogo" x2="1" y2="1"><stop stop-color="#17ceb0"/><stop offset="1" stop-color="#1f80ed"/></linearGradient>
+    <clipPath id="dClip"><rect x="4" y="100" width="1272" height="628"/></clipPath>
+    <style>
+      @media screen and (prefers-color-scheme: dark) { svg:root { --net-canvas:#071b30;--net-wash:#091f35;--net-end:#09283a;--net-card:#102a43;--net-selected:#0e3842;--net-ink:#ecf5ff;--net-quiet:#adc5db;--net-label:#c3dcf1;--net-border:#284965;--net-outline:#416482;--net-blue:#73c6ff;--net-sky:#153f60;--net-focus:#87d5ff;--net-line:#547f9c;--net-unknown:#98b3cd;--net-chip:#1c3b56;--net-icon:#a1bfd6;--net-green:#67f3ce;--net-path:#43e2c2;--net-mint:#10463f;--net-mintBorder:#257765;--net-down:#ff9099;--net-badText:#ffabb0;--net-badBg:#533142;--net-badCard:#342738;--net-badBorder:#b65e70;--net-shade:#010f1d } }
+
+      .dMove {pointer-events:none}
+      .dCard {outline:none}
+      .dCard:focus-visible .dRing, .dCard:hover .dRing {stroke:var(--net-focus,#075da9);stroke-width:2}
+      @media (prefers-reduced-motion:reduce), print { .dMove {display:none} }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="1278" height="732" rx="24" fill="var(--net-card,#fffdf8)" stroke="var(--net-border,#e8e1d5)" stroke-width="2"/>
+  <rect x="16" y="99" width="1248" height="571" rx="22" fill="url(#dSky)"/>
+  <g transform="translate(34 27)">
+    <rect width="44" height="44" rx="14" fill="url(#dLogo)"/>
+    <g stroke="white" fill="none" stroke-width="2.4"><path d="M13 22L31 12M13 22L31 32"/><circle cx="12" cy="22" r="4" fill="white"/><circle cx="31" cy="12" r="3.5"/><circle cx="31" cy="32" r="3.5"/></g>
+    <text x="59" y="18" text-anchor="start" font-size="25" font-weight="700" fill="var(--net-ink,#302e2a)" >延迟拓扑</text><text x="59" y="46" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-quiet,#665f55)" >3 跳 · 15 台候选服务器 · 模拟数据</text>
+  </g>
+  <path d="M865 24V75M1067 24V75" stroke="var(--net-border,#e8e1d5)"/>
+  <text x="530" y="36" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-quiet,#665f55)" >已确认路径</text><text x="530" y="70" text-anchor="start" font-size="20" font-weight="700" fill="var(--net-green,#006858)" >E → A3 → B2 → C4 → T1</text>
+  <text x="902" y="36" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-quiet,#665f55)" >分段估算</text><text x="902" y="73" text-anchor="start" font-size="30" font-weight="700" fill="var(--net-blue,#1264bf)" >140.5<tspan dx="7" font-size="17">ms</tspan></text>
+  <text x="1103" y="36" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-quiet,#665f55)" >整链实测</text><text x="1103" y="73" text-anchor="start" font-size="30" font-weight="700" fill="var(--net-ink,#302e2a)" >146.9<tspan dx="7" font-size="17">ms</tspan></text>
+  <g><text x="100" y="137" text-anchor="middle" font-size="17" font-weight="600" fill="var(--net-quiet,#665f55)" >入口</text><text x="354" y="137" text-anchor="middle" font-size="17" font-weight="600" fill="var(--net-quiet,#665f55)" >第 1 跳 · 中转</text><text x="640" y="137" text-anchor="middle" font-size="17" font-weight="600" fill="var(--net-quiet,#665f55)" >第 2 跳 · 中转</text><text x="926" y="137" text-anchor="middle" font-size="17" font-weight="600" fill="var(--net-quiet,#665f55)" >第 3 跳 · 出口</text><text x="1180" y="137" text-anchor="middle" font-size="17" font-weight="600" fill="var(--net-quiet,#665f55)" >业务目标</text></g>
+  <g class="dLines" fill="none" stroke-linecap="round">
+    <path data-line="E-A1" d="M137 401 C200.21 401 202.79 203 266 203" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="E-A2" d="M137 401 C200.21 401 202.79 302 266 302" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="E-A4" d="M137 401 C200.21 401 202.79 500 266 500" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="E-A5" d="M137 401 C200.21 401 202.79 599 266 599" stroke="var(--net-down,#c8424d)" stroke-width="2.4" opacity="1" stroke-dasharray="7 7"/>
+    <path data-line="A3-B1" d="M442 401 C495.9 401 498.1 203 552 203" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="A3-B3" d="M442 401 C495.9 401 498.1 401 552 401" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="A3-B4" d="M442 401 C495.9 401 498.1 500 552 500" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="A3-B5" d="M442 401 C495.9 401 498.1 599 552 599" stroke="var(--net-unknown,#60758c)" stroke-width="2.4" opacity="1" stroke-dasharray="2 7"/>
+    <path data-line="B2-C1" d="M728 302 C781.9 302 784.1 203 838 203" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="B2-C2" d="M728 302 C781.9 302 784.1 302 838 302" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="B2-C3" d="M728 302 C781.9 302 784.1 401 838 401" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="B2-C5" d="M728 302 C781.9 302 784.1 599 838 599" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="C1-T1" d="M1014 203 C1077.21 203 1079.79 401 1143 401" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="C2-T1" d="M1014 302 C1077.21 302 1079.79 401 1143 401" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="C3-T1" d="M1014 401 C1077.21 401 1079.79 401 1143 401" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path data-line="C5-T1" d="M1014 599 C1077.21 599 1079.79 401 1143 401" stroke="var(--net-line,#8ba1b1)" stroke-width="2" opacity="0.85"/>
+    <path d="M137 401 C200.21 401 202.79 401 266 401" stroke="var(--net-canvas,#fbf7ef)" stroke-width="9"/>
+    <path data-line="E-A3" d="M137 401 C200.21 401 202.79 401 266 401" stroke="url(#dIntro)" stroke-width="4" opacity="1"/>
+    <path d="M442 401 C495.9 401 498.1 302 552 302" stroke="var(--net-canvas,#fbf7ef)" stroke-width="9"/>
+    <path data-line="A3-B2" d="M442 401 C495.9 401 498.1 302 552 302" stroke="var(--net-path,#008575)" stroke-width="4" opacity="1"/>
+    <path d="M728 302 C781.9 302 784.1 500 838 500" stroke="var(--net-canvas,#fbf7ef)" stroke-width="9"/>
+    <path data-line="B2-C4" d="M728 302 C781.9 302 784.1 500 838 500" stroke="var(--net-path,#008575)" stroke-width="4" opacity="1"/>
+    <path d="M1014 500 C1077.21 500 1079.79 401 1143 401" stroke="var(--net-canvas,#fbf7ef)" stroke-width="9"/>
+    <path data-line="C4-T1" d="M1014 500 C1077.21 500 1079.79 401 1143 401" stroke="var(--net-path,#008575)" stroke-width="4" opacity="1"/>
+  </g>
+  <g class="dMove" clip-path="url(#dClip)"><g><animateMotion path="M137 401 C200.21 401 202.79 401 266 401" dur="3.8s" begin="-0s" repeatCount="indefinite"/><circle r="10" fill="#30c8b3" opacity=".2"/><circle r="5" fill="white" stroke="var(--net-blue,#1264bf)" stroke-width="2.5"/></g><g><animateMotion path="M442 401 C495.9 401 498.1 302 552 302" dur="3.8s" begin="-0.93s" repeatCount="indefinite"/><circle r="10" fill="#30c8b3" opacity=".2"/><circle r="5" fill="white" stroke="var(--net-path,#008575)" stroke-width="2.5"/></g><g><animateMotion path="M728 302 C781.9 302 784.1 500 838 500" dur="3.8s" begin="-1.86s" repeatCount="indefinite"/><circle r="10" fill="#30c8b3" opacity=".2"/><circle r="5" fill="white" stroke="var(--net-path,#008575)" stroke-width="2.5"/></g><g><animateMotion path="M1014 500 C1077.21 500 1079.79 401 1143 401" dur="3.8s" begin="-2.79s" repeatCount="indefinite"/><circle r="10" fill="#30c8b3" opacity=".2"/><circle r="5" fill="white" stroke="var(--net-path,#008575)" stroke-width="2.5"/></g></g>
+  <g class="dCard" transform="translate(100 401)" data-key="E" opacity="1">
+    <circle r="45" fill="var(--net-sky,#e3f2ff)"/><circle r="36" fill="var(--net-card,#fffdf8)" stroke="var(--net-blue,#1264bf)" stroke-width="2.5"/>
+    <g fill="none" stroke="var(--net-blue,#1264bf)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M-1-15H12Q16-15 16-11V11Q16 15 12 15H-1M-17 0H5M-3-8L5 0L-3 8"/></g>
+    <text x="0" y="68" text-anchor="middle" font-size="19" font-weight="700" fill="var(--net-ink,#302e2a)" >香港 E</text>
+
+    <text x="0" y="102" text-anchor="middle" font-size="16" font-weight="500" fill="var(--net-quiet,#665f55)" class="dVal">探测起点</text>
+    <circle r="50" class="dRing" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(354 203)" data-key="A1" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >A1</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >札幌</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">57.2 ms</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(354 302)" data-key="A2" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >A2</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >新加坡</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">35.8 ms</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(354 401)" data-key="A3" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-selected,#f5fcf6)" stroke="var(--net-path,#008575)" stroke-width="2.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-mint,#dbf5eb)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-green,#006858)" >A3</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >东京</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="700" fill="var(--net-green,#006858)" class="dVal">44.8 ms</text>
+    <path d="M63 -10l4 4 8-9" fill="none" stroke="var(--net-path,#008575)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(354 500)" data-key="A4" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >A4</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >首尔</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">50.1 ms</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(354 599)" data-key="A5" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-badCard,#fff9f7)" stroke="var(--net-badBorder,#f09da3)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-badBg,#ffe8e7)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-badText,#ad2839)" >A5</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >大阪</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-badText,#ad2839)" class="dVal">超时</text>
+    <circle cx="71" cy="-10" r="8" fill="var(--net-down,#c8424d)"/><path d="M71 -14v4m0 3v.3" fill="none" stroke="var(--net-card,#fffdf8)" stroke-width="2" stroke-linecap="round"/>
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(640 203)" data-key="B1" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >B1</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >洛杉矶</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">107.5 ms</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(640 302)" data-key="B2" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-selected,#f5fcf6)" stroke="var(--net-path,#008575)" stroke-width="2.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-mint,#dbf5eb)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-green,#006858)" >B2</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >西雅图</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="700" fill="var(--net-green,#006858)" class="dVal">87.3 ms</text>
+    <path d="M63 -10l4 4 8-9" fill="none" stroke="var(--net-path,#008575)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(640 401)" data-key="B3" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >B3</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >圣何塞</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">97.3 ms</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(640 500)" data-key="B4" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >B4</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >温哥华</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">91.8 ms</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(640 599)" data-key="B5" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4" stroke-dasharray="5 4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >B5</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >旧金山</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">未知</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(926 203)" data-key="C1" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >C1</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >温哥华</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">6.9 ms</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(926 302)" data-key="C2" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >C2</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >丹佛</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">31.4 ms</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(926 401)" data-key="C3" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >C3</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >芝加哥</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">45.6 ms</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(926 500)" data-key="C4" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-selected,#f5fcf6)" stroke="var(--net-path,#008575)" stroke-width="2.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-mint,#dbf5eb)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-green,#006858)" >C4</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >波特兰</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="700" fill="var(--net-green,#006858)" class="dVal">4.6 ms</text>
+    <path d="M63 -10l4 4 8-9" fill="none" stroke="var(--net-path,#008575)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(926 599)" data-key="C5" opacity="1">
+    <rect x="-88" y="-35" width="176" height="76" rx="16" fill="var(--net-shade,#234c6a)" opacity=".045"/>
+    <rect x="-88" y="-38" width="176" height="76" rx="16" fill="var(--net-card,#fffdf8)" stroke="var(--net-outline,#d4d8da)" stroke-width="1.4"/>
+    <rect x="-75" y="-19" width="38" height="38" rx="12" fill="var(--net-chip,#edf2f6)"/>
+    <text x="-56" y="6" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-label,#445b71)" >C5</text>
+    <text x="-26" y="-4" text-anchor="start" font-size="17" font-weight="700" fill="var(--net-ink,#302e2a)" >凤凰城</text>
+    <text x="-26" y="19" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-label,#445b71)" class="dVal">35.4 ms</text>
+
+    <rect class="dRing" x="-92" y="-42" width="184" height="84" rx="19" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g class="dCard" transform="translate(1180 401)" data-key="T1" opacity="1">
+    <circle r="45" fill="var(--net-mint,#dbf5eb)"/><circle r="36" fill="var(--net-card,#fffdf8)" stroke="var(--net-path,#008575)" stroke-width="2.5"/>
+    <g fill="none" stroke="var(--net-green,#006858)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><circle r="17"/><ellipse rx="7.5" ry="17"/><path d="M-17 0H17M-13-11Q0-6 13-11M-13 11Q0 6 13 11"/></g>
+    <text x="0" y="68" text-anchor="middle" font-size="19" font-weight="700" fill="var(--net-ink,#302e2a)" >T1</text>
+    <rect x="-43" y="80" width="86" height="32" rx="16" fill="var(--net-mint,#dbf5eb)" stroke="var(--net-mintBorder,#86ceb9)"/>
+    <text x="0" y="102" text-anchor="middle" font-size="16" font-weight="700" fill="var(--net-green,#006858)" class="dVal">3.8 ms</text>
+    <circle r="50" class="dRing" fill="none" stroke="none" stroke-width="2.5"/>
+  </g>
+  <g transform="translate(36 702)" stroke-linecap="round">
+    <path d="M0 0H36" stroke="var(--net-path,#008575)" stroke-width="4"/><text x="48" y="6" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-quiet,#665f55)" >已确认路径</text>
+    <path d="M170 0H206" stroke="var(--net-line,#8ba1b1)" stroke-width="2.5"/><text x="218" y="6" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-quiet,#665f55)" >其他可达段</text>
+    <path d="M340 0H376" stroke="var(--net-down,#c8424d)" stroke-dasharray="6 6" stroke-width="2.5"/><text x="388" y="6" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-quiet,#665f55)" >不可达</text>
+    <path d="M487 0H523" stroke="var(--net-unknown,#60758c)" stroke-dasharray="2 6" stroke-width="2.5"/><text x="535" y="6" text-anchor="start" font-size="16" font-weight="500" fill="var(--net-quiet,#665f55)" >状态未知</text>
+    <text x="1208" y="6" text-anchor="end" font-size="16" font-weight="500" fill="var(--net-quiet,#665f55)" >显示 20 / 60 条区段　 ·　 125 条候选路径</text>
+  </g>
+</svg>

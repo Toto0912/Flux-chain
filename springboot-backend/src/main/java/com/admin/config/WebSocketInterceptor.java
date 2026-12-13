@@ -78,6 +78,9 @@ public class WebSocketInterceptor extends HttpSessionHandshakeInterceptor {
             attributes.put("udpEchoAuth", "1".equals(serverHttpRequest.getServletRequest().getParameter("udpEchoAuth")));
             attributes.put("forwardEgressStun", "1".equals(serverHttpRequest.getServletRequest().getParameter("forwardEgressStun")));
             attributes.put("forwardTargetHealth", "1".equals(serverHttpRequest.getServletRequest().getParameter("forwardTargetHealth")));
+            for (String capability : java.util.List.of("chainSegmentProbeV1", "localAck", "targetProbe", "segment_tcp", "segment_tls", "segment_udp", "segment_quic")) {
+                attributes.put(capability, "1".equals(serverHttpRequest.getServletRequest().getParameter(capability)));
+            }
             attributes.put("quicUdpProbe", "1".equals(serverHttpRequest.getServletRequest().getParameter("quicUdpProbe")));
             attributes.put("chainMultiTarget", "1".equals(serverHttpRequest.getServletRequest().getParameter("chainMultiTarget")));
             if (http != null) attributes.put("http", http);

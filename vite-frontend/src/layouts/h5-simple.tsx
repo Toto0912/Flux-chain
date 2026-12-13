@@ -4,6 +4,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { Button } from "@heroui/button";
 
 import { Logo } from '@/components/icons';
+import { ThemeSwitcher } from '@/components/theme-switcher';
 
 export default function H5SimpleLayout({
   children,
@@ -30,10 +31,10 @@ export default function H5SimpleLayout({
   };
 
   return (
-    <div className="flex flex-col min-h-screen bg-gray-100 dark:bg-black">
+    <div className="flex flex-col min-h-screen bg-background text-foreground">
       {/* 顶部导航栏 */}
-      <header className="bg-white dark:bg-black shadow-sm border-b border-gray-200 dark:border-gray-600 h-14 safe-top flex-shrink-0 flex items-center justify-between px-4 relative z-10">
-        <div className="flex items-center gap-2">
+      <header className="bg-content1 shadow-sm border-b border-divider h-14 safe-top flex-shrink-0 flex items-center justify-between gap-3 px-4 relative z-10">
+        <div className="flex min-w-0 items-center gap-2">
           <Button
             isIconOnly
             variant="light"
@@ -44,16 +45,14 @@ export default function H5SimpleLayout({
               <path fillRule="evenodd" d="M12.707 5.293a1 1 0 010 1.414L9.414 10l3.293 3.293a1 1 0 01-1.414 1.414l-4-4a1 1 0 010-1.414l4-4a1 1 0 011.414 0z" clipRule="evenodd" />
             </svg>
           </Button>
-          <Logo size={20} />
-          <h1 className="text-sm font-bold text-foreground">{siteName}</h1>
+          <Logo className="shrink-0" size={20} />
+          <h1 className="truncate text-sm font-bold">{siteName}</h1>
         </div>
-
-        <div className="flex items-center gap-2">
-        </div>
+        <ThemeSwitcher />
       </header>
 
       {/* 主内容区域 */}
-      <main className="flex-1 bg-gray-100 dark:bg-black pb-0">
+      <main className="flex-1 pb-0">
         {children}
       </main>
     </div>

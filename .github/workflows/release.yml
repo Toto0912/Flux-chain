@@ -68,11 +68,17 @@ jobs:
           corepack prepare pnpm@9.15.9 --activate
           pnpm --dir vite-frontend install --frozen-lockfile
           pnpm --dir vite-frontend run build
+      - name: Segmented topology browser regression
+        run: |
+          npm install --prefix "$RUNNER_TEMP/segment-browser" playwright@1.56.1
+          "$RUNNER_TEMP/segment-browser/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/segmented-browser.cjs
       - name: Node probe tests and compile
         working-directory: go-gost
         run: |
           go test -mod=readonly . -count=1
           go test -mod=readonly -race github.com/go-gost/x/config github.com/go-gost/x/observer/stats github.com/go-gost/x/limiter/conn/wrapper github.com/go-gost/x/service github.com/go-gost/x/socket github.com/go-gost/x/listener/grpc github.com/go-gost/x/listener/http2 github.com/go-gost/x/listener/http2/h2 -count=1
+          go test -mod=readonly -race github.com/go-gost/x/internal/util/segment github.com/go-gost/x/connector/relay github.com/go-gost/x/handler/relay github.com/go-gost/x/handler/stunprobe github.com/go-gost/x/internal/util/stunprobe github.com/go-gost/x/listener/quic -count=1
           go test -mod=readonly github.com/go-gost/x/internal/util/forwardhealth github.com/go-gost/x/internal/util/panelurl github.com/go-gost/x/internal/util/stunprobe github.com/go-gost/x/handler/stunprobe github.com/go-gost/x/handler/relay github.com/go-gost/x/connector/relay -count=1
           go test -mod=readonly github.com/go-gost/x/listener/quic -count=1
           (cd ../vite-frontend/udp-echo && GOOS=linux go test -race ./... -count=1)
@@ -192,13 +198,20 @@ jobs:
           version=$(cat VERSION)
           python3 scripts/check_release.py "$GITHUB_REF_NAME"
           release_notes=$(cat <<'EOF'
-          FluxChain v1.2.0 正式发布。本版沿用 v1.2.0-rc.1 最终构建的功能，主要更新包括 Telegram 面板通知和限速同步重试。
+          FluxChain v1.2.1 正式发布。转发链自动启用分段探测，可在延迟拓扑中查看当前路径和各段延迟。
 
-          - **限速重试**。编辑隧道权限时，只有存在待同步规则才显示重试按钮。此时仅修改转发数量等配额并保存，窗口会保留重试入口。重试只提交待同步规则，全部确认后按钮自动隐藏。
-          - **个人到期与流量提醒**。账号和每条隧道授权独立提醒。默认从到期前 3 天起每 24 小时提醒一次，到期时再提醒。流量阈值设为 5 GB 时，余额达到 5 GB、2 GB 和耗尽各提醒一次；单笔跨过多档也按顺序投递。
-          - **提醒恢复与去重**。限流、临时网络故障和面板重启后继续处理待发消息。修复多人同时开启提醒时偶发保存失败、全局开关期间遗漏到期终档，以及停用期间流量重置后遗漏起始提醒等问题。
-          - **机器人查询与节点告警**。普通用户可绑定私聊查询账号和转发；管理员可查询节点、转发链和用户，并配置节点离线及恢复通知。
-          - **升级说明**。升级前备份数据库并保留原 .env 配置。已有 v1.1.9 或 rc.1 节点及独立 UDP 回显服务可继续使用。
+          ## 主要更新
+
+          - **分段探测**。先测量相邻区段，复用同组端口的成功样本，再对候选路径进行整链验证。系统每 10 轮做一次完整对照，常规轮次可能漏选更快的组合。
+          - **延迟拓扑**。同时显示多个目标，已确认路径高亮到目标。选中中继可对比相邻节点的延迟，选中目标可查看各出口到该目标的延迟。查看其他目标不会改变实际选路。
+          - **面板配色**。默认跟随系统，也可手动选择浅色或深色。浏览器会记住选择。
+
+          ## 从 v1.2.0 升级
+
+          1. 备份数据库并保留原安装目录的 `.env` 和数据库卷，先更新面板。无需手动执行 SQL 或重新创建转发链。
+          2. 逐台更新入口、中继和出口的候选节点。节点更新会重启服务，请安排维护时间。在线节点能力不足时会自动回退到完整路径探测，升级并重连后自动恢复分段探测。独立 UDP 回显服务无需随本次升级更新。
+
+          [分段探测使用说明](https://github.com/Toto0912/Flux-chain/blob/v1.2.1/docs/分段探测使用说明.md)
           EOF
           )
           release_notes+=$'\n\n'"[安装与更新说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md)"

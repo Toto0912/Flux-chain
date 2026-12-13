@@ -190,6 +190,49 @@ public class ForwardChainProbeExecutor implements AutoCloseable {
         }
     }
 
+    // Reserve both source and prepare slots before submitting. Never park a path
+    // worker behind another worker waiting on the very same node.
+    private final Map<Long,Integer> slots = new HashMap<>();
+    private synchronized boolean reserve(long source, Long destination) {
+        if (slots.getOrDefault(source,0)>=4 || destination!=null && slots.getOrDefault(destination,0)>=4) return false;
+        slots.merge(source,1,Integer::sum);
+        if (destination!=null) slots.merge(destination,1,Integer::sum);
+        return true;
+    }
+
+    private synchronized void release(long source, Long destination) {
+        slots.compute(source,(id,n)-> n==1 ? null : n-1);
+        if (destination!=null) slots.compute(destination,(id,n)-> n==1 ? null : n-1);
+    }
+
+    public void probeSegments(java.util.Collection<com.admin.service.segment.ChainProbePlanner.Edge> tasks,
+            long deadline, java.util.function.BooleanSupplier live,
+            java.util.function.Consumer<com.admin.service.segment.ChainProbePlanner.Edge> probe) throws InterruptedException {
+        var waiting = new ArrayDeque<>(tasks);
+        CompletionService<Void> done = new ExecutorCompletionService<>(pathWorkers);
+        int running=0;
+        while ((!waiting.isEmpty() || running>0) && live.getAsBoolean() && System.nanoTime()<deadline) {
+            for (int left=waiting.size();left>0 && running<pathConcurrency;left--) {
+                var e=waiting.removeFirst();
+                if (!reserve(e.sourceNodeId(), e.destNodeId())) { waiting.addLast(e); continue; }
+                try {
+                    done.submit(() -> {
+                        try {
+                            if (live.getAsBoolean() && System.nanoTime()<deadline) probe.accept(e);
+                        } finally { release(e.sourceNodeId(), e.destNodeId()); }
+                        return null;
+                    });
+                    running++;
+                } catch (RejectedExecutionException ex) {
+                    release(e.sourceNodeId(),e.destNodeId());
+                    throw ex;
+                }
+            }
+            if (running==0) Thread.sleep(5);
+            else if (done.poll(50,TimeUnit.MILLISECONDS)!=null) running--;
+        }
+    }
+
     @Override
     @PreDestroy
     public synchronized void close() {
