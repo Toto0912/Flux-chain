@@ -26,6 +26,8 @@ type udpListener struct {
 	logger  logger.Logger
 	md      metadata
 	options listener.Options
+
+	configureSocket func(*net.UDPConn, logger.Logger)
 }
 
 func NewListener(opts ...listener.Option) listener.Listener {
@@ -53,12 +55,14 @@ func (l *udpListener) Init(md md.Metadata) (err error) {
 		return
 	}
 
-	var conn net.PacketConn
-	conn, err = net.ListenUDP(network, laddr)
+	socket, err := net.ListenUDP(network, laddr)
 	if err != nil {
 		return
 	}
-	conn = metrics.WrapPacketConn(l.options.Service, conn)
+	if l.configureSocket != nil {
+		l.configureSocket(socket, l.logger)
+	}
+	conn := metrics.WrapPacketConn(l.options.Service, socket)
 	conn = stats.WrapPacketConn(conn, l.options.Stats)
 	conn = admission.WrapPacketConn(l.options.Admission, conn)
 	conn = limiter_wrapper.WrapPacketConn(

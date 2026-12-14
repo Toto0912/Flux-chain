@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -17,11 +16,7 @@ import (
 
 var serviceMu sync.Mutex
 
-var managedName = regexp.MustCompile(`^[0-9]+_[0-9]+_[0-9]+_(tcp|udp|tls)$`)
-
-var chainIngressName = regexp.MustCompile(`^fc_[0-9]+_(tcp|udp)$`)
-
-func IsManaged(name string) bool { return managedName.MatchString(name) }
+func IsManaged(name string) bool { return config.IsManagedForward(name) }
 
 // ValidateLimiter enforces the panel contract without changing generic GOST configurations.
 func ValidateLimiter(cfg *config.ServiceConfig) error {
@@ -204,7 +199,7 @@ func changeLocked(op string, configs []config.ServiceConfig, names []string, per
 			if old.Metadata["paused"] == true {
 				return fmt.Errorf("%w: %s is paused", ErrInvalid, name)
 			}
-			if (IsManaged(name) || chainIngressName.MatchString(name)) && running && equalConfig(old, next) {
+			if (IsManaged(name) || config.IsChainIngress(name)) && running && equalConfig(old, next) {
 				continue
 			}
 		case "pause", "resume":

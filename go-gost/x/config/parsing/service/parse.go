@@ -241,6 +241,10 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		return nil, fmt.Errorf("unknown listener: %s", cfg.Listener.Type)
 	}
 
+	// Keep process-local socket policy out of persisted listener metadata.
+	if forward, ok := ln.(interface{ EnableForwardBuffer() }); ok && cfg.IsNativeUDPForward() {
+		forward.EnableForwardBuffer()
+	}
 	if cfg.Listener.Metadata == nil {
 		cfg.Listener.Metadata = make(map[string]any)
 	}

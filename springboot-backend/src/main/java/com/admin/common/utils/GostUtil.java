@@ -14,6 +14,7 @@ import java.util.Objects;
 
 public class GostUtil {
 
+    private static final String UDP_IDLE_CHECK_INTERVAL = "60s";
 
     public static GostDto AddLimiters(Long node_id, Long name, String speed) {
         JSONObject data = createLimiterData(name, speed);
@@ -293,7 +294,7 @@ public class GostUtil {
         service.put("handler", handler);
 
         // 配置监听器
-        JSONObject listener = createListener(protocol);
+        JSONObject listener = createListener(protocol, fow_type);
         service.put("listener", listener);
 
         // 端口转发需要配置转发器
@@ -316,12 +317,15 @@ public class GostUtil {
         return handler;
     }
 
-    private static JSONObject createListener(String protocol) {
+    private static JSONObject createListener(String protocol, Integer fow_type) {
         JSONObject listener = new JSONObject();
         listener.put("type", protocol);
         if (Objects.equals(protocol, "udp")){
             JSONObject metadata = new JSONObject();
             metadata.put("keepAlive", true);
+            if (isPortForwarding(fow_type)) {
+                metadata.put("ttl", UDP_IDLE_CHECK_INTERVAL);
+            }
             // A listener otherwise falls back to 8192 bytes and silently
             // truncates larger datagrams. Use a string for older agent parsers.
             metadata.put("readBufferSize", "65535");
@@ -646,7 +650,7 @@ public class GostUtil {
     private static JSONObject chainUdpListenerMetadata() {
         JSONObject metadata = new JSONObject();
         metadata.put("keepalive", true);
-        metadata.put("ttl", "60s");
+        metadata.put("ttl", UDP_IDLE_CHECK_INTERVAL);
         // Preserve a complete UDP datagram at ingress and every intermediate hop.
         // Older agents decode JSON numbers as float64, while GetInt accepts
         // only int/string. A string works for both old and current node builds.

@@ -1,4 +1,4 @@
-# FluxChain v1.2.1
+# FluxChain v1.2.2
 
 ## 安装面板
 
@@ -46,7 +46,7 @@ sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubuserco
 在线安装（替换面板后端地址或 `https://域名` 与节点密钥）：
 
 ```bash
-curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.1/install.sh -o install.sh && sudo bash ./install.sh -a '面板地址:6365' -s '节点密钥'
+curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.2/install.sh -o install.sh && sudo bash ./install.sh -a '面板地址:6365' -s '节点密钥'
 ```
 
 中国大陆服务器下载较慢时，将同版本 `install.sh` 和 `gost-linux-amd64` 上传至节点同一目录，进入该目录执行；ARM64 改用 `gost-linux-arm64`：
@@ -59,10 +59,29 @@ sudo bash ./install.sh -b ./gost-linux-amd64 -a '面板地址:6365' -s '节点�
 
 ```bash
 # 在线更新：移开脚本同目录中的旧二进制文件
-curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.1/install.sh -o install.sh && sudo bash ./install.sh -u
+curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.2/install.sh -o install.sh && sudo bash ./install.sh -u
 # 离线更新：上传同版本脚本和新程序后执行
 sudo bash ./install.sh -u -b ./gost-linux-amd64
 ```
+
+## UDP 转发设置
+
+从 v1.2.2 起，面板为普通 UDP 端口转发下发 60 秒的空闲检查周期，与原生 UDP 转发链一致。实际回收时间取决于检查时点。已有普通 UDP 转发规则如需马上应用新周期，请在更新面板后重新保存对应规则。
+
+### 节点 UDP 接收缓冲
+
+Linux 节点默认给普通 UDP 端口转发和原生 UDP 转发链的每个业务监听端口申请 256 KiB 接收缓冲（`SO_RCVBUF`）。入口、中继、出口分别生效。隧道、QUIC、探测端口和单包读取大小保持原配置。接收缓冲只需更新相关节点即可生效，无需重新下发规则。
+
+Linux 通常将 256 KiB 的申请值读回为 512 KiB。节点保留已经足够大的缓冲。若 `net.core.rmem_max` 小于 262144 字节、无法核实限额或设置失败，节点保留系统默认值并记录告警。程序不改系统内核参数。
+
+如需恢复系统默认值，用 `sudo systemctl edit gost` 为节点服务添加以下配置，并在合适的维护时间执行 `sudo systemctl restart gost`。重启会中断现有连接。
+
+```ini
+[Service]
+Environment="FLUXCHAIN_UDP_RCVBUF_KIB=0"
+```
+
+移除该环境变量或设为 `256` 后重启即可重新启用。其他非空值会触发告警并使用系统默认值。
 
 ## 源码构建
 
@@ -80,10 +99,10 @@ bash build_node.sh amd64 && bash build_node.sh arm64
 
 ## 离线部署
 
-从 [v1.2.1 Release](https://github.com/Toto0912/flux-chain/releases/tag/v1.2.1) 下载 `fluxchain-offline-amd64-v1.2.1.tar.gz` 和 `SHA256SUMS`，上传至服务器当前目录。预装 Docker 和 Compose 后执行：
+从 [v1.2.2 Release](https://github.com/Toto0912/flux-chain/releases/tag/v1.2.2) 下载 `fluxchain-offline-amd64-v1.2.2.tar.gz` 和 `SHA256SUMS`，上传至服务器当前目录。预装 Docker 和 Compose 后执行：
 
 ```bash
-awk '$2 == "fluxchain-offline-amd64-v1.2.1.tar.gz"' SHA256SUMS | sha256sum -c - && tar -xzf fluxchain-offline-amd64-v1.2.1.tar.gz && sudo env PANEL_IMAGE_MODE=load bash panel_install.sh install
+awk '$2 == "fluxchain-offline-amd64-v1.2.2.tar.gz"' SHA256SUMS | sha256sum -c - && tar -xzf fluxchain-offline-amd64-v1.2.2.tar.gz && sudo env PANEL_IMAGE_MODE=load bash panel_install.sh install
 ```
 
 离线包包含面板、MySQL 镜像及部署资源，不包含 Docker/Compose。已有部署请保留 `.env`，将 `install` 改为 `update`。
