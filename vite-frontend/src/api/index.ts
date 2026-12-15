@@ -34,6 +34,8 @@ export const checkNodeStatus = (nodeId?: number) => {
   const params = nodeId ? { nodeId } : {};
   return Network.post("/node/check-status", params);
 };
+export const verifyNodeNft = (id: number) => Network.post("/node/nft/verify", { id });
+export const getNodeNftImpact = (id: number) => Network.post("/node/nft/impact", { id });
 
 // 隧道CRUD操作 - 全部使用POST请求
 export const createTunnel = (data: any) => Network.post("/tunnel/create", data);
@@ -111,6 +113,54 @@ export const createForwardChain = (data: any) => Network.post("/forward-chain/cr
 export const updateForwardChain = (data: any) => Network.post("/forward-chain/update", data);
 export const deleteForwardChain = (id: number) => Network.post("/forward-chain/delete", { id });
 export const setForwardChainStatus = (id: number, status: number) => Network.post("/forward-chain/set-status", { id, status });
+
+// 引擎预检与操作追踪
+export type EngineType = "gost" | "nftables";
+export interface EnginePreflightNode {
+  nodeId?: number;
+  nodeName?: string;
+  role?: string;
+  ready: boolean;
+  listenIp?: string;
+  portCost: number;
+  probeCost: number;
+  reason?: string;
+}
+export interface EnginePreflightResult {
+  eligible: boolean;
+  engine: string;
+  reasons: string[];
+  errorCodes: string[];
+  affectedNodes: EnginePreflightNode[];
+  portCost: number;
+  probeCost: number;
+  billingBasis?: string;
+  reconnectRisk?: string;
+}
+export const preflightForwardEngine = (data: any, excludeId?: number) =>
+  Network.post<EnginePreflightResult>(
+    excludeId ? `/forward/preflight?excludeId=${excludeId}` : "/forward/preflight",
+    data
+  );
+export const preflightChainEngine = (data: any, excludeId?: number) =>
+  Network.post<EnginePreflightResult>(
+    excludeId ? `/forward-chain/preflight?excludeId=${excludeId}` : "/forward-chain/preflight",
+    data
+  );
+export const getEngineOperationStatus = (operationId: string) =>
+  Network.get(`/engine-operation/status?operationId=${encodeURIComponent(operationId)}`);
+export const retryEngineOperation = (operationId: string, expectedRevision?: number) =>
+  Network.post(
+    `/engine-operation/retry?operationId=${encodeURIComponent(operationId)}${
+      expectedRevision !== undefined ? `&expectedRevision=${expectedRevision}` : ""
+    }`
+  );
+export const rollbackEngineOperation = (operationId: string, expectedRevision?: number) =>
+  Network.post(
+    `/engine-operation/rollback?operationId=${encodeURIComponent(operationId)}${
+      expectedRevision !== undefined ? `&expectedRevision=${expectedRevision}` : ""
+    }`
+  );
 
 // Telegram Bot 相关接口
 export interface TelegramChannel {

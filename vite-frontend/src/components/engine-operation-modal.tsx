@@ -1,0 +1,361 @@
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Modal, ModalBody, ModalContent, ModalFooter, ModalHeader } from '@heroui/modal';
+import { Button } from '@heroui/button';
+import { Chip } from '@heroui/chip';
+import { Spinner } from '@heroui/spinner';
+import toast from 'react-hot-toast';
+import {
+  getEngineOperationStatus,
+  retryEngineOperation,
+  rollbackEngineOperation,
+} from '@/api';
+import { writeClipboard } from '@/utils/clipboard';
+
+interface EngineOperationModalProps {
+  operationId: string | null;
+  desiredEngine?: string;
+  effectiveEngine?: string;
+  nodeNames?: Record<number, string>;
+  onClose: () => void;
+  onCompleted?: () => void;
+}
+
+const OPERATION_KIND_DESC: Record<string, string> = {
+  create: '新建规则并首次下发到节点内核',
+  deploy: '部署或重新下发转发链规则到各节点内核',
+  update: '更新已有规则配置并重新下发',
+  migrate_to_nft: '从 GOST 切换并迁移至 nftables 内核转发',
+  resume: '恢复已暂停的规则并重新下发',
+  retry: '重新提交上次未确认或失败的下发操作',
+  rollback: '回滚本次操作并恢复为 GOST 转发',
+};
+
+const PHASE_LABEL: Record<string, string> = {
+  PLANNED: '已规划', PREPARED: '已准备', DOWNSTREAM_READY: '下游已就绪',
+  ENTRY_COMMITTED: '入口已应用', APPLY_UNCONFIRMED: '待核实', CONFIRMED: '已确认',
+  DRAINING: '旧连接排空中', FAILED: '下发失败', BLOCKED: '已阻断',
+  ROLLED_BACK: '已迁回 GOST', DONE: '已完成',
+};
+
+export function leaseWarning(issue?: string) {
+  if (!issue) return null;
+  return issue === "EXPIRED"
+    ? { label: "租约已过期", hint: "部分或全部转发已中断。检查节点和计量上报，恢复后暂停再启用。" }
+    : { label: "租约待核实", hint: "未确认全部转发资源。请检查节点连接和引擎进度。" };
+}
+
+export function engineProgress(phase?: string) {
+  if (!phase || ['CONFIRMED', 'DONE', 'ROLLED_BACK'].includes(phase)) return null;
+  return PHASE_LABEL[phase] ?? '状态待核实';
+}
+
+const PHASE_COLOR: Record<string, 'success' | 'warning' | 'danger' | 'primary' | 'default'> = {
+  CONFIRMED: 'success',
+  DONE: 'success',
+  ACTIVE: 'success',
+  APPLY_UNCONFIRMED: 'warning',
+  DRAINING: 'warning',
+  PREPARED: 'primary',
+  PLANNED: 'primary',
+  FAILED: 'danger',
+  ROLLED_BACK: 'default',
+};
+
+export function EngineOperationModal({
+  operationId,
+  desiredEngine,
+  effectiveEngine,
+  nodeNames,
+  onClose,
+  onCompleted,
+}: EngineOperationModalProps) {
+  const [loading, setLoading] = useState(false);
+  const [acting, setActing] = useState(false);
+  const [opData, setOpData] = useState<any>(null);
+  const [nodes, setNodes] = useState<any[]>([]);
+  const [resolvedEngines, setResolvedEngines] = useState<{ desired?: string; effective?: string }>({});
+  const [availableActions, setAvailableActions] = useState<string[]>([]);
+  const [nextRetryAt, setNextRetryAt] = useState<number>(0);
+  const [error, setError] = useState<string | null>(null);
+  const kindBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [kindTipPos, setKindTipPos] = useState<{
+    top: number;
+    left: number;
+    placement: 'bottom' | 'top';
+  } | null>(null);
+
+  const openKindTip = () => {
+    const rect = kindBtnRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const tipW = Math.min(320, window.innerWidth - 16);
+    const estH = 220;
+    const left = Math.max(8, Math.min(rect.right - tipW, window.innerWidth - tipW - 8));
+    if (window.innerHeight - rect.bottom - 12 < estH && rect.top > estH) {
+      setKindTipPos({ top: rect.top - 8, left, placement: 'top' });
+    } else {
+      setKindTipPos({ top: rect.bottom + 8, left, placement: 'bottom' });
+    }
+  };
+
+  const request = useRef(0);
+  const actionVersion = useRef(0);
+  const load = async () => {
+    const id = ++request.current;
+    if (!operationId) return;
+    setLoading(true);
+    setError(null);
+    setAvailableActions([]);
+    try {
+      const res = await getEngineOperationStatus(operationId);
+      if (id !== request.current) return;
+      if (res.code === 0 && res.data?.operation?.opId === operationId) {
+        setOpData(res.data.operation || null);
+        setNodes(Array.isArray(res.data.nodes) ? res.data.nodes : []);
+        setResolvedEngines({
+          desired: res.data.desiredEngine || undefined,
+          effective: res.data.effectiveEngine || undefined,
+        });
+        setAvailableActions(Array.isArray(res.data.availableActions) ? res.data.availableActions : []);
+        setNextRetryAt(typeof res.data.nextRetryAt === 'number' ? res.data.nextRetryAt : 0);
+      } else {
+        setError(res.msg || '获取操作详情失败');
+      }
+    } catch {
+      if (id === request.current) setError('网络请求失败');
+    } finally {
+      if (id === request.current) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setActing(false);
+    setLoading(false);
+    setOpData(null);
+    setNodes([]);
+    setResolvedEngines({});
+    setAvailableActions([]);
+    setNextRetryAt(0);
+    setError(null);
+    setKindTipPos(null);
+    if (operationId) void load();
+    return () => { request.current++; actionVersion.current++; };
+  }, [operationId]);
+
+  const shownDesired = resolvedEngines.desired || desiredEngine || '—';
+  const shownEffective = resolvedEngines.effective || effectiveEngine || '—';
+
+  const handleAction = async (rollback: boolean) => {
+    if (!operationId || acting || loading || error || opData?.opId !== operationId) return;
+    const id = ++actionVersion.current;
+    setActing(true);
+    try {
+      const action = rollback ? rollbackEngineOperation : retryEngineOperation;
+      const res = await action(operationId, opData.rev);
+      if (id !== actionVersion.current) return;
+      if (res.code === 202) {
+        toast(res.msg || '正在核实节点状态');
+        onCompleted?.();
+        await load();
+      } else if (res.code === 0) {
+        toast.success(rollback ? '已迁回 GOST，原暂停状态保持不变' : '已重新提交操作');
+        onCompleted?.();
+        if (rollback) onClose();
+        else await load();
+      } else {
+        toast.error(res.msg || (rollback ? '回滚失败' : '重试失败'));
+      }
+    } catch {
+      if (id === actionVersion.current) {
+        toast.error('未收到操作回执，请核实最新状态');
+        await load();
+      }
+    } finally {
+      if (id === actionVersion.current) setActing(false);
+    }
+  };
+
+  const handleCopyDiag = async () => {
+    const diag = {
+      operationId,
+      desiredEngine: shownDesired,
+      effectiveEngine: shownEffective,
+      phase: opData?.phase,
+      rev: opData?.rev,
+      error: opData?.error,
+      nodes: nodes.map((n) => ({
+        nodeId: n.nodeId,
+        phase: n.phase,
+        ack: n.ack,
+        expectedDigest: n.expectedDigest,
+        actualDigest: n.actualDigest,
+        error: n.error,
+      })),
+    };
+    try {
+      await writeClipboard(JSON.stringify(diag, null, 2));
+      toast.success('已复制脱敏诊断摘要');
+    } catch {
+      toast.error('复制失败');
+    }
+  };
+
+  return (
+    <>
+    <Modal isOpen={Boolean(operationId)} onClose={onClose} size="lg" scrollBehavior="inside">
+      <ModalContent>
+        <ModalHeader className="flex flex-col gap-1">
+          <span>引擎部署操作详情</span>
+          <span className="text-xs font-mono text-default-500">{operationId}</span>
+        </ModalHeader>
+        <ModalBody className="space-y-4">
+          {loading ? (
+            <div className="flex justify-center py-8">
+              <Spinner size="md" label="加载操作状态..." />
+            </div>
+          ) : error ? (
+            <div className="text-sm text-danger">{error}</div>
+          ) : opData ? (
+            <>
+              <div className="grid grid-cols-2 gap-3 rounded-lg border border-divider bg-default-50 dark:bg-default-100/40 p-3 text-xs">
+                <div>
+                  <span className="text-default-500">当前阶段：</span>
+                  <Chip size="sm" variant="flat" color={PHASE_COLOR[opData.phase] || 'default'}>
+                    {PHASE_LABEL[opData.phase] || opData.phase}
+                  </Chip>
+                </div>
+                <div className="flex items-center flex-wrap gap-1">
+                  <span className="text-default-500">操作类型：</span>
+                  <span className="font-medium text-foreground">{opData.operationKind}</span>
+                  <button
+                    ref={kindBtnRef}
+                    type="button"
+                    aria-label="查看操作类型说明"
+                    aria-describedby={kindTipPos ? 'engine-op-kind-tooltip' : undefined}
+                    onMouseEnter={openKindTip}
+                    onFocus={openKindTip}
+                    onMouseLeave={() => setKindTipPos(null)}
+                    onBlur={() => setKindTipPos(null)}
+                    className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full border border-default-300 text-[10px] font-bold leading-none text-default-500 hover:border-primary hover:text-primary focus-visible:outline focus-visible:outline-primary cursor-help"
+                  >
+                    !
+                  </button>
+                </div>
+                <div>
+                  <span className="text-default-500">期望 / 实际引擎：</span>
+                  <span className="font-mono text-foreground">
+                    {shownDesired} / {shownEffective}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-default-500">代次 (rev)：</span>
+                  <span className="font-mono text-foreground">{opData.rev}</span>
+                </div>
+              </div>
+
+              {opData.phase === 'APPLY_UNCONFIRMED' && (
+                <div className="rounded-lg border border-warning-200 bg-warning-50 dark:bg-warning-900/20 p-3 text-xs text-warning-700 dark:text-warning-300">
+                  内核可能已应用，面板尚未收到确认回执。系统正在自动核对，无需重复保存。
+                  {nextRetryAt > 0 && (
+                    <div className="mt-1 text-[11px] opacity-80">
+                      下次核验时间：{new Date(nextRetryAt).toLocaleTimeString()}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {opData.error && (
+                <div className="rounded-lg border border-danger-200 bg-danger-50 dark:bg-danger-900/20 p-3 text-xs text-danger">
+                  {opData.error}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-default-600">节点执行回执（{nodes.length}）</div>
+                {nodes.map((n) => (
+                  <div
+                    key={n.nodeId}
+                    className="flex flex-col gap-1 rounded-lg border border-divider px-3 py-2 text-xs"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-foreground">
+                        {n.nodeName || nodeNames?.[n.nodeId] || `节点 #${n.nodeId}`}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <Chip size="sm" variant="flat" color={n.ack ? 'success' : 'warning'}>
+                          {n.phase}
+                        </Chip>
+                      </div>
+                    </div>
+                    {n.actualDigest && (
+                      <details className="mt-1">
+                        <summary className="cursor-pointer select-none text-[11px] text-default-500 hover:text-foreground">
+                          查看规则摘要（SHA-256）
+                        </summary>
+                        <div className="mt-1 break-all rounded bg-default-100/70 px-2 py-1 font-mono text-[11px] text-default-500">
+                          {n.actualDigest}
+                        </div>
+                      </details>
+                    )}
+                    {n.error && <div className="text-danger">{n.error}</div>}
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : null}
+        </ModalBody>
+        <ModalFooter className="flex flex-wrap justify-between gap-2">
+            <Button size="sm" variant="flat" isDisabled={loading || acting} onPress={() => void load()}>
+              刷新状态
+            </Button>
+          <Button size="sm" variant="flat" onPress={() => void handleCopyDiag()} isDisabled={loading || !!error || opData?.opId !== operationId}>
+            复制脱敏诊断
+          </Button>
+          <div className="flex items-center gap-2">
+            {operationId && opData?.opId === operationId && availableActions.includes('rollback') && (
+              <Button size="sm" color="warning" variant="flat" isLoading={acting} onPress={() => void handleAction(true)}>
+                回滚为 GOST
+              </Button>
+            )}
+            {operationId && opData?.opId === operationId && availableActions.includes('retry') && (
+              <Button size="sm" color="primary" isLoading={acting} onPress={() => void handleAction(false)}>
+                重试下发
+              </Button>
+            )}
+            <Button size="sm" variant="light" onPress={onClose}>
+              关闭
+            </Button>
+          </div>
+        </ModalFooter>
+      </ModalContent>
+    </Modal>
+    {kindTipPos && opData && typeof document !== 'undefined' && createPortal(
+      <div
+        id="engine-op-kind-tooltip"
+        role="tooltip"
+        style={{
+          position: 'fixed',
+          top: kindTipPos.top,
+          left: kindTipPos.left,
+          transform: kindTipPos.placement === 'top' ? 'translateY(-100%)' : undefined,
+          zIndex: 9999,
+        }}
+        className="pointer-events-none w-80 max-w-[calc(100vw-1rem)] rounded-lg border border-divider bg-content1 px-3 py-2.5 text-xs leading-relaxed text-foreground shadow-large"
+      >
+        <div className="font-semibold text-foreground">
+          操作类型说明{!OPERATION_KIND_DESC[opData.operationKind] ? `（${opData.operationKind}：引擎下发/变更操作）` : ''}
+        </div>
+        <div className="mt-1.5 space-y-1 border-t border-divider pt-1.5 text-[11px] text-default-500">
+          {Object.entries(OPERATION_KIND_DESC).map(([k, desc]) => (
+            <div key={k} className={k === opData.operationKind ? 'font-medium text-primary' : ''}>
+              <span className="font-mono">{k}</span>：{desc}
+              {k === opData.operationKind ? '（当前）' : ''}
+            </div>
+          ))}
+        </div>
+      </div>,
+      document.body
+    )}
+    </>
+  );
+}

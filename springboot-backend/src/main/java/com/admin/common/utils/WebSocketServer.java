@@ -87,7 +87,22 @@ public class WebSocketServer extends TextWebSocketHandler {
                     GostDto result = new GostDto();
                     result.setCode(Boolean.TRUE.equals(body.getBoolean("success")) ? 0 : "missing".equals(body.getString("errorKind")) ? 404 : "limiterMissing".equals(body.getString("errorKind")) ? 422 : "probeBusy".equals(body.getString("errorKind")) ? 429 : 1);
                     result.setMsg(Objects.toString(body.getString("message"), "节点回执缺少消息"));
-                    result.setData(body.getJSONObject("data"));
+                    JSONObject dataObj = body.getJSONObject("data");
+                    result.setData(dataObj);
+                    String errKind = body.getString("errorKind");
+                    result.setSessionId(session.getId());
+                    if (dataObj != null) {
+                        String fc = dataObj.getString("failureCode");
+                        String ec = dataObj.getString("errorCategory");
+                        if ((errKind == null || errKind.isBlank()) && fc != null && !fc.isBlank()) {
+                            errKind = fc;
+                        }
+                        if ("APPLY_UNCONFIRMED".equals(fc) || "READBACK_MISMATCH".equals(fc) || "UNCONFIRMED".equals(ec)) {
+                            result.setUnconfirmed(true);
+                        }
+                    }
+                    result.setErrorKind(errKind);
+                    result.setTransportStatus(Integer.valueOf(0).equals(result.getCode()) ? "OK" : "NODE_ERROR");
                     pending.complete(result);
                 }
                 return;
@@ -100,6 +115,11 @@ public class WebSocketServer extends TextWebSocketHandler {
             JSONObject targets = body.getJSONObject(BUSINESS_TARGETS);
             if (targets != null) {
                 receiveBusinessTargets(session, targets);
+                return;
+            }
+            JSONObject nftCap = body.getJSONObject("nftCapability");
+            if (nftCap != null) {
+                receiveNftCapability(id, session, nftCap);
                 return;
             }
             JSONObject metrics = new JSONObject();
@@ -295,6 +315,9 @@ public class WebSocketServer extends TextWebSocketHandler {
         if (removed && telegramNodeMonitorService != null) {
             telegramNodeMonitorService.onNodeOffline(id);
         }
+        if (removed && nftCapabilityRegistry != null) {
+            nftCapabilityRegistry.clearNode(id, session.getId());
+        }
     }
 
     private void broadcast(Long id, String kind, Object data, WebSocketSession source) {
@@ -411,6 +434,53 @@ public class WebSocketServer extends TextWebSocketHandler {
         return supportsProbe(nodeId, "chainMultiTarget");
     }
 
+    public static boolean supportsNftPlanV1(Long nodeId) {
+        return supportsProbe(nodeId, "nftPlanV1");
+    }
+
+    public static boolean supportsNftPlanV2(Long nodeId) {
+        return supportsProbe(nodeId, "nftPlanV2");
+    }
+
+    public static boolean supportsNftProbeV1(Long nodeId) {
+        return supportsProbe(nodeId, "nftProbeV1");
+    }
+
+    public static String activeSessionId(Long nodeId) {
+        WebSocketSession session = nodeSessions.get(nodeId);
+        return (session != null && session.isOpen()) ? session.getId() : null;
+    }
+
+    public static String activeNftSessionId(Long nodeId) {
+        WebSocketSession session = nodeSessions.get(nodeId);
+        if (session == null || !session.isOpen()) {
+            return null;
+        }
+        Object attr = session.getAttributes().get("nftSessionId");
+        return attr instanceof String s && !s.isBlank() ? s : session.getId();
+    }
+
+    @javax.annotation.Resource
+    public void setNftCapabilityRegistry(com.admin.service.nft.NodeNftCapabilityRegistry registry) {
+        WebSocketServer.nftCapabilityRegistry = registry;
+    }
+
+    private static com.admin.service.nft.NodeNftCapabilityRegistry nftCapabilityRegistry;
+
+    private void receiveNftCapability(Long nodeId, WebSocketSession session, JSONObject nftCap) {
+        if (nftCapabilityRegistry == null || nodeId == null || session == null || nodeSessions.get(nodeId) != session
+                || !java.util.Objects.equals(nftCap.getLong("nodeId"), nodeId)
+                || !java.util.Objects.equals(activeNftSessionId(nodeId), nftCap.getString("sessionId"))) {
+            return;
+        }
+        var snap = nftCapabilityRegistry.updateFromNode(nodeId, session.getId(), nftCap);
+        if (snap != null && nodeService != null) {
+            nodeService.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Node>()
+                    .eq("id", nodeId)
+                    .set("nft_capability_json", snap.getRawJson()));
+        }
+    }
+
     private static final ThreadLocal<java.util.Map<Long, String>> expectedSessions = new ThreadLocal<>();
 
     public static <T> T withProbeSessions(java.util.Map<Long, String> sessions, java.util.function.Supplier<T> command) {
@@ -498,11 +568,21 @@ public class WebSocketServer extends TextWebSocketHandler {
                 && (session == null || !expected.get(node_id).equals(session.getId()))) {
             GostDto stale = new GostDto();
             stale.setMsg("节点连接已更换，等待重新探测");
+            stale.setTransportStatus("PRE_SEND_SESSION_MISMATCH");
             return stale;
         }
-        if (requiredCapability != null && (session == null || !Boolean.TRUE.equals(session.getAttributes().get(requiredCapability)))) {
+        if (session == null) {
+            GostDto offline = new GostDto();
+            offline.setMsg("节点不在线");
+            offline.setTransportStatus("PRE_SEND_OFFLINE");
+            return offline;
+        }
+        if (requiredCapability != null && !Boolean.TRUE.equals(session.getAttributes().get(requiredCapability))) {
             GostDto refused = new GostDto();
-            refused.setMsg("chainSegmentProbeV1".equals(requiredCapability) ? "节点缺少分段探测能力" : "入口节点不能确认创建时暂停，请先升级节点");
+            refused.setTransportStatus("PRE_SEND_UNSUPPORTED");
+            refused.setMsg("chainSegmentProbeV1".equals(requiredCapability) ? "节点缺少分段探测能力"
+                    : "pausedIngress".equals(requiredCapability) ? "入口节点不能确认创建时暂停，请先升级节点"
+                    : "节点缺少所需能力：" + requiredCapability + "，请先升级节点");
             return refused;
         }
         Long until = cleanupDeadline.get();
@@ -515,13 +595,17 @@ public class WebSocketServer extends TextWebSocketHandler {
             log.info("发送消息失败：节点 {} 不在线或会话不存在", node_id);
             GostDto result = new GostDto();
             result.setMsg("节点不在线");
+            result.setTransportStatus("PRE_SEND_OFFLINE");
             return result;
         }
 
         WebSocketServer owner=(WebSocketServer)nodeSession.getAttributes().get("handler");
-        if (owner!=null && owner.intents!=null && java.util.Set.of("AddService","UpdateService","ResumeService").contains(type)
+        if (owner!=null && owner.intents!=null && java.util.Set.of("AddService","UpdateService","ResumeService","NftPreparePlan","NftActivatePlan").contains(type)
                 && owner.intents.blocksDeployment(node_id)){
-            GostDto result=new GostDto();result.setMsg("节点有待确认的已删除规则，请等待清理");return result;
+            GostDto result=new GostDto();
+            result.setMsg("节点有待确认的已删除规则，请等待清理");
+            result.setTransportStatus("PRE_SEND_BLOCKED");
+            return result;
         }
         if (!nodeSession.isOpen()) {
             log.info("发送消息失败：节点 {} 连接已断开，清理会话", node_id);
@@ -529,6 +613,7 @@ public class WebSocketServer extends TextWebSocketHandler {
             if (handler != null) handler.afterConnectionClosed(nodeSession, CloseStatus.SERVER_ERROR);
             GostDto result = new GostDto();
             result.setMsg("节点连接已断开");
+            result.setTransportStatus("PRE_SEND_OFFLINE");
             return result;
         }
 
@@ -542,6 +627,7 @@ public class WebSocketServer extends TextWebSocketHandler {
             if (nodeSessions.get(node_id) != nodeSession) {
                 GostDto stale = new GostDto();
                 stale.setMsg("节点连接已更换");
+                stale.setTransportStatus("PRE_SEND_SESSION_MISMATCH");
                 return stale;
             }
             pendingRequests.put(pendingKey, future);
@@ -549,6 +635,7 @@ public class WebSocketServer extends TextWebSocketHandler {
         
         // 获取节点密钥用于加密
         String nodeSecret = (String) nodeSession.getAttributes().get("nodeSecret");
+        java.util.concurrent.atomic.AtomicBoolean sendAttempted = new java.util.concurrent.atomic.AtomicBoolean(false);
 
         try {
             JSONObject data = new JSONObject();
@@ -558,24 +645,35 @@ public class WebSocketServer extends TextWebSocketHandler {
             String message = data.toJSONString();
             GostDto result;
             if (deadline == Long.MAX_VALUE) {
+                sendAttempted.set(true);
                 sendToUser(nodeSession, message, nodeSecret);
                 result = future.get(10, TimeUnit.SECONDS);
             } else {
                 long now = System.nanoTime();
                 long until = Math.min(deadline, now + TimeUnit.SECONDS.toNanos(10));
-                if (until <= now) throw new TimeoutException();
+                if (until <= now) {
+                    GostDto busy = new GostDto();
+                    busy.setMsg("等待响应超时");
+                    busy.setTransportStatus("PRE_SEND_DEADLINE");
+                    return busy;
+                }
                 try {
                     boolean probe = type.endsWith("ChainSegmentV1") || "TcpPing".equals(type)
+                            || "NftProbeTcpSegment".equals(type) || "NftProbeTcpChain".equals(type)
                             || "UdpStunProbe".equals(type) || "QuicUdpProbe".equals(type);
                     (probe ? segmentWriters : boundedWriters).execute(() -> {
                         try {
+                            sendAttempted.set(true);
                             sendToUser(nodeSession, message, nodeSecret, until);
                         } catch (Exception failure) {
                             future.completeExceptionally(failure);
                         }
                     });
                 } catch (RejectedExecutionException busy) {
-                    throw new TimeoutException();
+                    GostDto rejected = new GostDto();
+                    rejected.setMsg("发送队列繁忙");
+                    rejected.setTransportStatus("PRE_SEND_BUSY");
+                    return rejected;
                 }
                 result = future.get(Math.max(0L, until - System.nanoTime()), TimeUnit.NANOSECONDS);
             }
@@ -586,17 +684,27 @@ public class WebSocketServer extends TextWebSocketHandler {
         } catch (InterruptedException interrupted) {
             pendingRequests.remove(pendingKey,future);
             Thread.currentThread().interrupt();
-            GostDto result=new GostDto();result.setMsg("调用已取消");return result;
+            GostDto result=new GostDto();
+            result.setMsg("调用已取消");
+            result.setTransportStatus("INTERRUPTED");
+            result.setUnconfirmed(sendAttempted.get());
+            result.setSessionId(nodeSession.getId());
+            return result;
         } catch (Exception e) {
             // 清理请求和映射关系
             pendingRequests.remove(pendingKey, future);
 
             GostDto result = new GostDto();
+            result.setSessionId(nodeSession.getId());
             if (e instanceof TimeoutException || e.getCause() instanceof TimeoutException) {
                 result.setMsg("等待响应超时");
+                result.setTransportStatus("TIMEOUT");
+                result.setUnconfirmed(sendAttempted.get());
                 log.info("节点 {} 响应超时，可能存在连接问题", node_id);
             } else {
                 result.setMsg("发送消息失败");
+                result.setTransportStatus(sendAttempted.get() ? "IN_FLIGHT_DISCONNECT" : "PRE_SEND_ERROR");
+                result.setUnconfirmed(sendAttempted.get());
                 log.warn("向节点 {} 发送命令失败，类型 {}", node_id, e.getClass().getSimpleName());
                 close(nodeSession);
             }

@@ -1,7 +1,7 @@
 import { isAdmin } from "@/utils/auth";
 import { writeClipboard } from '@/utils/clipboard';
 import { normalizeTarget, validTarget } from '@/utils/fields';
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
 import { Input } from "@heroui/input";
@@ -47,9 +47,13 @@ import {
   pauseForwardService,
   resumeForwardService,
   diagnoseForward,
+  preflightForwardEngine,
+  type EngineType as ForwardEngine,
   type ForwardProbeMode,
   updateForwardOrder
 } from "@/api";
+import { EnginePreflight } from "@/components/engine-preflight";
+import { EngineOperationModal, engineProgress, leaseWarning } from "@/components/engine-operation-modal";
 import { JwtUtil } from "@/utils/jwt";
 import { defaultTargetHealth, TargetHealthDialog, TargetHealthFields, type TargetHealthSettings } from "@/components/forward-target-health";
 import { parseUdpEchoPort, UDP_ECHO_PORT, UdpEchoInstall } from "@/components/udp-echo-install";
@@ -78,11 +82,17 @@ interface Forward {
   userName?: string;
   userId?: number;
   inx?: number;
+  forwardEngine?: ForwardEngine;
+  effectiveEngine?: ForwardEngine;
+  engineOperationId?: string;
+  engineOperationPhase?: string;
+  nftLeaseIssue?: string;
 }
 
 interface Tunnel {
   id: number;
   name: string;
+  type?: number;
   inNodePortSta?: number;
   inNodePortEnd?: number;
 }
@@ -99,6 +109,7 @@ interface ForwardForm {
   probeMode?: ForwardProbeMode;
   udpEchoPort: string;
   targetHealth?: TargetHealthSettings;
+  forwardEngine?: ForwardEngine;
 }
 
 const PROBE_MODE_LABELS: Record<ForwardProbeMode, string> = {
@@ -213,6 +224,7 @@ export default function ForwardPage() {
   
   // 模态框状态
   const [modalOpen, setModalOpen] = useState(false);
+  const [engineOpModalId, setEngineOpModalId] = useState<string | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [addressModalOpen, setAddressModalOpen] = useState(false);
   const [diagnosisModalOpen, setDiagnosisModalOpen] = useState(false);
@@ -262,6 +274,17 @@ export default function ForwardPage() {
   // 表单验证错误
   const [errors, setErrors] = useState<{[key: string]: string}>({});
   const [selectedTunnel, setSelectedTunnel] = useState<Tunnel | null>(null);
+
+  const preflight = useMemo(() => {
+    const addresses = form.remoteAddr.split(/\r?\n/).map(a => a.trim()).filter(Boolean);
+    if (!modalOpen || form.forwardEngine !== 'nftables' || !form.tunnelId || selectedTunnel?.type === 2 ||
+        !addresses.length || !addresses.every(a => validTarget(a))) return null;
+    return () => preflightForwardEngine({
+      tunnelId: form.tunnelId, inPort: form.inPort, remoteAddr: addresses.map(normalizeTarget).join(','),
+      interfaceName: form.interfaceName, strategy: form.strategy, forwardEngine: 'nftables',
+    }, isEdit ? form.id : undefined);
+  }, [modalOpen, selectedTunnel?.type, isEdit, form.id, form.forwardEngine, form.tunnelId, form.inPort,
+      form.remoteAddr, form.interfaceName, form.strategy]);
 
   useEffect(() => {
     loadData();
@@ -328,13 +351,13 @@ export default function ForwardPage() {
   };
 
   // 加载所有数据
-  const loadData = async (lod = true) => {
+  const loadData = async (lod = true, pollLeases = false) => {
     const request = ++latestListRequest.current;
     setLoading(lod);
     try {
       const [forwardsRes, tunnelsRes] = await Promise.all([
         getForwardList(),
-        userTunnel()
+        pollLeases ? null : userTunnel()
       ]);
       
       if (request !== latestListRequest.current) return;
@@ -348,6 +371,9 @@ export default function ForwardPage() {
           (rule.status === -3 || rule.status === -2) && (rule.operationType === 'remove' || ids.includes(rule.id)))
           .map((rule: Forward) => rule.id));
         
+        // Keep the user's drag order intact during automatic lease refreshes.
+        if (pollLeases) return;
+
         // 初始化拖拽排序顺序
         if (viewMode === 'direct') {
           // 在平铺模式下，只对当前用户的转发进行排序
@@ -399,9 +425,10 @@ export default function ForwardPage() {
           }
         }
       } else {
-        toast.error(forwardsRes.msg || '获取转发列表失败');
+        if (!pollLeases) toast.error(forwardsRes.msg || '获取转发列表失败');
       }
       
+      if (!tunnelsRes) return;
       if (tunnelsRes.code === 0) {
         setTunnels(tunnelsRes.data || []);
       } else {
@@ -410,7 +437,7 @@ export default function ForwardPage() {
     } catch (error) {
       if (request !== latestListRequest.current) return;
       console.error('加载数据失败:', error);
-      toast.error('加载数据失败');
+      if (!pollLeases) toast.error('加载数据失败');
     } finally {
       if (request === latestListRequest.current) setLoading(false);
     }
@@ -527,6 +554,7 @@ export default function ForwardPage() {
       interfaceName: '',
       strategy: 'fifo',
       udpEchoPort: '',
+      forwardEngine: 'gost',
     });
     setSelectedTunnel(null);
     setErrors({});
@@ -548,6 +576,7 @@ export default function ForwardPage() {
       probeMode: forward.probeMode ?? "tcp",
       udpEchoPort: forward.udpEchoPort && forward.udpEchoPort !== UDP_ECHO_PORT ? String(forward.udpEchoPort) : '',
       targetHealth: forward.targetHealth,
+      forwardEngine: forward.forwardEngine || forward.effectiveEngine || 'gost',
     });
     const tunnel = tunnels.find(t => t.id === forward.tunnelId);
     setSelectedTunnel(tunnel || null);
@@ -561,17 +590,23 @@ export default function ForwardPage() {
     setDeleteModalOpen(true);
   };
 
+  const pendingDeployment = forwards.some(rule =>
+    (rule.status === -3 || rule.status === -2) && rule.operationType !== 'remove' &&
+    (rule.forwardEngine === 'nftables' || rule.effectiveEngine === 'nftables' || Boolean(rule.engineOperationId)));
+  const watchLeases = forwards.some(rule => rule.status === 1 && rule.effectiveEngine === "nftables");
   useEffect(() => {
-    if (!pendingDeletes.length) return;
+    const pending = pendingDeletes.length > 0 || pendingDeployment;
+    if (!pending && (!watchLeases || loading)) return;
+    const delay = pending ? 2000 : 5000;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
-      await loadData(false);
-      if (!stopped) timer = setTimeout(poll, 2000);
+      if (pending || !document.hidden) await loadData(false, !pending);
+      if (!stopped) timer = setTimeout(poll, delay);
     };
-    timer = setTimeout(poll, 2000);
+    timer = setTimeout(poll, delay);
     return () => { stopped = true; clearTimeout(timer); };
-  }, [pendingDeletes.length, viewMode]);
+  }, [pendingDeletes.length, pendingDeployment, watchLeases, loading, viewMode]);
 
   // 确认删除转发
   const confirmDelete = async () => {
@@ -655,6 +690,7 @@ export default function ForwardPage() {
           targetHealth,
           probeMode: form.probeMode ?? "tcp",
           udpEchoPort: parsedEchoPort,
+          forwardEngine: selectedTunnel?.type === 2 ? 'gost' : form.forwardEngine || 'gost',
         };
         res = await updateForward(updateData);
       } else {
@@ -669,14 +705,16 @@ export default function ForwardPage() {
           targetHealth,
           probeMode: form.probeMode,
           udpEchoPort: parsedEchoPort,
+          forwardEngine: selectedTunnel?.type === 2 ? 'gost' : form.forwardEngine || 'gost',
         };
         res = await createForward(createData);
       }
       
-      if (res.code === 0) {
-        toast.success(isEdit ? '修改成功' : '创建成功');
+      if (res.code === 0 || res.code === 202) {
+        if (res.code === 202) toast(res.msg || '已受理，等待节点确认');
+        else toast.success(isEdit ? '修改成功' : '创建成功');
         setModalOpen(false);
-        loadData();
+        await loadData(false);
       } else {
         toast.error(res.msg || '操作失败');
       }
@@ -689,7 +727,9 @@ export default function ForwardPage() {
   };
 
   // 处理服务开关
+  const [toggling, setToggling] = useState<Set<number>>(new Set());
   const handleServiceToggle = async (forward: Forward) => {
+    if (toggling.has(forward.id)) return;
     if (forward.status !== 1 && forward.status !== 0) {
       toast.error('转发状态异常，无法操作');
       return;
@@ -697,47 +737,28 @@ export default function ForwardPage() {
 
     const targetState = !forward.serviceRunning;
     
+    setToggling(prev => new Set(prev).add(forward.id));
     try {
-      // 乐观更新UI
-      setForwards(prev => prev.map(f => 
-        f.id === forward.id 
-          ? { ...f, serviceRunning: targetState }
-          : f
-      ));
-
-      let res;
-      if (targetState) {
-        res = await resumeForwardService(forward.id);
-      } else {
-        res = await pauseForwardService(forward.id);
-      }
-      
+      const res = targetState ? await resumeForwardService(forward.id) : await pauseForwardService(forward.id);
       if (res.code === 0) {
         toast.success(targetState ? '服务已启动' : '服务已暂停');
-        // 更新转发状态
-        setForwards(prev => prev.map(f => 
-          f.id === forward.id 
-            ? { ...f, status: targetState ? 1 : 0 }
-            : f
-        ));
+        setForwards(prev => prev.map(f => f.id === forward.id
+          ? { ...f, serviceRunning: targetState, status: targetState ? 1 : 0, nftLeaseIssue: undefined } : f));
+      } else if (res.code === 202) {
+        toast(res.msg || '等待节点确认');
       } else {
-        // 操作失败，恢复UI状态
-        setForwards(prev => prev.map(f => 
-          f.id === forward.id 
-            ? { ...f, serviceRunning: !targetState }
-            : f
-        ));
         toast.error(res.msg || '操作失败');
       }
-    } catch (error) {
-      // 操作失败，恢复UI状态
-      setForwards(prev => prev.map(f => 
-        f.id === forward.id 
-          ? { ...f, serviceRunning: !targetState }
-          : f
-      ));
-      console.error('服务开关操作失败:', error);
-      toast.error('网络错误，操作失败');
+      if (res.code === 202 || forward.effectiveEngine === 'nftables') await loadData(false);
+    } catch {
+      toast.error('网络错误，请核实服务状态');
+      await loadData(false);
+    } finally {
+      setToggling(prev => {
+        const next = new Set(prev);
+        next.delete(forward.id);
+        return next;
+      });
     }
   };
 
@@ -1265,7 +1286,8 @@ export default function ForwardPage() {
 
   // 渲染转发卡片
   const renderForwardCard = (forward: Forward, listeners?: any) => {
-    const statusDisplay = getStatusDisplay(forward.status);
+    const warning = forward.serviceRunning && leaseWarning(forward.nftLeaseIssue);
+    const statusDisplay = warning ? { color: "danger", text: warning.label } : getStatusDisplay(forward.status);
     if (forward.status === -3 && pendingDeletes.includes(forward.id)) statusDisplay.text = "删除待确认";
     const strategyDisplay = getStrategyDisplay(forward.strategy);
     const healthEnabled = forward.targetHealth?.enabled;
@@ -1300,10 +1322,10 @@ export default function ForwardPage() {
                 size="sm"
                 isSelected={forward.serviceRunning}
                 onValueChange={() => handleServiceToggle(forward)}
-                isDisabled={forward.status !== 1 && forward.status !== 0}
+                isDisabled={toggling.has(forward.id) || (forward.status !== 1 && forward.status !== 0)}
               />
               <Chip 
-                title={forward.pendingReason ?? statusDisplay.text}
+                title={warning ? warning.hint : forward.pendingReason ?? statusDisplay.text}
                 color={statusDisplay.color as any} 
                 variant="flat" 
                 size="sm"
@@ -1322,6 +1344,7 @@ export default function ForwardPage() {
         </CardHeader>
         
         <CardBody className="pt-0 pb-3">
+          {warning && <p className="mb-2 text-xs text-danger" role="status">{warning.hint}</p>}
           <div className="space-y-2">
             {/* 地址信息 */}
             <div className="space-y-1">
@@ -1371,19 +1394,42 @@ export default function ForwardPage() {
             </div>
 
             {/* 统计信息 */}
-            <div className="flex items-center justify-between pt-2 border-t border-divider">
-              <Chip color={strategyDisplay.color as any} variant="flat" size="sm" className="text-xs">
-                {strategyDisplay.text}
-              </Chip>
-              <div className="flex items-center gap-1">
+            <div className="flex flex-col gap-1.5 pt-2 border-t border-divider">
+              <div className="flex items-center gap-1 flex-wrap">
+                <Chip color={strategyDisplay.color as any} variant="flat" size="sm" className="text-xs">
+                  {strategyDisplay.text}
+                </Chip>
+                <Chip
+                  color={forward.effectiveEngine === 'nftables' ? 'secondary' : 'default'}
+                  variant="flat"
+                  size="sm"
+                  className="text-xs"
+                >
+                  {forward.effectiveEngine === 'nftables' ? 'nftables' : !forward.effectiveEngine && forward.forwardEngine === 'nftables' ? '引擎待确认' : 'GOST'}
+                </Chip>
+                {engineProgress(forward.engineOperationPhase) && (
+                  <Chip size="sm" variant="flat" color="warning">{engineProgress(forward.engineOperationPhase)}</Chip>
+                )}
+                {forward.engineOperationId && (
+                  <Button
+                    size="sm"
+                    variant="light"
+                    color="secondary"
+                    className="h-6 min-w-0 px-1.5 text-xs"
+                    onPress={() => setEngineOpModalId(forward.engineOperationId!)}
+                  >
+                    引擎进度
+                  </Button>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
                 <Chip variant="flat" size="sm" className="text-xs" color="primary">
                   ↑{formatFlow(forward.inFlow || 0)}
                 </Chip>
-               
-              </div>
-              <Chip variant="flat" size="sm" className="text-xs" color="success">
+                <Chip variant="flat" size="sm" className="text-xs" color="success">
                   ↓{formatFlow(forward.outFlow || 0)}
                 </Chip>
+              </div>
             </div>
           </div>
           
@@ -1627,7 +1673,7 @@ export default function ForwardPage() {
                               </div>
                               <div className="flex items-center gap-2 flex-shrink-0 ml-2">
                                 <Chip variant="flat" size="sm" className="text-xs">
-                                  {tunnelGroup.forwards.filter(f => f.serviceRunning).length}/{tunnelGroup.forwards.length}
+                                  {tunnelGroup.forwards.filter(f => f.serviceRunning && !f.nftLeaseIssue).length}/{tunnelGroup.forwards.length}
                                 </Chip>
                               </div>
                             </div>
@@ -1757,6 +1803,24 @@ export default function ForwardPage() {
                       ))}
                     </Select>
                     
+                    {(selectedTunnel?.type === undefined || selectedTunnel?.type === 1) && (
+                      <div className="space-y-2">
+                        <Select
+                          label="转发引擎"
+                          selectedKeys={[form.forwardEngine || 'gost']}
+                          onSelectionChange={(keys) => {
+                            const engine = (Array.from(keys)[0] as ForwardEngine) || 'gost';
+                            setForm(prev => ({ ...prev, forwardEngine: engine }));
+                          }}
+                          variant="bordered"
+                        >
+                          <SelectItem key="gost">GOST（默认用户态转发）</SelectItem>
+                          <SelectItem key="nftables">nftables（Linux 内核转发）</SelectItem>
+                        </Select>
+                        <EnginePreflight request={preflight} />
+                      </div>
+                    )}
+
                     <Input
                       label="入口端口"
                       placeholder="留空自动分配"
@@ -2380,6 +2444,18 @@ export default function ForwardPage() {
             )}
           </ModalContent>
         </Modal>
+        <EngineOperationModal
+          operationId={engineOpModalId}
+          desiredEngine={
+            forwards.find(f => f.engineOperationId === engineOpModalId)?.forwardEngine ||
+            forwards.find(f => f.engineOperationId === engineOpModalId)?.effectiveEngine
+          }
+          effectiveEngine={
+            forwards.find(f => f.engineOperationId === engineOpModalId)?.effectiveEngine
+          }
+          onClose={() => setEngineOpModalId(null)}
+          onCompleted={() => loadData(false)}
+        />
       </div>
     
   );

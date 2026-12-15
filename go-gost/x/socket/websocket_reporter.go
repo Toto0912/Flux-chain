@@ -18,6 +18,7 @@ import (
 	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/config/servicestate"
 	"github.com/go-gost/x/internal/util/crypto"
+	"github.com/go-gost/x/internal/util/nftforward"
 	"github.com/go-gost/x/internal/util/panelurl"
 	"github.com/go-gost/x/internal/util/stunprobe"
 	"github.com/go-gost/x/registry"
@@ -222,6 +223,13 @@ func (w *WebSocketReporter) connect() (*websocket.Conn, error) {
 	w.conn = conn
 	w.encryptedPeer = handshake.Header.Get("X-FluxChain-Encrypted") == "1"
 	w.connected = true
+	if handshake != nil {
+		nid, _ := strconv.ParseInt(strings.TrimSpace(handshake.Header.Get("X-FluxChain-Node-Id")), 10, 64)
+		sid := strings.TrimSpace(handshake.Header.Get("X-FluxChain-Session-Id"))
+		if nid > 0 || sid != "" {
+			nftforward.DefaultCoordinator().ResetSession(nid, sid)
+		}
+	}
 	return conn, nil
 }
 
@@ -237,12 +245,19 @@ func (w *WebSocketReporter) handleConnection(conn *websocket.Conn) {
 			w.connected = false
 		}
 		w.connMutex.Unlock()
+		nftforward.DefaultCoordinator().ResetSession(0, "")
 	}()
 	// 主发送循环
 	var previousTargets, previousFIFO map[string]string
 	var refreshFIFO time.Time
+	var refreshCap time.Time
 	ticker := time.NewTicker(w.pingInterval)
 	defer ticker.Stop()
+
+	if capRep, capErr := nftforward.DefaultCoordinator().GetCapability(w.ctx, false); capErr == nil || capRep.State != "" {
+		_ = w.sendReport(map[string]any{"nftCapability": capRep})
+		refreshCap = time.Now().Add(30 * time.Second)
+	}
 
 	for {
 		select {
@@ -279,6 +294,12 @@ func (w *WebSocketReporter) handleConnection(conn *websocket.Conn) {
 			if renew {
 				refreshFIFO = time.Now().Add(10 * time.Second)
 			}
+			if time.Now().After(refreshCap) {
+				if capRep, capErr := nftforward.DefaultCoordinator().GetCapability(w.ctx, false); capErr == nil || capRep.State != "" {
+					_ = w.sendReport(map[string]any{"nftCapability": capRep})
+				}
+				refreshCap = time.Now().Add(30 * time.Second)
+			}
 			previousTargets, previousFIFO = current, fifo
 		}
 	}
@@ -307,6 +328,11 @@ func chainTargets() (map[string]string, map[string]string) {
 		endpoint := strings.TrimSuffix(name, "_udp")
 		if address != "" && at.After(latest[endpoint]) {
 			targets[endpoint], latest[endpoint] = address, at
+		}
+	}
+	for k, v := range nftforward.DefaultCoordinator().BusinessTargets(context.Background()) {
+		if _, exists := targets[k]; !exists && v != "" {
+			targets[k] = v
 		}
 	}
 	return targets, fifo
@@ -467,7 +493,7 @@ func (w *WebSocketReporter) dispatchCommand(cmd CommandMessage) {
 
 func isProbeCommand(command string) bool {
 	switch command {
-	case "PrepareChainSegmentV1", "ProbeChainSegmentV1", "TcpPing", "QuicUdpProbe", "UdpStunProbe", "PrepareForwardUdpStun", "ForwardUdpStun", "ForwardTargetHealthStatus":
+	case "PrepareChainSegmentV1", "ProbeChainSegmentV1", "TcpPing", "QuicUdpProbe", "UdpStunProbe", "PrepareForwardUdpStun", "ForwardUdpStun", "ForwardTargetHealthStatus", "NftVerifyCapability", "NftProbeTcpSegment", "NftProbeTcpChain":
 		return true
 	default:
 		return false
@@ -577,6 +603,22 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 		err = w.handleSetProtocol(cmd.Data)
 		response.Type = "SetProtocolResponse"
 
+	// nftables forwarding control & probe commands
+	case "NftVerifyCapability":
+		response.Type = "NftVerifyCapabilityResponse"
+		var rep nftforward.CapabilityReport
+		rep, err = nftforward.DefaultCoordinator().GetCapability(w.ctx, true)
+		response.Data = rep
+		if err == nil {
+			_ = w.sendReport(map[string]any{"nftCapability": rep})
+		}
+	case "NftPreparePlan", "NftActivatePlan", "NftInspectPlan", "NftAbortPlan", "NftRetirePlan", "NftFenceService", "NftRenewLease":
+		response.Type = cmd.Type + "Response"
+		response.Data, err = w.handleNftPlanCommand(cmd.Type, cmd.Data)
+	case "NftProbeTcpSegment", "NftProbeTcpChain":
+		response.Type = cmd.Type + "Response"
+		response.Data, err = w.handleNftTcpProbe(cmd.Type, cmd.Data)
+
 	default:
 		err = fmt.Errorf("未知命令类型: %s", cmd.Type)
 		response.Type = "UnknownCommandResponse"
@@ -592,6 +634,10 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 			response.ErrorKind = "limiterMissing"
 		} else if errors.Is(err, servicestate.ErrMissing) {
 			response.ErrorKind = "missing"
+		} else if strings.HasPrefix(cmd.Type, "Nft") {
+			if receipt, ok := response.Data.(nftforward.PlanReceipt); ok && !receipt.Success && receipt.FailureCode != "" {
+				response.ErrorKind = receipt.FailureCode
+			}
 		}
 		response.Message = err.Error()
 	} else {
@@ -1051,7 +1097,7 @@ func StartWebSocketReporterWithConfig(addr string, secret string, http int, tls 
 	return reporter
 }
 
-const probeCapabilities = "&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1&chainSegmentProbeV1=1&localAck=1&targetProbe=1&segment_tcp=1&segment_udp=1&segment_tls=1&segment_quic=1"
+const probeCapabilities = "&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1&chainSegmentProbeV1=1&localAck=1&targetProbe=1&segment_tcp=1&segment_udp=1&segment_tls=1&segment_quic=1&nftPlanV1=1&nftPlanV2=1&nftUsageV1=1&nftProbeV1=1&nftCapV1=1"
 
 func (w *WebSocketReporter) handleUdpStunProbe(data interface{}) (interface{}, error) {
 	var request struct {
@@ -1341,4 +1387,142 @@ func (w *WebSocketReporter) processDurationInData(data interface{}) interface{} 
 	default:
 		return v
 	}
+}
+
+func (w *WebSocketReporter) handleNftPlanCommand(cmdType string, data interface{}) (interface{}, error) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	var req nftforward.PlanRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, fmt.Errorf("invalid nft plan request: %w", err)
+	}
+	coord := nftforward.DefaultCoordinator()
+	if req.Schema < 2 && req.NodeID > 0 {
+		coord.SetNodeIdentity(req.NodeID, req.SessionID)
+	}
+
+	var receipt nftforward.PlanReceipt
+	switch cmdType {
+	case "NftPreparePlan":
+		receipt = coord.PreparePlan(w.ctx, req)
+	case "NftActivatePlan":
+		receipt = coord.ActivatePlan(w.ctx, req)
+	case "NftInspectPlan":
+		receipt = coord.InspectPlan(w.ctx, req)
+	case "NftAbortPlan":
+		receipt = coord.AbortPlan(w.ctx, req)
+	case "NftRetirePlan":
+		receipt = coord.RetirePlan(w.ctx, req)
+	case "NftFenceService":
+		receipt = coord.FenceService(w.ctx, req)
+	case "NftRenewLease":
+		receipt = coord.RenewLease(w.ctx, req)
+	default:
+		return nil, fmt.Errorf("unsupported nft command: %s", cmdType)
+	}
+	if !receipt.Success {
+		msg := receipt.Message
+		if msg == "" {
+			msg = receipt.FailureCode
+		}
+		if msg == "" {
+			msg = "nft plan command failed"
+		}
+		return receipt, errors.New(msg)
+	}
+	return receipt, nil
+}
+
+func (w *WebSocketReporter) handleNftTcpProbe(cmdType string, data interface{}) (interface{}, error) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	var req struct {
+		Action      string                    `json:"action"` // "issue" | "probeLocal" | "probeChain"
+		Addr        string                    `json:"addr"`
+		Hops        []nftforward.EndpointAddr `json:"hops"`
+		Scope       nftforward.TcpProbeScope  `json:"scope"`
+		Ticket      string                    `json:"ticket"`
+		HopTickets  []string                  `json:"hopTickets"`
+		TimeoutMs   int                       `json:"timeoutMs"`
+		ListenPort  int                       `json:"listenPort"`
+		AllowedKind string                    `json:"allowedKind"`
+		NextHost    string                    `json:"nextHost"`
+		NextPort    int                       `json:"nextPort"`
+		TargetHost  string                    `json:"targetHost"`
+		TargetPort  int                       `json:"targetPort"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, fmt.Errorf("invalid nft tcp probe request: %w", err)
+	}
+	srv := nftforward.DefaultCoordinator().TcpProbeServer()
+	if req.Action == "issue" {
+		ticket, err := srv.IssueGrant(nftforward.TcpProbeGrant{
+			Scope:       req.Scope,
+			Ticket:      req.Ticket,
+			ListenPort:  req.ListenPort,
+			AllowedKind: req.AllowedKind,
+			NextHost:    req.NextHost,
+			NextPort:    req.NextPort,
+			TargetHost:  req.TargetHost,
+			TargetPort:  req.TargetPort,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ticket": ticket}, nil
+	}
+	var latency float64
+	var phase string
+	if cmdType == "NftProbeTcpChain" || req.Action == "probeChain" {
+		latency, phase, err = srv.ProbeChainDuration(w.ctx, req.Addr, req.Hops, req.Scope, req.Ticket, req.HopTickets, req.TimeoutMs)
+	} else {
+		latency, phase, err = srv.ProbeLocalDuration(w.ctx, req.Addr, req.Scope, req.Ticket, req.TimeoutMs)
+	}
+	res := map[string]any{
+		"state":     "UP",
+		"phase":     phase,
+		"latencyMs": latency,
+	}
+	if err != nil {
+		delete(res, "latencyMs")
+		res["errorMessage"] = err.Error()
+		msg := strings.ToLower(err.Error())
+		dataFail := segmentDataFailure(err)
+		switch {
+		case strings.Contains(msg, "connection refused"):
+			res["state"] = "DOWN"
+			res["reason"] = "REFUSED"
+			dataFail = true
+		case strings.Contains(msg, "no route to host") || strings.Contains(msg, "network is unreachable") || strings.Contains(msg, "host is unreachable"):
+			res["state"] = "DOWN"
+			res["reason"] = "UNREACHABLE"
+			dataFail = true
+		case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded"):
+			res["state"] = "DOWN"
+			res["reason"] = "PROBE_TIMEOUT"
+			dataFail = true
+		case strings.Contains(msg, "ticket") || strings.Contains(msg, "not granted") || strings.Contains(msg, "does not match"):
+			res["state"] = "UNKNOWN"
+			res["reason"] = "AUTH_ERROR"
+		case strings.Contains(msg, "no such host"):
+			res["state"] = "UNKNOWN"
+			res["reason"] = "DNS_ERROR"
+		case phase == "DIAL" || phase == "TARGET":
+			res["state"] = "DOWN"
+			res["reason"] = "UNREACHABLE"
+			dataFail = true
+		default:
+			res["state"] = "UNKNOWN"
+			res["reason"] = "AUTH_ERROR"
+		}
+		if dataFail {
+			res["dataFailure"] = true
+		}
+		return res, nil
+	}
+	return res, nil
 }

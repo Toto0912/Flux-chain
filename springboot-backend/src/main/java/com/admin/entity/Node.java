@@ -42,4 +42,18 @@ public class Node extends BaseEntity {
 
     private Integer socks;
 
+    private Boolean nftEnabled;
+
+    private String nftAdminState;
+
+    private Long nftPolicyEpoch;
+
+    private String nftCapabilityJson;
+
+    @com.baomidou.mybatisplus.annotation.TableField(exist = false)
+    private java.util.Map<String, Object> nftLiveCapability;
+
+    @com.baomidou.mybatisplus.annotation.TableField(exist = false)
+    private Integer nftActiveCount;
+
 }

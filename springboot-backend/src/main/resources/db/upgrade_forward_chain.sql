@@ -154,7 +154,17 @@ CREATE TABLE IF NOT EXISTS tunnel_sync (
 CREATE TABLE IF NOT EXISTS chain_cleanup (
  chain_id BIGINT NOT NULL PRIMARY KEY, kind VARCHAR(16) NOT NULL, resources LONGTEXT NOT NULL,
  previous_config LONGTEXT NULL
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Recovery snapshots include node names and localized probe status, even on a latin1 database.
+SET @ddl = IF(EXISTS(
+ SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE()
+ AND table_name='chain_cleanup' AND column_name IN ('resources','previous_config')
+ AND character_set_name <> 'utf8mb4'
+), 'ALTER TABLE chain_cleanup CONVERT TO CHARACTER SET utf8mb4', 'SELECT 1');
+PREPARE stmt FROM @ddl;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
 
 CREATE TABLE IF NOT EXISTS limiter_cleanup (
  node_id BIGINT NOT NULL, limiter_id BIGINT NOT NULL, version CHAR(36) NOT NULL,
@@ -303,3 +313,287 @@ PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='telegram_config' AND column_name='notify_auth_failed'),
   'SELECT 1', 'ALTER TABLE telegram_config ADD COLUMN notify_auth_failed TINYINT NOT NULL DEFAULT 0');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+-- nftables 内核转发幂等结构升级
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='nft_enabled'),
+  'SELECT 1', 'ALTER TABLE node ADD COLUMN nft_enabled TINYINT(1) NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='nft_admin_state'),
+  'SELECT 1', 'ALTER TABLE node ADD COLUMN nft_admin_state VARCHAR(16) NOT NULL DEFAULT ''OFF''');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='nft_policy_epoch'),
+  'SELECT 1', 'ALTER TABLE node ADD COLUMN nft_policy_epoch BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='nft_capability_json'),
+  'SELECT 1', 'ALTER TABLE node ADD COLUMN nft_capability_json LONGTEXT NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user_tunnel' AND column_name='allow_nft_network_accounting'),
+  'SELECT 1', 'ALTER TABLE user_tunnel ADD COLUMN allow_nft_network_accounting TINYINT(1) NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward' AND column_name='forward_engine'),
+  'SELECT 1', 'ALTER TABLE forward ADD COLUMN forward_engine VARCHAR(16) NOT NULL DEFAULT ''gost''');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward' AND column_name='effective_engine'),
+  'SELECT 1', 'ALTER TABLE forward ADD COLUMN effective_engine VARCHAR(16) NOT NULL DEFAULT ''gost''');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward' AND column_name='desired_rev'),
+  'SELECT 1', 'ALTER TABLE forward ADD COLUMN desired_rev BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward' AND column_name='confirmed_rev'),
+  'SELECT 1', 'ALTER TABLE forward ADD COLUMN confirmed_rev BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward' AND column_name='policy_epoch'),
+  'SELECT 1', 'ALTER TABLE forward ADD COLUMN policy_epoch BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_chain' AND column_name='chain_engine'),
+  'SELECT 1', 'ALTER TABLE forward_chain ADD COLUMN chain_engine VARCHAR(16) NOT NULL DEFAULT ''gost''');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_chain' AND column_name='effective_engine'),
+  'SELECT 1', 'ALTER TABLE forward_chain ADD COLUMN effective_engine VARCHAR(16) NOT NULL DEFAULT ''gost''');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_chain' AND column_name='desired_rev'),
+  'SELECT 1', 'ALTER TABLE forward_chain ADD COLUMN desired_rev BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_chain' AND column_name='confirmed_rev'),
+  'SELECT 1', 'ALTER TABLE forward_chain ADD COLUMN confirmed_rev BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_chain' AND column_name='policy_epoch'),
+  'SELECT 1', 'ALTER TABLE forward_chain ADD COLUMN policy_epoch BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+CREATE TABLE IF NOT EXISTS `engine_operation` (
+  `op_id` varchar(64) NOT NULL,
+  `owner_kind` varchar(16) NOT NULL,
+  `owner_id` bigint NOT NULL,
+  `rev` bigint NOT NULL,
+  `expected_rev` bigint NOT NULL DEFAULT 0,
+  `operation_kind` varchar(24) NOT NULL,
+  `phase` varchar(32) NOT NULL,
+  `old_plan` longtext NULL,
+  `new_plan` longtext NULL,
+  `error` longtext NULL,
+  `retry_at` bigint NOT NULL DEFAULT 0,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`op_id`),
+  UNIQUE KEY `uk_engine_op_owner_rev` (`owner_kind`, `owner_id`, `rev`),
+  KEY `idx_engine_op_phase_retry` (`phase`, `retry_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `engine_operation_node` (
+  `op_id` varchar(64) NOT NULL,
+  `node_id` bigint NOT NULL,
+  `session_id` varchar(64) NULL,
+  `boot_id` varchar(64) NULL,
+  `expected_digest` varchar(96) NULL,
+  `actual_digest` varchar(96) NULL,
+  `phase` varchar(32) NOT NULL,
+  `ack` tinyint(1) NOT NULL DEFAULT 0,
+  `retry_count` int NOT NULL DEFAULT 0,
+  `error` longtext NULL,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`op_id`, `node_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `engine_resource` (
+  `node_id` bigint NOT NULL,
+  `resource_id` varchar(128) NOT NULL,
+  `owner_kind` varchar(16) NOT NULL,
+  `owner_id` bigint NOT NULL,
+  `generation` bigint NOT NULL DEFAULT 0,
+  `suffix_hash` varchar(64) NULL,
+  `role` varchar(16) NOT NULL,
+  `protocol` varchar(12) NOT NULL,
+  `family` int NOT NULL DEFAULT 4,
+  `listen_ip` varchar(64) NULL,
+  `port` int NOT NULL,
+  `engine` varchar(16) NOT NULL DEFAULT 'nftables',
+  `state` varchar(24) NOT NULL,
+  `lease_until` bigint NOT NULL DEFAULT 0,
+  `meter_epoch` bigint NOT NULL DEFAULT 0,
+  `binding_id` varchar(64) NULL,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`node_id`, `resource_id`),
+  KEY `idx_engine_res_owner` (`owner_kind`, `owner_id`),
+  KEY `idx_engine_res_node_port` (`node_id`, `port`),
+  KEY `idx_engine_res_state` (`state`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `node_port_reservation` (
+  `node_id` bigint NOT NULL,
+  `port` int NOT NULL,
+  `owner_kind` varchar(16) NOT NULL,
+  `owner_id` bigint NOT NULL,
+  `reservation_id` varchar(64) NOT NULL,
+  `phase` varchar(24) NOT NULL,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`node_id`, `port`),
+  KEY `idx_port_res_owner` (`owner_kind`, `owner_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `engine_usage_binding` (
+  `binding_id` varchar(64) NOT NULL,
+  `owner_kind` varchar(16) NOT NULL,
+  `owner_id` bigint NOT NULL,
+  `forward_id` bigint NULL,
+  `user_id` bigint NULL,
+  `user_tunnel_id` bigint NULL,
+  `tunnel_id` bigint NULL,
+  `node_id` bigint NOT NULL,
+  `meter_basis` varchar(32) NOT NULL DEFAULT 'nft_ip_bytes',
+  `traffic_ratio` decimal(10,1) NOT NULL DEFAULT 1.0,
+  `flow_mode` int NOT NULL DEFAULT 1,
+  `settled_period` int NULL,
+  `valid_from` bigint NOT NULL DEFAULT 0,
+  `valid_to` bigint NULL,
+  `settlement_status` varchar(24) NOT NULL DEFAULT 'ACTIVE',
+  `created_at` bigint NOT NULL DEFAULT 0,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`binding_id`),
+  KEY `idx_usage_bind_owner` (`owner_kind`, `owner_id`),
+  KEY `idx_usage_bind_status` (`settlement_status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `engine_usage_cursor` (
+  `node_id` bigint NOT NULL,
+  `resource_id` varchar(128) NOT NULL,
+  `meter_epoch` bigint NOT NULL,
+  `last_seq` bigint NOT NULL DEFAULT 0,
+  `raw_d` varchar(32) NOT NULL DEFAULT '0',
+  `raw_u` varchar(32) NOT NULL DEFAULT '0',
+  `charged_d` bigint NOT NULL DEFAULT 0,
+  `charged_u` bigint NOT NULL DEFAULT 0,
+  `meter_basis` varchar(32) NOT NULL DEFAULT 'nft_ip_bytes',
+  `binding_id` varchar(64) NULL,
+  `last_digest` varchar(96) NULL,
+  `finalized` tinyint(1) NOT NULL DEFAULT 0,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`node_id`, `resource_id`, `meter_epoch`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT IGNORE INTO `node_port_reservation` (`node_id`, `port`, `owner_kind`, `owner_id`, `reservation_id`, `phase`, `updated_at`)
+SELECT t.in_node_id, f.in_port, 'forward', f.id, CONCAT('mig-f-in-', f.id), 'ACTIVE', f.updated_time
+FROM `forward` f
+JOIN `tunnel` t ON f.tunnel_id = t.id
+WHERE f.in_port > 0;
+
+INSERT IGNORE INTO `node_port_reservation` (`node_id`, `port`, `owner_kind`, `owner_id`, `reservation_id`, `phase`, `updated_at`)
+SELECT t.out_node_id, f.out_port, 'forward', f.id, CONCAT('mig-f-out-', f.id), 'ACTIVE', f.updated_time
+FROM `forward` f
+JOIN `tunnel` t ON f.tunnel_id = t.id
+WHERE t.type = 2 AND f.out_port IS NOT NULL AND f.out_port > 0;
+
+INSERT IGNORE INTO `node_port_reservation` (`node_id`, `port`, `owner_kind`, `owner_id`, `reservation_id`, `phase`, `updated_at`)
+SELECT fc.in_node_id, fc.in_port, 'chain', fc.id, CONCAT('mig-c-in-', fc.id), 'ACTIVE', fc.updated_time
+FROM `forward_chain` fc
+WHERE fc.in_port > 0;
+
+-- Stage 1 nftables 事务、命令追踪、所有权版本下限与资源扩展列
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_operation' AND column_name='policy_epoch'),
+  'SELECT 1', 'ALTER TABLE engine_operation ADD COLUMN policy_epoch BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_operation' AND column_name='request_digest'),
+  'SELECT 1', 'ALTER TABLE engine_operation ADD COLUMN request_digest VARCHAR(96) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_operation' AND column_name='failure_category'),
+  'SELECT 1', 'ALTER TABLE engine_operation ADD COLUMN failure_category VARCHAR(32) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_operation' AND column_name='idempotency_key'),
+  'SELECT 1', 'ALTER TABLE engine_operation ADD COLUMN idempotency_key VARCHAR(128) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_operation' AND column_name='claim_until'),
+  'SELECT 1', 'ALTER TABLE engine_operation ADD COLUMN claim_until BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_operation' AND column_name='attempt_count'),
+  'SELECT 1', 'ALTER TABLE engine_operation ADD COLUMN attempt_count INT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+CREATE TABLE IF NOT EXISTS `engine_operation_command` (
+  `command_id` varchar(128) NOT NULL,
+  `op_id` varchar(64) NOT NULL,
+  `node_id` bigint NOT NULL,
+  `action` varchar(24) NOT NULL,
+  `step_id` varchar(32) NOT NULL DEFAULT '0',
+  `session_id` varchar(64) NULL,
+  `boot_id` varchar(64) NULL,
+  `request_digest` varchar(96) NULL,
+  `expected_digest` varchar(96) NULL,
+  `actual_digest` varchar(96) NULL,
+  `phase` varchar(32) NOT NULL,
+  `failure_code` varchar(48) NULL,
+  `failure_category` varchar(32) NULL,
+  `attempt_count` int NOT NULL DEFAULT 0,
+  `next_retry_at` bigint NOT NULL DEFAULT 0,
+  `last_receipt` longtext NULL,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`command_id`),
+  KEY `idx_eoc_op` (`op_id`),
+  KEY `idx_eoc_phase_retry` (`phase`, `next_retry_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_resource' AND column_name='policy_epoch'),
+  'SELECT 1', 'ALTER TABLE engine_resource ADD COLUMN policy_epoch BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_resource' AND column_name='token'),
+  'SELECT 1', 'ALTER TABLE engine_resource ADD COLUMN token INT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_resource' AND column_name='service_name'),
+  'SELECT 1', 'ALTER TABLE engine_resource ADD COLUMN service_name VARCHAR(128) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_resource' AND column_name='target_json'),
+  'SELECT 1', 'ALTER TABLE engine_resource ADD COLUMN target_json LONGTEXT NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_resource' AND column_name='allowed_peers_json'),
+  'SELECT 1', 'ALTER TABLE engine_resource ADD COLUMN allowed_peers_json LONGTEXT NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_resource' AND column_name='probe_port'),
+  'SELECT 1', 'ALTER TABLE engine_resource ADD COLUMN probe_port INT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_resource' AND column_name='probe_service'),
+  'SELECT 1', 'ALTER TABLE engine_resource ADD COLUMN probe_service VARCHAR(128) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_resource' AND column_name='op_id'),
+  'SELECT 1', 'ALTER TABLE engine_resource ADD COLUMN op_id VARCHAR(64) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node_port_reservation' AND column_name='resource_ref'),
+  'SELECT 1', 'ALTER TABLE node_port_reservation ADD COLUMN resource_ref VARCHAR(128) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_usage_cursor' AND column_name='instance_id'),
+  'SELECT 1', 'ALTER TABLE engine_usage_cursor ADD COLUMN instance_id VARCHAR(32) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+CREATE TABLE IF NOT EXISTS `engine_owner_floor` (
+  `owner_kind` varchar(16) NOT NULL,
+  `owner_id` bigint NOT NULL,
+  `max_rev` bigint NOT NULL DEFAULT 0,
+  `max_policy_epoch` bigint NOT NULL DEFAULT 0,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`owner_kind`, `owner_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

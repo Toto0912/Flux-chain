@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Accordion, AccordionItem } from "@heroui/accordion";
 import { Card, CardBody, CardFooter, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
@@ -8,12 +8,14 @@ import { Modal, ModalBody, ModalContent, ModalFooter, ModalHeader } from "@herou
 import { Chip } from "@heroui/chip";
 import { Spinner } from "@heroui/spinner";
 import { Switch } from "@heroui/switch";
+import { EnginePreflight } from "@/components/engine-preflight";
 import { closestCenter, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { arrayMove, rectSortingStrategy, SortableContext, sortableKeyboardCoordinates, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import toast from "react-hot-toast";
 
-import { createForwardChain, deleteForwardChain, getForwardChainList, getNodeList, requestForwardChainProbe, setForwardChainStatus, updateForwardChain, updateForwardChainOrder, type ForwardChainProbeStatus } from "@/api";
+import { createForwardChain, deleteForwardChain, getForwardChainList, getNodeList, preflightChainEngine, requestForwardChainProbe, setForwardChainStatus, updateForwardChain, updateForwardChainOrder, type EngineType as ForwardEngine, type ForwardChainProbeStatus } from "@/api";
+import { EngineOperationModal, engineProgress, leaseWarning } from "@/components/engine-operation-modal";
 import { UDP_ECHO_PORT, UdpEchoInstall, parseUdpEchoPort } from "@/components/udp-echo-install";
 import { writeClipboard } from "@/utils/clipboard";
 import { targetKey, normalizeTarget, validTarget } from "@/utils/fields";
@@ -57,8 +59,13 @@ type ChainItem = {
   inFlow: number;
   outFlow: number;
   manualProbe?: ForwardChainProbeStatus | null;
+  chainEngine?: ForwardEngine;
+  effectiveEngine?: ForwardEngine;
+  engineOperationId?: string;
+  engineOperationPhase?: string;
+  nftLeaseIssue?: string;
 };
-type ChainForm = { id?: number; name: string; inNodeId: number | null; inPort: string; remoteAddr: string; strategy: LoadStrategy; protocol: string; probeMode: ProbeMode; udpEchoPort: string; probeIntervalSeconds: string; probeTimeoutSeconds: string; switchThresholdMs: string; hops: HopForm[] };
+type ChainForm = { id?: number; name: string; inNodeId: number | null; inPort: string; remoteAddr: string; strategy: LoadStrategy; protocol: string; chainEngine: ForwardEngine; probeMode: ProbeMode; udpEchoPort: string; probeIntervalSeconds: string; probeTimeoutSeconds: string; switchThresholdMs: string; hops: HopForm[] };
 type ViewMode = "direct" | "grouped";
 type OwnerGroup = { name: string; entries: Map<number, ChainItem[]>; chainCount: number };
 const viewModeKey = "forwardChainViewMode";
@@ -87,7 +94,7 @@ const splitTargetHostPort = (normalizedTarget: string) => {
   const port = Number(normalizedTarget.slice(colon + 1));
   return { host, port };
 };
-const emptyForm = (): ChainForm => ({ name: "", inNodeId: null, inPort: "", remoteAddr: "", strategy: "fifo", protocol: "tls", probeMode: "tcp", udpEchoPort: "", probeIntervalSeconds: "300", probeTimeoutSeconds: "3", switchThresholdMs: "1000", hops: [{ nodeIds: [] }, { nodeIds: [] }] });
+const emptyForm = (): ChainForm => ({ name: "", inNodeId: null, inPort: "", remoteAddr: "", strategy: "fifo", protocol: "tls", chainEngine: "gost", probeMode: "tcp", udpEchoPort: "", probeIntervalSeconds: "300", probeTimeoutSeconds: "3", switchThresholdMs: "1000", hops: [{ nodeIds: [] }, { nodeIds: [] }] });
 const stunTarget = "stun.l.google.com:19302";
 const latencyLabel = (ms: number, udp: boolean) => `${Number(ms).toFixed(1)} ms${udp ? " RTT" : ""}`;
 const parseJson = <T,>(raw: string | undefined, fallback: T): T => { try { return raw ? JSON.parse(raw) as T : fallback; } catch { return fallback; } };
@@ -200,9 +207,10 @@ type ChainCardProps = {
   onProbe: () => void;
   onToggle: () => void;
   onDelete: () => void;
+  onOpenEngineOp?: () => void;
 };
 
-function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTargets, onTopology, onEdit, onProbe, onToggle, onDelete }: ChainCardProps) {
+function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTargets, onTopology, onEdit, onProbe, onToggle, onDelete, onOpenEngineOp }: ChainCardProps) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } =
     useSortable({ id: chain.id, disabled: sortDisabled });
   const saved = parseJson<ChainPath[] | null>(chain.pathsJson, null);
@@ -236,11 +244,13 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
         ? `TCP 建连耗时至 ${benchmarkTarget}`
         : "TCP 建连耗时至业务目标";
   const running = chain.status === 1;
+  const warning = running && leaseWarning(chain.nftLeaseIssue);
+  const progress = engineProgress(chain.engineOperationPhase);
   const probeState = chain.manualProbe?.state;
   const probePending = probeState === "QUEUED" || probeState === "RUNNING";
   const flow = formatFlow((chain.inFlow || 0) + (chain.outFlow || 0));
   const displayedLatency = pairMode ? selected?.activeTargetLatency : selected?.latencyMs;
-  const historical = selected?.probeWarning || !running ||
+  const historical = selected?.probeWarning || !running || warning ||
     ["WAITING", "RUNNING", "STALE", "PAUSED"].includes(chain.topologySummary?.state || "");
   const latency = selected?.available && displayedLatency != null ? latencyLabel(displayedLatency, udpProbe) : "—";
   const targetSummary = targets.length > 1 ? `${targets[0]} (+${targets.length - 1})` : (targets[0] || formatAddress(chain.targetHost, chain.targetPort));
@@ -264,10 +274,14 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
               </svg>
             </button>
             <Switch size="sm" isDisabled={!!chain.pendingOperation} isSelected={running} aria-label={`${running ? "暂停" : "启用"} ${chain.name}`} onValueChange={onToggle} />
-            <Chip size="sm" color={running ? "success" : "danger"} variant="flat">{running ? "运行中" : "已暂停"}</Chip>
+            <Chip size="sm" color={chain.effectiveEngine === "nftables" ? "secondary" : "default"} variant="flat">
+              {chain.effectiveEngine === "nftables" ? "全链路 nftables" : !chain.effectiveEngine && chain.chainEngine === "nftables" ? "引擎待确认" : "GOST"}
+            </Chip>
+            <Chip size="sm" color={warning ? "danger" : progress ? "warning" : running ? "success" : "danger"} variant="flat">{(warning && warning.label) || progress || (running ? "运行中" : "已暂停")}</Chip>
           </div>
         </CardHeader>
         <CardBody className="min-w-0 gap-3 px-3 pb-3 pt-0 sm:px-4">
+          {warning && <p className="text-xs text-danger" role="status">{warning.hint}</p>}
           <dl className="grid gap-1 rounded-md border border-default-200 bg-default-50 px-2.5 py-2 text-xs dark:bg-default-100/50">
             <div className="flex items-start gap-2"><dt className="shrink-0 text-default-500">入口</dt><dd className="min-w-0 break-all font-mono">{formatAddress(entryNode?.serverIp || "", chain.inPort)}</dd></div>
             <div className="flex items-start justify-between gap-2">
@@ -292,7 +306,7 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
             </div>
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><dt className="text-default-500">入口流量</dt><dd className="font-medium tabular-nums">{flow}</dd></div>
             <div className="col-span-2 flex items-start gap-2">
-              <dt className="shrink-0 text-default-500">当前路径</dt>
+              <dt className="shrink-0 text-default-500">{warning ? "上次路径" : "当前路径"}</dt>
               <dd
                 className="min-w-0 break-all"
                 title={
@@ -315,7 +329,12 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
               </dd>
             </div>
           </dl>
-          <Button size="sm" variant="flat" color="primary" className="self-start" onPress={onTopology}>延迟拓扑</Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="flat" color="primary" className="self-start" onPress={onTopology}>延迟拓扑</Button>
+            {chain.engineOperationId && onOpenEngineOp && (
+              <Button size="sm" variant="flat" color="secondary" onPress={onOpenEngineOp}>引擎进度</Button>
+            )}
+          </div>
           {selected?.probeWarning && <p role="status" className="text-xs text-warning">{selected.probeWarning}</p>}
           <details className="min-w-0 border-t border-divider pt-2">
             <summary className="cursor-pointer break-words py-0.5 text-xs text-default-600 hover:text-foreground">查看所有路径探测结果{paths.length > 0 && <span className="ml-2 tabular-nums text-default-500">{paths.length} 条</span>}</summary>
@@ -404,6 +423,22 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
   const [topologyId, showTopology] = useState<number | null>(null);
   const topologyChain = chains.find(c => c.id === topologyId);
   const [targetModal, setTargetModal] = useState<{ title: string; targets: string[] } | null>(null);
+  const [engineOpModalId, setEngineOpModalId] = useState<string | null>(null);
+  const preflight = useMemo(() => {
+    const lines = parseTargetLines(form.remoteAddr);
+    if (!open || form.protocol !== "udp" || form.chainEngine !== "nftables" || !form.inNodeId ||
+        !lines.length || !lines.every(a => validTarget(a)) || form.hops.some(h => !h.nodeIds.length)) return null;
+    const targets = lines.map(normalizeTarget);
+    const first = splitTargetHostPort(targets[0]);
+    return () => preflightChainEngine({
+      inNodeId: form.inNodeId, inPort: form.inPort ? Number(form.inPort) : null,
+      targetHost: first.host, targetPort: first.port, remoteAddr: targets.join(","),
+      strategy: form.strategy, protocol: "udp", chainEngine: "nftables", probeMode: form.probeMode,
+      udpEchoPort: parseUdpEchoPort(form.udpEchoPort).port, hops: form.hops,
+    }, form.id);
+  }, [open, form.id, form.inNodeId, form.inPort, form.protocol, form.chainEngine, form.remoteAddr,
+      form.strategy, form.probeMode, form.udpEchoPort, form.hops]);
+
   const orderPending = useRef(false);
   const lastLoad = useRef(0);
   const sensors = useSensors(
@@ -516,6 +551,7 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
       remoteAddr: chainTargets(chain).join("\n"),
       strategy: normalizedStrategy(chain.strategy),
       protocol: chain.protocol || "tls",
+      chainEngine: chain.chainEngine || chain.effectiveEngine || "gost",
       probeMode: chain.probeMode ?? "tcp",
       udpEchoPort: chain.udpEchoPort && chain.udpEchoPort !== UDP_ECHO_PORT ? String(chain.udpEchoPort) : "",
       probeIntervalSeconds: String(chain.probeIntervalMs / 1000),
@@ -554,10 +590,21 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
       ? (effectiveProbeMode === "udp_stun" && form.strategy === "latency" ? "fifo" : form.strategy)
       : "fifo";
     setSaving(true);
-    const data = { id: form.id, name: form.name.trim(), inNodeId: form.inNodeId, inPort, targetHost, targetPort, remoteAddr: normalizedTargets.join(","), strategy, protocol: form.protocol, probeMode: effectiveProbeMode, udpEchoPort: parsedEchoPort.port, probeIntervalMs: intervalMs, probeTimeoutMs: timeoutMs, switchThresholdMs: threshold, hops: form.hops };
-    const result = form.id ? await updateForwardChain(data) : await createForwardChain(data);
-    setSaving(false);
-    if (result.code === 0) { toast.success(form.id ? "转发链已更新" : "转发链已创建"); setOpen(false); await reload(); } else if (result.code === 202) { toast.success(result.msg); setOpen(false); await reload(); } else toast.error(result.msg || "保存失败");
+    const effectiveChainEngine: ForwardEngine = form.protocol === "udp" ? (form.chainEngine || "gost") : "gost";
+    const data = { id: form.id, name: form.name.trim(), inNodeId: form.inNodeId, inPort, targetHost, targetPort, remoteAddr: normalizedTargets.join(","), strategy, protocol: form.protocol, chainEngine: effectiveChainEngine, probeMode: effectiveProbeMode, udpEchoPort: parsedEchoPort.port, probeIntervalMs: intervalMs, probeTimeoutMs: timeoutMs, switchThresholdMs: threshold, hops: form.hops };
+    try {
+      const result = form.id ? await updateForwardChain(data) : await createForwardChain(data);
+      if (result.code === 0 || result.code === 202) {
+        if (result.code === 202) toast(result.msg || "等待节点确认");
+        else toast.success(form.id ? "转发链已更新" : "转发链已创建");
+        setOpen(false);
+        await reload();
+      } else toast.error(result.msg || "保存失败");
+    } catch {
+      toast.error("网络错误，请核实转发链状态");
+    } finally {
+      setSaving(false);
+    }
   };
   const remove = async (chain: ChainItem) => {
     if (!window.confirm(`确定删除转发链“${chain.name}”吗？`)) return;
@@ -566,7 +613,10 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
   };
   const toggle = async (chain: ChainItem) => {
     const result = await setForwardChainStatus(chain.id, chain.status === 1 ? 0 : 1);
-    if (result.code === 0) { toast.success(chain.status === 1 ? "转发链已暂停" : "转发链已启用"); await reload(); } else toast.error(result.msg || "操作失败");
+    if (result.code === 0) toast.success(chain.status === 1 ? "转发链已暂停" : "转发链已启用");
+    else if (result.code === 202) toast(result.msg || "等待节点确认");
+    else toast.error(result.msg || "操作失败");
+    await reload();
   };
   const updateEntry = (inNodeId: number | null) => setForm(f => ({
     ...f,
@@ -596,7 +646,8 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
           sortDisabled={savingOrder || items.length < 2} requestingProbe={requestingProbes.has(chain.id)}
           onShowTargets={(title, targets) => setTargetModal({ title, targets })}
           onTopology={() => showTopology(chain.id)} onEdit={() => edit(chain)} onProbe={() => void probe(chain)} onToggle={() => void toggle(chain)}
-          onDelete={() => void remove(chain)} />)}
+          onDelete={() => void remove(chain)}
+          onOpenEngineOp={chain.engineOperationId ? () => setEngineOpModalId(chain.engineOperationId!) : undefined} />)}
       </div>
     </SortableContext>
   );
@@ -642,7 +693,7 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
                   <Accordion selectionMode="multiple" variant="splitted" className="px-0">
                     {Array.from(group.entries, ([nodeId, items]) => {
                       const name = entryName(nodeId, nodesById.get(nodeId));
-                      const running = items.filter(chain => chain.status === 1).length;
+                      const running = items.filter(chain => chain.status === 1 && !chain.nftLeaseIssue).length;
                       return <AccordionItem key={nodeId} aria-label={name} className="border border-divider shadow-none"
                         title={<div className="flex min-w-0 items-center justify-between gap-3 pr-2">
                           <div className="flex min-w-0 items-center gap-2.5">
@@ -685,15 +736,33 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
           <Select label="节点间链路协议" selectedKeys={[form.protocol]} onSelectionChange={keys => {
             const protocol = String(Array.from(keys)[0] || "tls");
             const nextProbeMode: ProbeMode = supportsUdpProbe(protocol) ? form.probeMode : "tcp";
+            const nextEngine: ForwardEngine = protocol === "udp" ? form.chainEngine : "gost";
             setForm(f => ({
               ...f,
               protocol,
+              chainEngine: nextEngine,
               probeMode: nextProbeMode,
               strategy: nextProbeMode === "udp_stun" && f.strategy === "latency" ? "fifo" : f.strategy,
             }));
           }}>{linkProtocols.map(p => <SelectItem key={p.key} textValue={p.label}>{p.label}</SelectItem>)}</Select>
         </div>
         <p className="text-small text-default-500">{linkDescription(form.protocol)}</p>
+        {form.protocol === "udp" && (
+          <div className="space-y-2">
+            <Select
+              label="转发引擎"
+              selectedKeys={[form.chainEngine || "gost"]}
+              onSelectionChange={keys => {
+                const engine = (Array.from(keys)[0] as ForwardEngine) || "gost";
+                setForm(f => ({ ...f, chainEngine: engine }));
+              }}
+            >
+              <SelectItem key="gost">GOST（默认用户态转发）</SelectItem>
+              <SelectItem key="nftables">全链路 nftables（Linux 内核转发）</SelectItem>
+            </Select>
+            <EnginePreflight request={preflight} chain />
+          </div>
+        )}
         {supportsUdpProbe(form.protocol) && (
           <>
             <Select label="选路探测方式" selectedKeys={[form.probeMode]}
@@ -813,6 +882,19 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
   // 只让列表随桌面和手机布局切换，保留拓扑弹窗和选中节点。
   return <>
     <Layout>{content}</Layout>
-    {topologyChain && <ChainTopology key={topologyChain.id} chain={topologyChain} close={() => showTopology(null)} />}
+    {topologyChain && <ChainTopology key={topologyChain.id} chain={topologyChain} leaseAlert={leaseWarning(topologyChain.nftLeaseIssue)?.label} close={() => showTopology(null)} />}
+    <EngineOperationModal
+      operationId={engineOpModalId}
+      desiredEngine={
+        chains.find(c => c.engineOperationId === engineOpModalId)?.chainEngine ||
+        chains.find(c => c.engineOperationId === engineOpModalId)?.effectiveEngine
+      }
+      effectiveEngine={
+        chains.find(c => c.engineOperationId === engineOpModalId)?.effectiveEngine
+      }
+      nodeNames={Object.fromEntries(nodes.map(n => [n.id, n.name]))}
+      onClose={() => setEngineOpModalId(null)}
+      onCompleted={() => void reload()}
+    />
   </>;
 }

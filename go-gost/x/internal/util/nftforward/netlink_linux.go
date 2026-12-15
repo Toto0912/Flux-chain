@@ -1,0 +1,331 @@
+//go:build linux
+
+package nftforward
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/nftables"
+)
+
+var tableFamilies = [...]struct {
+	id  int
+	nft nftables.TableFamily
+}{{4, nftables.TableFamilyIPv4}, {6, nftables.TableFamilyIPv6}}
+
+// LinuxNetlinkBackend implements kernel-level nftables table/chain/set/counter management
+// via Go Netlink (github.com/google/nftables + mdlayher/netlink) without shelling out to the nft CLI.
+type LinuxNetlinkBackend struct {
+	mu        sync.Mutex
+	budget    BatchBudget
+	lastStats ApplyStats
+}
+
+func NewLinuxNetlinkBackend() (*LinuxNetlinkBackend, error) {
+	return &LinuxNetlinkBackend{budget: DefaultBatchBudget}, nil
+}
+
+func (b *LinuxNetlinkBackend) LastApplyStats() ApplyStats {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastStats
+}
+
+func (b *LinuxNetlinkBackend) ProbeCapabilities(ctx context.Context, instanceID string, activeVerify bool) (CapabilityReport, error) {
+	return probeSystemCapabilities(ctx, instanceID, activeVerify)
+}
+
+func (b *LinuxNetlinkBackend) Apply(
+	ctx context.Context,
+	instanceID string,
+	active []AppliedItem,
+	fencedTokens []uint16,
+	leaseRemaining map[uint16]int,
+) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	conn, err := newConnWithBuf(0)
+	if err != nil {
+		return err
+	}
+	defer conn.CloseLasting()
+	nl, err := rawNetlinkConn(0)
+	if err != nil {
+		return err
+	}
+	defer nl.Close()
+
+	// Validate both families before publishing either one.
+	type familyPlan struct {
+		live *LiveFamilyState
+		diff *FamilyDiff
+	}
+	var plans []familyPlan
+	for _, fam := range tableFamilies {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		live, err := readFamilyState(conn, nl, instanceID, fam.id, fam.nft)
+		if err != nil {
+			return err
+		}
+		compiled, err := compileFamily(instanceID, fam.id, active, fencedTokens, leaseRemaining, live.TokensPresent)
+		if err != nil {
+			return err
+		}
+		if !compiled.Empty || live.Table != nil {
+			plans = append(plans, familyPlan{live, diffFamily(live, compiled)})
+		}
+	}
+	b.lastStats = ApplyStats{NoOp: true}
+	for _, p := range plans {
+		st, err := applyFamilyDiff(conn, nl, p.live, p.diff, b.budget)
+		b.lastStats.Batches += st.Batches
+		b.lastStats.Ops += st.Ops
+		b.lastStats.NoOp = b.lastStats.NoOp && st.NoOp
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *LinuxNetlinkBackend) Inspect(ctx context.Context, instanceID string) (InspectSnapshot, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	conn, err := newConnWithBuf(0)
+	if err != nil {
+		return InspectSnapshot{}, err
+	}
+	defer conn.CloseLasting()
+	nl, err := rawNetlinkConn(0)
+	if err != nil {
+		return InspectSnapshot{}, err
+	}
+	defer nl.Close()
+
+	snap := InspectSnapshot{
+		StructuredReadback: true,
+		TokensPresent:      make(map[uint16]bool),
+		FencedTokens:       make(map[uint16]bool),
+		LeasedTokens:       make(map[uint16]bool),
+		Counters:           make(map[uint16]CounterReading),
+		ManagedIP:          make(map[IngressKey]bool),
+		ManagedAny:         make(map[IngressAnyKey]bool),
+		IngressIP:          make(map[IngressKey]uint16),
+		IngressAny:         make(map[IngressAnyKey]uint16),
+		MarkIP:             make(map[IngressKey]string),
+		MarkAny:            make(map[IngressAnyKey]string),
+		DNATSingle:         make(map[uint16]EndpointAddr),
+		PoolTargetChain:    make(map[uint16]string),
+		SNAT:               make(map[uint16]string),
+		Masq:               make(map[uint16]bool),
+		AcctMapped:         make(map[uint16]uint8),
+	}
+
+	baseOK := true
+	for _, fam := range tableFamilies {
+		if err := ctx.Err(); err != nil {
+			return snap, err
+		}
+		live, err := readFamilyState(conn, nl, instanceID, fam.id, fam.nft)
+		if err != nil {
+			snap.ForeignConflict = strings.Contains(err.Error(), ErrCodeTableNotOwned)
+			return snap, err
+		}
+		mergeLiveIntoSnapshot(live, &snap)
+		baseOK = baseOK && (live.Table == nil || live.BaseChainsOK)
+	}
+	snap.BaseChainsOK = snap.BaseChainsOK && baseOK
+	snap.Digest = ComputeSnapshotDigest(snap)
+	return snap, nil
+}
+
+func (b *LinuxNetlinkBackend) ReadCounters(ctx context.Context, instanceID string, tokens []uint16) (map[uint16]CounterReading, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	conn, err := newConnWithBuf(0)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.CloseLasting()
+
+	want := make(map[uint16]bool, len(tokens))
+	for _, tok := range tokens {
+		want[tok] = true
+	}
+	out := make(map[uint16]CounterReading, len(want))
+	for _, fam := range tableFamilies {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		live, err := readFamilyCounters(conn, instanceID, fam.id, fam.nft)
+		if err != nil {
+			return nil, err
+		}
+		for tok, cr := range live.CounterReadings {
+			if len(want) != 0 && !want[tok] {
+				continue
+			}
+			if _, duplicate := out[tok]; duplicate {
+				return nil, fmt.Errorf("counter token %d occurs in both families", tok)
+			}
+			out[tok] = cr
+		}
+	}
+	return out, nil
+}
+
+func (b *LinuxNetlinkBackend) updateTokenSets(ctx context.Context, instanceID string, update func(*batchRunner, *LiveFamilyState) error) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	conn, err := newConnWithBuf(0)
+	if err != nil {
+		return err
+	}
+	defer conn.CloseLasting()
+	nl, err := rawNetlinkConn(0)
+	if err != nil {
+		return err
+	}
+	defer nl.Close()
+
+	r := newBatchRunner(conn, nl, b.budget)
+	for _, fam := range tableFamilies {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		live, err := readFamilyState(conn, nl, instanceID, fam.id, fam.nft)
+		if err != nil {
+			return err
+		}
+		if live.Table == nil {
+			continue
+		}
+		if err := update(r, live); err != nil {
+			return err
+		}
+		if err := r.flush(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *LinuxNetlinkBackend) RenewLease(ctx context.Context, instanceID string, tokens map[uint16]int) error {
+	if len(tokens) == 0 {
+		return nil
+	}
+	return b.updateTokenSets(ctx, instanceID, func(r *batchRunner, live *LiveFamilyState) error {
+		leaseSet := live.Sets[setLease]
+		if leaseSet == nil {
+			return nil
+		}
+		var delElems []nftables.SetElement
+		var addElems []nftables.SetElement
+		for tok, sec := range tokens {
+			if !live.TokensPresent[tok] || sec <= 0 || live.Drops[tok] {
+				continue
+			}
+			k := encodeMarkBytes(tok)
+			if _, exists := live.Leases[tok]; exists {
+				delElems = append(delElems, nftables.SetElement{Key: k})
+			}
+			addElems = append(addElems, nftables.SetElement{
+				Key:     k,
+				Timeout: time.Duration(sec) * time.Second,
+			})
+		}
+		return r.updateLeases(leaseSet, delElems, addElems)
+	})
+}
+
+func (b *LinuxNetlinkBackend) FenceTokens(ctx context.Context, instanceID string, tokens []uint16, unfence []uint16) error {
+	if len(tokens) == 0 && len(unfence) == 0 {
+		return nil
+	}
+	return b.updateTokenSets(ctx, instanceID, func(r *batchRunner, live *LiveFamilyState) error {
+		dropSet := live.Sets[setDrop]
+		leaseSet := live.Sets[setLease]
+		if dropSet == nil {
+			return nil
+		}
+		var addDrop, delLease, delDrop []nftables.SetElement
+		for _, tok := range tokens {
+			if !live.TokensPresent[tok] {
+				continue
+			}
+			k := encodeMarkBytes(tok)
+			if !live.Drops[tok] {
+				addDrop = append(addDrop, nftables.SetElement{Key: k})
+			}
+			if _, hasL := live.Leases[tok]; hasL && leaseSet != nil {
+				delLease = append(delLease, nftables.SetElement{Key: k})
+			}
+		}
+		for _, tok := range unfence {
+			if live.Drops[tok] {
+				delDrop = append(delDrop, nftables.SetElement{Key: encodeMarkBytes(tok)})
+			}
+		}
+		if err := r.addSetElems(dropSet, addDrop); err != nil {
+			return err
+		}
+		if leaseSet != nil {
+			if err := r.updateLeases(leaseSet, delLease, nil); err != nil {
+				return err
+			}
+		}
+		return r.delSetElems(dropSet, delDrop)
+	})
+}
+
+func (b *LinuxNetlinkBackend) ListConntrack(ctx context.Context) ([]ConntrackFlow, error) {
+	return listConntrack(ctx)
+}
+
+func (b *LinuxNetlinkBackend) DeleteConntrack(ctx context.Context, items map[uint16]PlanItem) error {
+	return deleteConntrackByTuple(ctx, items)
+}
+
+func (b *LinuxNetlinkBackend) Close() error {
+	return nil
+}
+
+func tableNameForFamily(instanceID string, family int) string {
+	if family == 6 {
+		return "fc6_" + instanceID
+	}
+	return "fc_" + instanceID
+}
+
+func parseCounterName(name string) (token uint16, orig bool, ok bool) {
+	if !strings.HasPrefix(name, "c_") {
+		return 0, false, false
+	}
+	rest := strings.TrimPrefix(name, "c_")
+	var suffix string
+	if strings.HasSuffix(rest, "_d") {
+		suffix = "_d"
+		orig = true
+	} else if strings.HasSuffix(rest, "_u") {
+		suffix = "_u"
+		orig = false
+	} else {
+		return 0, false, false
+	}
+	numStr := strings.TrimSuffix(rest, suffix)
+	v, err := strconv.ParseUint(numStr, 10, 16)
+	if err != nil || v == 0 || v > uint64(MaxTokenID) {
+		return 0, false, false
+	}
+	return uint16(v), orig, true
+}

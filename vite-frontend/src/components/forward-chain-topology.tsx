@@ -57,6 +57,7 @@ type Snapshot = ChainTopologySummary & {
   chainId: number;
   deploymentId?: string;
   unchanged?: boolean;
+  effectiveEngine?: string;
   protocol: string;
   probeMode: string;
   strategy: string;
@@ -136,8 +137,10 @@ function useVisible() {
 export function ChainTopology({
   chain,
   close,
+  leaseAlert,
 }: {
   chain: Chain;
+  leaseAlert?: string;
   close: () => void;
 }) {
   const [snapshot, setSnapshot] = useState<Snapshot>();
@@ -216,6 +219,7 @@ export function ChainTopology({
           <TopologyView
             key={snapshot.deploymentId || "initial"}
             business={chain.lastBusinessTarget}
+            leaseAlert={leaseAlert}
             data={snapshot}
             refresh={refresh}
             summary={stamp}
@@ -288,12 +292,14 @@ function NodeLabel({ node, full = false }: { node: Vertex; full?: boolean }) {
 
 function TopologyView({
   data: d,
+  leaseAlert,
   summary: stamp,
   visible,
   business,
   refresh,
 }: {
   data: Snapshot;
+  leaseAlert?: string;
   summary?: ChainTopologySummary;
   visible: boolean;
   business?: string | null;
@@ -519,8 +525,9 @@ function TopologyView({
     displayPath[last] = businessTarget;
   const stale = d.state === "STALE";
   const historical =
-    stale || d.state === "RUNNING" || d.state === "PAUSED" || !d.snapshotId;
+    !!leaseAlert || stale || d.state === "RUNNING" || d.state === "PAUSED" || !d.snapshotId;
   const running =
+    !leaseAlert &&
     width > 0 &&
     !reduce &&
     visible &&
@@ -683,7 +690,7 @@ function TopologyView({
     <ModalBody className="fc-content">
       <div className="fc-stats">
         <div>
-          <small>{sel?.pending ? "上次确认 · 待核实" : "已确认路径"}</small>
+          <small>{leaseAlert ? "上次确认路径" : sel?.pending ? "上次确认 · 待核实" : "已确认路径"}</small>
           <strong>
             {pathKnown
               ? displayPath.slice(0, sampleOnly ? -1 : undefined).join(" → ")
@@ -727,6 +734,9 @@ function TopologyView({
               ? "UDP 回显"
               : "UDP STUN"}
         </span>
+        {d.effectiveEngine === "nftables" && (
+          <span className="font-medium text-secondary">全链路 nftables</span>
+        )}
         <span>
           {caption}　{d.targets?.[t]}
         </span>
@@ -755,9 +765,10 @@ function TopologyView({
           <p>主备目标待出口确认，末段仅显示探测结果。</p>
         )}
       {rotating && <p>最近业务目标　{business || "暂无业务目标记录"}</p>}
-      {stale || d.degradedReason || d.warnings?.length || sel?.pending ? (
+      {leaseAlert || stale || d.degradedReason || d.warnings?.length || sel?.pending ? (
         <p className="fc-alert" role="status">
           {[
+            leaseAlert ? leaseAlert + "，图中路径仅供参考" : null,
             stale ? "历史快照已过期" : null,
             sel?.pending ? "上次确认 · 待核实" : null,
             d.degradedReason,

@@ -33,6 +33,9 @@ public class FlowController extends BaseController {
     private static final Pattern RULE = Pattern.compile("([1-9][0-9]*)_([1-9][0-9]*)_(0|[1-9][0-9]*)(?:_(tcp|udp|tls))?");
     private static final Pattern CHAIN = Pattern.compile("fc_([1-9][0-9]*)_(tcp|udp)");
     private static final long GB = 1024L * 1024 * 1024;
+
+    @Resource
+    private com.admin.service.nft.EngineAccountingService engineAccountingService;
     private static final ConcurrentHashMap<String, AESCrypto> CRYPTO = new ConcurrentHashMap<>();
     @Resource ForwardChainService forwardChainService;
     @Resource CheckGostConfigAsync checkGostConfigAsync;
@@ -88,6 +91,41 @@ public class FlowController extends BaseController {
             catch (org.springframework.dao.DataAccessException e) {
                 if (!confirmedDeadlock(e)) throw e;
                 if (attempt >= 1) return ResponseEntity.status(409).header("X-FluxChain-Accounting","rolled-back").body("rolled-back");
+            }
+        }
+    }
+
+    @PostMapping("/usage-v2")
+    @LogAnnotation
+    public ResponseEntity<String> usageV2(@RequestBody String rawData,
+            @RequestParam(value = "secret", required = false) String query,
+            @RequestHeader(value = "X-Node-Secret", required = false) String header) {
+        Node node = authenticate(query, header);
+        if (node == null) return ResponseEntity.status(401).body("unauthorized");
+        JSONObject payload;
+        try {
+            payload = decode(rawData, node);
+        } catch (RuntimeException e) {
+            return ResponseEntity.badRequest().body("invalid usage-v2 payload");
+        }
+        for (int attempt = 0; ; attempt++) {
+            try {
+                com.admin.common.lang.R res = transactions.execute(status -> engineAccountingService.processUsageV2(node.getId(), payload));
+                if (res != null && res.getCode() == 0) {
+                    if (payload.getIntValue("ackVersion") == 2 && res.getData() instanceof JSONObject ack) {
+                        ack.put("instanceId", payload.getString("instanceId"));
+                        ack.put("bindingId", payload.getString("bindingId"));
+                        ack.put("resourceId", payload.getString("resourceId"));
+                        return ResponseEntity.ok(ack.toJSONString());
+                    }
+                    return ResponseEntity.ok("ok");
+                }
+                return ResponseEntity.badRequest().body(res != null ? res.getMsg() : "usage-v2 rejected");
+            } catch (org.springframework.dao.DataAccessException e) {
+                if (!confirmedDeadlock(e)) throw e;
+                if (attempt >= 1) {
+                    return ResponseEntity.status(409).header("X-FluxChain-Accounting", "rolled-back").body("rolled-back");
+                }
             }
         }
     }

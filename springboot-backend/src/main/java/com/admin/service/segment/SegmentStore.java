@@ -193,6 +193,8 @@ public final class SegmentStore {
             if (s != null) cache.put(c.getId(), s);
         }
         out.put("chainId", c.getId());
+        out.put("effectiveEngine", c.getEffectiveEngine());
+        out.put("confirmedRev", c.getConfirmedRev());
         out.putIfAbsent("serverTime", clock.getAsLong());
         out.put("lastBusinessTarget", business);
         if (snapshot != null) {

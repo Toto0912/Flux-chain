@@ -48,6 +48,8 @@ public class UserTunnel implements Serializable {
 
     private Integer num;
 
+    private Boolean allowNftNetworkAccounting;
+
     private Integer status;
 
 }

@@ -32,6 +32,7 @@ import { Select, SelectItem } from "@heroui/select";
 import { RadioGroup, Radio } from "@heroui/radio";
 import { DatePicker } from "@heroui/date-picker";
 import { Spinner } from "@heroui/spinner";
+import { Switch } from "@heroui/switch";
 import { Progress } from "@heroui/progress";
 
 import toast from 'react-hot-toast';
@@ -146,7 +147,8 @@ export default function UserPage() {
     num: 10,
     expTime: null,
     flowResetTime: 0,
-    speedId: null
+    speedId: null,
+    allowNftNetworkAccounting: false
   });
   const [assignLoading, setAssignLoading] = useState(false);
 
@@ -340,7 +342,8 @@ export default function UserPage() {
       num: 10,
       expTime: null,
       flowResetTime: 0,
-      speedId: null
+      speedId: null,
+      allowNftNetworkAccounting: false
     });
     onTunnelModalOpen();
     loadUserTunnels(user.id);
@@ -361,7 +364,8 @@ export default function UserPage() {
         num: tunnelForm.num,
         expTime: localEndOfDay(tunnelForm.expTime),
         flowResetTime: tunnelForm.flowResetTime,
-        speedId: tunnelForm.speedId
+        speedId: tunnelForm.speedId,
+        allowNftNetworkAccounting: Boolean(tunnelForm.allowNftNetworkAccounting)
       });
 
       if (response.code === 0) {
@@ -372,7 +376,8 @@ export default function UserPage() {
           num: 10,
           expTime: null,
           flowResetTime: 0,
-          speedId: null
+          speedId: null,
+          allowNftNetworkAccounting: false
         });
         loadUserTunnels(currentUser.id);
       } else {
@@ -433,7 +438,8 @@ export default function UserPage() {
         expTime: localEndOfDay(editTunnelForm.expTime),
         flowResetTime: editTunnelForm.flowResetTime,
         speedId: editTunnelForm.speedId,
-        status: editTunnelForm.status
+        status: editTunnelForm.status,
+        allowNftNetworkAccounting: Boolean(editTunnelForm.allowNftNetworkAccounting)
       });
 
       if (editSession.current !== session) return;
@@ -981,6 +987,20 @@ export default function UserPage() {
                       className="cursor-pointer"
                     />
                   </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-lg border border-divider bg-default-50 dark:bg-default-100/40 px-3 py-2.5 mb-4">
+                    <div>
+                      <div className="text-sm font-medium text-foreground">允许 nftables 入口 IP 字节计费</div>
+                      <div className="text-xs text-default-500">
+                        默认关闭。开启后该授权下的普通端口转发（type=1）可选 nftables，按入口 IP 报文字节（含协议头）计量
+                      </div>
+                    </div>
+                    <Switch
+                      size="sm"
+                      isSelected={Boolean(tunnelForm.allowNftNetworkAccounting)}
+                      onValueChange={(v) => setTunnelForm(prev => ({ ...prev, allowNftNetworkAccounting: v }))}
+                    />
+                  </div>
                   
                   <Button
                     color="primary"
@@ -1204,6 +1224,20 @@ export default function UserPage() {
                   <Radio value="1">正常</Radio>
                   <Radio value="0">禁用</Radio>
                 </RadioGroup>
+
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-divider bg-default-50 dark:bg-default-100/40 px-3 py-2.5 mt-2">
+                  <div>
+                    <div className="text-sm font-medium text-foreground">允许 nftables 入口 IP 字节计费</div>
+                    <div className="text-xs text-default-500">
+                      开启后允许使用 nftables，按入口 IP 报文字节（含协议头）计量；已有 nftables 规则时不可关闭
+                    </div>
+                  </div>
+                  <Switch
+                    size="sm"
+                    isSelected={Boolean(editTunnelForm.allowNftNetworkAccounting)}
+                    onValueChange={(v) => setEditTunnelForm(prev => prev ? { ...prev, allowNftNetworkAccounting: v } : null)}
+                  />
+                </div>
               </>
             )}
             {speedSync && <div role="status" className="text-sm space-y-1">

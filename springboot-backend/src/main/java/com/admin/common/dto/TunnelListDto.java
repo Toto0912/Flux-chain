@@ -33,4 +33,8 @@ public class TunnelListDto {
      * 协议类型
      */
     private String protocol;
+
+    private Boolean nftEligible;
+
+    private String nftIneligibleReason;
 }

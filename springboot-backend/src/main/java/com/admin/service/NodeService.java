@@ -30,4 +30,8 @@ public interface NodeService extends IService<Node> {
 
     R getInstallCommands(Long id);
 
+    R verifyNodeNft(Long id);
+
+    R getNodeNftImpact(Long id);
+
 }

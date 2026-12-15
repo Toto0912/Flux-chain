@@ -24,6 +24,7 @@ public class ForwardChainDto {
     private String remoteAddr;
     private String strategy = "fifo";
     private String protocol = "tls";
+    private String chainEngine;
     private String probeMode;
     @Min(1) @Max(65535)
     private Integer udpEchoPort;

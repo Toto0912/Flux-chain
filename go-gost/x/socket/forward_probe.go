@@ -12,6 +12,7 @@ import (
 	"github.com/go-gost/core/chain"
 	xchain "github.com/go-gost/x/chain"
 	"github.com/go-gost/x/internal/util/forwardhealth"
+	"github.com/go-gost/x/internal/util/nftforward"
 	"github.com/go-gost/x/internal/util/stunprobe"
 	"github.com/go-gost/x/registry"
 )
@@ -202,6 +203,12 @@ func forwardTargetHealthStatus(data interface{}) (interface{}, error) {
 	}
 	result := make(map[string]forwardhealth.Snapshot)
 	for _, name := range request.Services {
+		if states := nftforward.DefaultCoordinator().TargetStatus(name); len(states) > 0 {
+			for proto, state := range states {
+				result[proto] = state
+			}
+			continue
+		}
 		service := registry.ServiceRegistry().Get(name)
 		if monitored, ok := service.(interface {
 			TargetHealthStatus() map[string]forwardhealth.Snapshot

@@ -122,6 +122,14 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         forwardDto.setRemoteAddr(com.admin.common.utils.ForwardDestination.normalizeList(forwardDto.getRemoteAddr()));
         String targetError = targetListLimitError(forwardDto.getRemoteAddr(), null);
         if (targetError != null) return R.err(targetError);
+        String forwardEngine = normalizeForwardEngine(forwardDto.getForwardEngine(), "gost");
+        if (forwardEngine == null) return R.err("转发引擎仅支持 gost 或 nftables");
+        if ("nftables".equals(forwardEngine) && engineEligibilityService != null) {
+            var pf = engineEligibilityService.preflightForward(forwardDto, currentUser.getUserId(), currentUser.getRoleId(), null);
+            if (!pf.isEligible()) {
+                return R.err(pf.getReasons().isEmpty() ? "当前规则不满足 nftables 准入条件" : String.join("；", pf.getReasons()));
+            }
+        }
 
         // 4. 分配端口
         PortAllocation portAllocation = allocatePorts(tunnel, forwardDto.getInPort(), null, forwardDto.getRemoteAddr());
@@ -143,6 +151,14 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         String token=intents.create(forward,tunnel,grant);
         if(token==null)return R.err("账号或授权已到期、额度用尽或转发数量已满");
         try {
+            if ("nftables".equals(forwardEngine) && engineDeploymentService != null) {
+                R nftRes = engineDeploymentService.deployOrdinaryForward(forward, tunnel, nodeInfo.getInNode(), "create");
+                if (nftRes.getCode() != 0) return nftRes;
+                boolean active = intents.finishCreation(forward, tunnel, grant, token, () -> update(
+                        new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                                .eq("id", forward.getId()).eq("status", -3).set("status", 1)));
+                return active ? R.ok() : R.err("创建期间资格已变更，节点配置等待清理");
+            }
             R result=createGostServices(forward,tunnel,permissionResult.getLimiter(),nodeInfo,grant);
             if(result.getCode()!=0)return result;
             boolean active=intents.finishCreation(forward,tunnel,grant,token,()->update(
@@ -167,6 +183,23 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             row.setRecoveryEligible(currentUser.getRoleId() == ADMIN_ROLE_ID && "remove".equals(row.getOperationType()) && Objects.equals(row.getStatus(), -3) && !intents.offlineRemaining(row.getId()).isEmpty());
             if (Objects.equals(row.getStatus(), -2) || Objects.equals(row.getStatus(), -3))
                 row.setPendingReason(quotaPauses.pendingReason(row.getId()));
+        }
+        if (engineDeploymentService != null) {
+            Map<Long, Long> revisions = new HashMap<>();
+            for (ForwardWithTunnelDto row : forwardList) {
+                if (Objects.equals(row.getStatus(), 1) && "nftables".equals(row.getEffectiveEngine()))
+                    revisions.put(row.getId(), row.getConfirmedRev());
+            }
+            var issues = engineDeploymentService.leaseIssues("forward", revisions);
+            var ops = engineDeploymentService.latestOperationsByOwnerKind("forward");
+            for (ForwardWithTunnelDto row : forwardList) {
+                row.setNftLeaseIssue(issues.get(row.getId()));
+                var op = ops.get(row.getId());
+                if (op != null) {
+                    row.setEngineOperationId(op.getOpId());
+                    row.setEngineOperationPhase(op.getPhase());
+                }
+            }
         }
         return R.ok(forwardList);
     }
@@ -221,6 +254,23 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         String targetError = targetListLimitError(forwardUpdateDto.getRemoteAddr(), existForward.getRemoteAddr());
         if (targetError != null) return R.err(targetError);
         Forward updatedForward = updateForwardEntity(forwardUpdateDto, existForward, tunnel);
+        String targetEngine = normalizeForwardEngine(forwardUpdateDto.getForwardEngine(),
+                existForward.getForwardEngine() != null ? existForward.getForwardEngine() : "gost");
+        if (targetEngine == null) return R.err("转发引擎仅支持 gost 或 nftables");
+        updatedForward.setForwardEngine(targetEngine);
+        if ("nftables".equals(targetEngine) && engineEligibilityService != null) {
+            ForwardDto pfDto = new ForwardDto();
+            pfDto.setName(updatedForward.getName());
+            pfDto.setTunnelId(updatedForward.getTunnelId());
+            pfDto.setRemoteAddr(updatedForward.getRemoteAddr());
+            pfDto.setStrategy(updatedForward.getStrategy());
+            pfDto.setInterfaceName(updatedForward.getInterfaceName());
+            pfDto.setForwardEngine(targetEngine);
+            var pf = engineEligibilityService.preflightForward(pfDto, owner.getId().intValue(), owner.getRoleId(), existForward.getId());
+            if (!pf.isEligible()) {
+                return R.err(pf.getReasons().isEmpty() ? "当前规则不满足 nftables 准入条件" : String.join("；", pf.getReasons()));
+            }
+        }
 
         // 7. 获取所需的节点信息
         NodeInfo nodeInfo = getRequiredNodes(tunnel);
@@ -237,14 +287,50 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         if (invalidGrantLimiter(userTunnel)) return R.err("授权限速已失效，请更换或清除");
         String unavailable=preflight(oldTunnel,tunnel,true);
         if(unavailable!=null)return R.err(unavailable);
+        if (engineDeploymentService != null && engineDeploymentService.awaitingConfirmation("forward", existForward.getId()))
+            return R.err(202, "前次转发尚待确认，暂不能继续修改");
         if(!intents.claim(existForward.getId()))return R.err("该转发正在同步");
         try {
             String token=intents.begin(existForward,tunnel,userTunnel,intents.end(existForward,oldTunnel,oldGrant),updatedForward);
             if(token==null)return R.err("转发状态或授权已变更");
             R deployed;
-            if(tunnelChanged || repair){
-                deployed=updateGostServicesWithTunnelChange(existForward,updatedForward,tunnel,limiter,nodeInfo,userTunnel);
-            }else deployed=updateGostServices(updatedForward,tunnel,limiter,nodeInfo,userTunnel);
+            boolean wasNft = "nftables".equals(existForward.getEffectiveEngine());
+            boolean wantNft = "nftables".equals(targetEngine);
+            if (wantNft && engineDeploymentService != null) {
+                List<String> oldResourceIds = (wasNft && oldTunnel != null && oldTunnel.getInNodeId() != null)
+                        ? engineDeploymentService.listResourceIds("forward", existForward.getId(), oldTunnel.getInNodeId())
+                        : Collections.emptyList();
+                if (!wasNft) {
+                    R removed = deleteOldGostServices(existForward, oldTunnel);
+                    if (removed.getCode() != 0) return removed;
+                }
+                deployed = engineDeploymentService.deployOrdinaryForward(updatedForward, tunnel, nodeInfo.getInNode(),
+                        wasNft ? "update" : "migrate_to_nft");
+                if (deployed.getCode() == 0 && wasNft && oldTunnel != null && oldTunnel.getInNodeId() != null && !oldResourceIds.isEmpty()) {
+                    engineDeploymentService.retireForwardResources(existForward.getId(), oldTunnel.getInNodeId(), oldResourceIds, false);
+                } else if (deployed.getCode() == 202) {
+                    return deployed;
+                } else if (deployed.getCode() != 0 && wasNft) {
+                    intents.finish(existForward, oldTunnel, oldGrant, token, () -> update(
+                            new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                                    .eq("id", existForward.getId()).eq("status", -3)
+                                    .set("status", existForward.getStatus())));
+                    return deployed;
+                }
+            } else {
+                if (wasNft && engineDeploymentService != null && oldTunnel.getInNodeId() != null) {
+                    R retireRes = engineDeploymentService.retireForward(existForward.getId(), oldTunnel.getInNodeId(), true);
+                    if (retireRes.getCode() != 0) return retireRes;
+                }
+                if (wasNft) {
+                    deployed = createGostServices(updatedForward, tunnel, limiter, nodeInfo, userTunnel);
+                } else if (tunnelChanged || repair) {
+                    deployed = updateGostServicesWithTunnelChange(existForward, updatedForward, tunnel, limiter, nodeInfo, userTunnel);
+                } else {
+                    deployed = updateGostServices(updatedForward, tunnel, limiter, nodeInfo, userTunnel);
+                }
+                updatedForward.setEffectiveEngine("gost");
+            }
             if (deployed.getCode()==422 && !repair && !tunnelChanged && tunnel.getType()==1) {
                 // No remote write occurred. Stop the old service through quota reconciliation
                 // when its required limiter is unavailable, retaining the editable configuration.
@@ -298,6 +384,15 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             String token=intents.beginRemoval(forward,tunnel,grant);
             if(token==null)return R.err("规则状态已变化，请等待同步");
             var op=intents.operation(id);
+            if (("nftables".equals(forward.getEffectiveEngine()) || "nftables".equals(forward.getForwardEngine()))
+                    && engineDeploymentService != null && tunnel.getInNodeId() != null) {
+                R retireRes = engineDeploymentService.retireForward(forward.getId(), tunnel.getInNodeId(), true);
+                if (retireRes.getCode() != 0) return R.err(202, "删除已受理，正在等待 nftables 节点回收");
+                for (var resource : intents.resources(op)) {
+                    intents.confirmed(forward.getId(), op.token(), resource.bit());
+                }
+                return intents.settled(forward, op) ? R.ok("端口转发删除成功") : R.err("规则状态已变化，已保留规则及计数");
+            }
             if (!com.admin.common.utils.WebSocketServer.withCleanupBudget(() -> quotaPauses.cleanForRemoval(id, op))) return R.err(202, "删除已受理，正在等待节点确认");
             return intents.settled(forward,op)?R.ok("端口转发删除成功"):R.err("规则状态已变化，已保留规则及计数");
         } finally {intents.release(id);}
@@ -361,6 +456,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             return R.err("转发所属账号或授权不存在");
         if (targetStatus == FORWARD_STATUS_ACTIVE) {
             if (!Objects.equals(tunnel.getStatus(), TUNNEL_STATUS_ACTIVE)) return R.err("隧道已禁用");
+            if (!Objects.equals(owner.getStatus(), 1)) return R.err("转发所属账号已停用");
             if (userTunnel != null) {
                 R allowed = checkUserFlowLimits(forward.getUserId(), tunnel);
                 if (allowed.getCode() != 0) return allowed;
@@ -394,6 +490,47 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         String token=pause?null:intents.begin(forward,tunnel,userTunnel,intents.end(forward,tunnel,userTunnel),forward);
         if(!pause && token==null)return R.err("转发状态或授权已变更");
         Long entryId = nodeInfo.getInNode().getId();
+        if ("nftables".equals(forward.getEffectiveEngine()) && engineDeploymentService != null) {
+            if (pause) {
+                long newEpoch = (forward.getPolicyEpoch() == null ? 0L : forward.getPolicyEpoch()) + 1L;
+                update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                        .eq("id", id).lt("policy_epoch", newEpoch).set("policy_epoch", newEpoch));
+                forward.setPolicyEpoch(newEpoch);
+                R fenceRes = engineDeploymentService.fenceForward(forward.getId(), entryId,
+                        forward.getConfirmedRev() == null ? 0L : forward.getConfirmedRev(),
+                        newEpoch, false);
+                if (fenceRes.getCode() != 0) return fenceRes;
+                boolean pausedOk = update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                        .eq("id", id).eq("status", forward.getStatus()).set("status", 0));
+                return pausedOk ? R.ok("服务已" + operation) : R.err("更新状态失败");
+            } else {
+                if (engineEligibilityService != null) {
+                    var pf = nftPreflight(forward, owner);
+                    if (!pf.isEligible()) {
+                        intents.finish(forward, tunnel, userTunnel, token, () -> update(
+                                new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                                        .eq("id", id).eq("status", -3).set("status", 0)));
+                        return R.err(pf.getReasons().isEmpty() ? "当前规则不满足 nftables 准入条件" : String.join("；", pf.getReasons()));
+                    }
+                }
+                forward.setStatus(FORWARD_STATUS_ACTIVE);
+                List<String> oldIds = engineDeploymentService.listResourceIds("forward", id, entryId);
+                    R resumeRes = engineDeploymentService.deployOrdinaryForward(forward, tunnel, nodeInfo.getInNode(), "resume");
+                if (resumeRes.getCode() != 0) {
+                    if (resumeRes.getCode() != 202) {
+                        intents.finish(forward, tunnel, userTunnel, token, () -> update(
+                                new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                                        .eq("id", id).eq("status", -3).set("status", 0)));
+                    }
+                    return resumeRes;
+                }
+                if (!oldIds.isEmpty()) engineDeploymentService.retireForwardResources(id, entryId, oldIds, false);
+                    boolean resumedOk = intents.finish(forward, tunnel, userTunnel, token, () -> update(
+                        new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                                .eq("id", id).eq("status", -3).set("status", 1).set("updated_time", System.currentTimeMillis())));
+                return resumedOk ? R.ok("服务已" + operation) : R.err("更新状态失败");
+            }
+        }
         Integer limiter = userTunnel == null ? null : userTunnel.getSpeedId();
         String limiterName = Objects.toString(limiter, "");
         GostDto entry = pause ? GostUtil.PauseService(entryId, serviceName) : GostUtil.ResumeService(entryId, serviceName, limiter, tunnel.getId());
@@ -1227,7 +1364,30 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         forward.setUserName(currentUser.getUserName());
         forward.setCreatedTime(System.currentTimeMillis());
         forward.setUpdatedTime(System.currentTimeMillis());
+        String eng = normalizeForwardEngine(forwardDto.getForwardEngine(), "gost");
+        forward.setForwardEngine(eng != null ? eng : "gost");
+        forward.setEffectiveEngine("gost");
+        forward.setDesiredRev(0L);
+        forward.setConfirmedRev(0L);
+        forward.setPolicyEpoch(0L);
         return forward;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineEligibilityService engineEligibilityService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineDeploymentService engineDeploymentService;
+
+    private static String normalizeForwardEngine(String raw, String fallback) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return fallback;
+        }
+        String v = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("gost".equals(v) || "nftables".equals(v)) {
+            return v;
+        }
+        return null;
     }
 
     /**
@@ -1237,6 +1397,10 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         Forward forward = new Forward();
         BeanUtils.copyProperties(forwardUpdateDto, forward);
         forward.setUserId(existForward.getUserId());
+        forward.setEffectiveEngine(existForward.getEffectiveEngine());
+        forward.setDesiredRev(existForward.getDesiredRev());
+        forward.setConfirmedRev(existForward.getConfirmedRev());
+        forward.setPolicyEpoch(existForward.getPolicyEpoch());
         if (forwardUpdateDto.getProbeMode() == null) {
             forward.setProbeMode(existForward.getProbeMode());
         }
@@ -1298,8 +1462,104 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
     }
 
     /**
-     * 创建Gost服务
+     * 恢复和重试均按规则所属账号重新核实授权。
      */
+    private com.admin.service.nft.EngineEligibilityService.PreflightResult nftPreflight(Forward desired, User owner) {
+        ForwardDto check = new ForwardDto();
+        check.setTunnelId(desired.getTunnelId());
+        check.setInPort(desired.getInPort());
+        check.setRemoteAddr(desired.getRemoteAddr());
+        check.setStrategy(desired.getStrategy());
+        check.setInterfaceName(desired.getInterfaceName());
+        check.setForwardEngine("nftables");
+        return engineEligibilityService.preflightForward(check, desired.getUserId(), owner.getRoleId(), desired.getId());
+    }
+
+    public boolean mayRecover(Forward current, Forward desired) {
+        if (current == null || desired == null || !Objects.equals(current.getUserId(), desired.getUserId())) return false;
+        Tunnel dest = validateTunnel(desired.getTunnelId());
+        if (dest == null || !Objects.equals(dest.getStatus(), TUNNEL_STATUS_ACTIVE)) return false;
+        User owner = userService.getById(current.getUserId());
+        if (owner == null || !Objects.equals(owner.getStatus(),1) || owner.getRoleId() == null
+                || engineEligibilityService == null || !nftPreflight(desired, owner).isEligible()) return false;
+        UserTunnel grant = getUserTunnel(current.getUserId(), desired.getTunnelId());
+        if (grant == null && Objects.equals(owner.getRoleId(), ADMIN_ROLE_ID)) return true;
+        return !invalidGrantLimiter(grant) && checkUserFlowLimits(current.getUserId(),dest).getCode() == 0;
+    }
+
+    public boolean confirmRecovered(Forward current, Forward desired, long revision, long epoch, boolean creation) {
+        if (!intents.claim(current.getId())) return false;
+        try {
+            if (!mayRecover(current,desired)) return false;
+            var pending = intents.operation(current.getId());
+            int recoveredStatus = Objects.equals(desired.getStatus(), 0) ? 0 : 1;
+            if (pending == null) return Objects.equals(current.getConfirmedRev(),revision) && Objects.equals(current.getStatus(),recoveredStatus);
+            if (!"deploy".equals(pending.type())) return false;
+            Tunnel tunnel = validateTunnel(desired.getTunnelId());
+            UserTunnel grant = getUserTunnel(current.getUserId(),desired.getTunnelId());
+            java.util.function.BooleanSupplier persist = () -> update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                    .eq("id",current.getId()).eq("status",-3).eq("desired_rev",revision).eq("policy_epoch",epoch)
+                    .set("name",desired.getName()).set("tunnel_id",desired.getTunnelId()).set("in_port",desired.getInPort())
+                    .set("out_port",desired.getOutPort()).set("remote_addr",desired.getRemoteAddr()).set("strategy",desired.getStrategy())
+                    .set("interface_name",desired.getInterfaceName()).set("target_health_config",desired.getTargetHealthConfig())
+                    .set("probe_mode",desired.getProbeMode()).set("udp_echo_port",desired.getUdpEchoPort())
+                    .set("forward_engine","nftables").set("effective_engine","nftables").set("confirmed_rev",revision)
+                    .set("status",recoveredStatus).set("updated_time",System.currentTimeMillis()));
+            return creation ? intents.finishCreation(current,tunnel,grant,pending.token(),persist)
+                    : intents.finish(current,tunnel,grant,pending.token(),persist);
+        } finally {
+            intents.release(current.getId());
+        }
+    }
+
+    @SerializeNodePorts
+    public R restoreGost(Long id, Long expectedRev) {
+        if (!intents.claim(id)) return R.err(202, "该转发正在同步");
+        try {
+            Forward f = getById(id);
+            if (f == null || !Objects.equals(f.getDesiredRev(), expectedRev)
+                    || !"nftables".equals(f.getEffectiveEngine()) || !List.of(0, 1).contains(f.getStatus())
+                    || intents.operation(id) != null) return R.err(409, "转发状态已变更");
+            if (engineDeploymentService.awaitingConfirmation("forward", id)) return R.err(202, "原部署尚待核实");
+            Tunnel tunnel = validateTunnel(f.getTunnelId());
+            if (tunnel == null || !Objects.equals(tunnel.getStatus(), TUNNEL_STATUS_ACTIVE)) return R.err("隧道不可用");
+            NodeInfo nodes = getRequiredNodes(tunnel);
+            if (nodes.isHasError()) return R.err(nodes.getErrorMessage());
+            User owner = userService.getById(f.getUserId());
+            UserTunnel grant = getUserTunnel(f.getUserId(), f.getTunnelId());
+            boolean active = Objects.equals(f.getStatus(), 1);
+            if (active) {
+                if (owner == null || !Objects.equals(owner.getStatus(), 1) || invalidGrantLimiter(grant))
+                    return R.err("账号或授权不可用");
+                if (grant != null || !Objects.equals(owner.getRoleId(), ADMIN_ROLE_ID)) {
+                    R allowed = checkUserFlowLimits(f.getUserId(), tunnel);
+                    if (allowed.getCode() != 0) return allowed;
+                }
+            }
+            long epoch = (f.getPolicyEpoch() == null ? 0L : f.getPolicyEpoch()) + 1;
+            Long node = nodes.getInNode().getId();
+            R fenced = engineDeploymentService.fenceForward(id, node, f.getConfirmedRev() == null ? 0 : f.getConfirmedRev(), epoch, true);
+            if (fenced.getCode() != 0) return fenced;
+            R retired = engineDeploymentService.retireForward(id, node, true);
+            if (retired.getCode() != 0) return retired;
+            if (active) {
+                R created = createGostServices(f, tunnel, grant == null ? null : grant.getSpeedId(), nodes, grant);
+                if (created.getCode() != 0) {
+                    update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                            .eq("id", id).eq("policy_epoch", epoch).eq("status", 1).set("status", 0));
+                    return created;
+                }
+            }
+            boolean saved = update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                    .eq("id", id).eq("policy_epoch", epoch).eq("status", f.getStatus()).eq("effective_engine", "nftables")
+                    .set("forward_engine", "gost").set("effective_engine", "gost").set("updated_time", System.currentTimeMillis()));
+            if (!saved && active) GostUtil.PauseService(node, buildServiceName(id, f.getUserId(), grant));
+            return saved ? R.ok("已迁回 GOST") : R.err(409, "授权已变化，请核实入口状态");
+        } finally {
+            intents.release(id);
+        }
+    }
+
     private R createGostServices(Forward forward, Tunnel tunnel, Integer limiter, NodeInfo nodeInfo, UserTunnel userTunnel) {
         String serviceName = buildServiceName(forward.getId(), forward.getUserId(), userTunnel);
 

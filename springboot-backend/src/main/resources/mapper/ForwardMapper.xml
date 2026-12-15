@@ -25,10 +25,15 @@
             f.out_flow AS outFlow,
             f.inx AS inx,
             f.interface_name AS interfaceName,
+            f.forward_engine AS forwardEngine,
+            f.effective_engine AS effectiveEngine,
+            f.desired_rev AS desiredRev,
+            f.confirmed_rev AS confirmedRev,
+            f.policy_epoch AS policyEpoch,
             t.name AS tunnelName,
             t.in_ip AS inIp,
             t.out_ip AS outIp,
-            t.type,
+            t.type AS tunnelType,
             t.protocol
         FROM 
             forward f
@@ -63,10 +68,15 @@
             f.target_health_config AS targetHealthConfig,
             f.inx AS inx,
             f.interface_name AS interfaceName,
+            f.forward_engine AS forwardEngine,
+            f.effective_engine AS effectiveEngine,
+            f.desired_rev AS desiredRev,
+            f.confirmed_rev AS confirmedRev,
+            f.policy_epoch AS policyEpoch,
             t.name AS tunnelName,
             t.in_ip AS inIp,
             t.out_ip AS outIp,
-            t.type,
+            t.type AS tunnelType,
             t.protocol
         FROM 
             forward f

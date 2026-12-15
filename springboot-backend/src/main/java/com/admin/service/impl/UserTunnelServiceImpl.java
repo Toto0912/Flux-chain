@@ -105,6 +105,7 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
         
         // 2. 创建用户隧道权限实体并保存
         UserTunnel userTunnel = buildUserTunnelEntity(userTunnelDto);
+        userTunnel.setAllowNftNetworkAccounting(Boolean.TRUE.equals(userTunnelDto.getAllowNftNetworkAccounting()));
         // 设置默认状态为启用
         userTunnel.setStatus(1);
         boolean success = this.save(userTunnel);
@@ -166,17 +167,25 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
      * @param updateDto 用户隧道权限更新数据传输对象
      * @return 更新结果响应
      */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineEligibilityService engineEligibilityService;
+
     @Override
     @com.admin.common.annotation.SerializeNodePorts(boundedWait = true)
     public R updateUserTunnel(UserTunnelUpdateDto dto) {
         UserTunnel grant = getById(dto.getId());
         if (grant == null) return R.err(ERROR_USER_TUNNEL_NOT_EXISTS);
         if (!validSpeed(dto.getSpeedId(), grant.getTunnelId())) return R.err("限速不存在或不属于此隧道，请更换或清除");
+        if (engineEligibilityService != null) {
+            String conflict = engineEligibilityService.checkUserTunnelMutationConflicts(grant, dto);
+            if (conflict != null) return R.err(conflict);
+        }
         boolean saved = limitChanges.saveLimits(grant.getUserId(), grant.getTunnelId(), grant.getId(), dto.getFlowResetTime(), () -> update(new UpdateWrapper<UserTunnel>().eq("id", dto.getId())
                 .set("flow", dto.getFlow()).set("num", dto.getNum())
                 .set(dto.getFlowResetTime() != null, "flow_reset_time", dto.getFlowResetTime())
                 .set(dto.getExpTime() != null, "exp_time", dto.getExpTime())
                 .set(dto.getStatus() != null, "status", dto.getStatus())
+                .set(dto.getAllowNftNetworkAccounting() != null, "allow_nft_network_accounting", dto.getAllowNftNetworkAccounting())
                 .set("speed_id", dto.getSpeedId())));
         if (!saved) return R.err(ERROR_UPDATE_FAILED);
         boolean sameConfig = java.util.Objects.equals(grant.getFlow(), dto.getFlow())

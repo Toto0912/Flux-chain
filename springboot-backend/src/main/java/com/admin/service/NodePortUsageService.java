@@ -21,6 +21,8 @@ public class NodePortUsageService {
     @Resource private ForwardMapper forwardMapper;
     @Resource private ForwardChainMapper forwardChainMapper;
     @Resource private TunnelMapper tunnelMapper;
+    @Resource private com.admin.service.nft.ChainPlanCompiler chainPlanCompiler;
+    @Resource private com.admin.service.nft.NodePortReservationService nodePortReservationService;
 
     public Map<Long, Set<Integer>> collectUsedPorts(Long excludeForwardId, Long excludeChainId) {
         Map<Long, Set<Integer>> used = new HashMap<>();
@@ -42,37 +44,21 @@ public class NodePortUsageService {
             reserve(used, chain.getInNodeId(), chain.getInPort());
             collectChainEndpointPorts(chain).forEach((nodeId, ports) -> used.computeIfAbsent(nodeId, k -> new HashSet<>()).addAll(ports));
         }
+        if (nodePortReservationService != null) {
+            String exclKind = excludeForwardId != null ? "forward" : (excludeChainId != null ? "chain" : null);
+            Long exclId = excludeForwardId != null ? excludeForwardId : excludeChainId;
+            nodePortReservationService.collectReservedPorts(exclKind, exclId)
+                    .forEach((nodeId, ports) -> used.computeIfAbsent(nodeId, k -> new HashSet<>()).addAll(ports));
+        }
         return used;
     }
 
     public Map<Long, Set<Integer>> collectChainEndpointPorts(ForwardChain chain) {
-        Map<Long, Set<Integer>> ports = new HashMap<>();
-        JSONObject config = JSON.parseObject(chain.getEndpointPortsJson() == null ? "{}" : chain.getEndpointPortsJson());
-        if (Objects.equals(config.getInteger("format"), 2)) {
-            JSONArray endpoints = config.getJSONArray("endpoints");
-            if (endpoints != null) for (int i = 0; i < endpoints.size(); i++) {
-                JSONObject endpoint = endpoints.getJSONObject(i);
-                reserve(ports, endpoint.getLong("nodeId"), endpoint.getInteger("port"));
-                reserve(ports, endpoint.getLong("nodeId"), endpoint.getInteger("stunPort"));
-            }
-        } else {
-            for (String nodeKey : config.keySet()) {
-                if ("retiredPorts".equals(nodeKey)) continue;
-                reserve(ports, Long.valueOf(nodeKey), config.getInteger(nodeKey));
-            }
+        if (chain == null) return Collections.emptyMap();
+        if (chainPlanCompiler != null) {
+            return chainPlanCompiler.collectPortsByNode(chain.getEndpointPortsJson(), System.currentTimeMillis());
         }
-        JSONObject retired = config.getJSONObject("retiredPorts");
-        long now = System.currentTimeMillis();
-        if (retired != null) for (String nodeKey : retired.keySet()) {
-            JSONArray entries = retired.getJSONArray(nodeKey);
-            if (entries == null) continue;
-            for (int i = 0; i < entries.size(); i++) {
-                JSONObject entry = entries.getJSONObject(i);
-                Long expiresAt = entry.getLong("expiresAt");
-                if (expiresAt != null && expiresAt > now) reserve(ports, Long.valueOf(nodeKey), entry.getInteger("port"));
-            }
-        }
-        return ports;
+        return new com.admin.service.nft.ChainPlanCompiler().collectPortsByNode(chain.getEndpointPortsJson(), System.currentTimeMillis());
     }
 
     private void reserve(Map<Long, Set<Integer>> ports, Long nodeId, Integer port) {

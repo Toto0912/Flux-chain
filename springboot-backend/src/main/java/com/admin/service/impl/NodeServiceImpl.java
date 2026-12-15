@@ -114,7 +114,19 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
     @Override
     public R getAllNodes() {
         List<Node> nodeList = this.list();
-        nodeList.forEach(node -> node.setStatus(WebSocketServer.online(node.getId()) ? 1 : 0));
+        long now = System.currentTimeMillis();
+        nodeList.forEach(node -> {
+            node.setStatus(WebSocketServer.online(node.getId()) ? 1 : 0);
+            if (nftCapabilityRegistry != null) {
+                var live = nftCapabilityRegistry.getFreshLive(node.getId(), WebSocketServer.activeSessionId(node.getId()));
+                if (live != null) {
+                    node.setNftLiveCapability(live.toViewMap(now));
+                }
+            }
+            if (engineEligibilityService != null) {
+                node.setNftActiveCount(engineEligibilityService.countActiveNftBindingsOnNode(node.getId()));
+            }
+        });
         hideNodeSecrets(nodeList);
         return R.ok(nodeList);
     }
@@ -164,6 +176,24 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
 
         boolean protocolsChanged = httpChanged || tlsChanged || socksChanged;
         if (protocolsChanged && !online) return R.err("节点未连接，协议设置未保存，请重试");
+        if (protocolsChanged && engineEligibilityService != null) {
+            String conflict = engineEligibilityService.checkNodeMutationConflicts(node.getId(), newHttp, newTls, newSocks);
+            if (conflict != null) return R.err(conflict);
+        }
+        if (nodeUpdateDto.getNftEnabled() != null) {
+            boolean wantNft = Boolean.TRUE.equals(nodeUpdateDto.getNftEnabled());
+            updateNode.setNftEnabled(wantNft);
+            if (wantNft) {
+                var live = nftCapabilityRegistry != null
+                        ? nftCapabilityRegistry.getFreshLive(node.getId(), WebSocketServer.activeSessionId(node.getId()))
+                        : null;
+                updateNode.setNftAdminState(live != null && "READY".equals(live.getState()) ? "READY" : "CHECKING");
+            } else {
+                int active = engineEligibilityService != null ? engineEligibilityService.countActiveNftBindingsOnNode(node.getId()) : 0;
+                updateNode.setNftAdminState(active > 0 ? "DRAINING" : "OFF");
+            }
+            updateNode.setNftPolicyEpoch((node.getNftPolicyEpoch() == null ? 0L : node.getNftPolicyEpoch()) + 1L);
+        }
         if (protocolsChanged) {
             JSONObject req = new JSONObject();
             req.put("http", newHttp != null ? newHttp : node.getHttp());
@@ -182,6 +212,11 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         if (addressChanged)
             tunnelService.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Tunnel>()
                     .eq("out_node_id",node.getId()).set("out_ip",updateNode.getServerIp()));
+        if (Boolean.FALSE.equals(nodeUpdateDto.getNftEnabled())
+                && (Boolean.TRUE.equals(node.getNftEnabled()) || "DRAINING".equals(node.getNftAdminState()))
+                && engineDeploymentService != null) {
+            return engineDeploymentService.drainNodeToGost(node.getId());
+        }
         return R.ok(SUCCESS_UPDATE_MSG);
     }
 
@@ -192,6 +227,59 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
      * @param id 节点ID
      * @return 删除结果响应
      */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineEligibilityService engineEligibilityService;
+
+    @org.springframework.context.annotation.Lazy
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineDeploymentService engineDeploymentService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.NodeNftCapabilityRegistry nftCapabilityRegistry;
+
+    @Override
+    public R verifyNodeNft(Long id) {
+        Node node = this.getById(id);
+        if (node == null) return R.err(ERROR_NODE_NOT_FOUND);
+        if (!WebSocketServer.online(id)) return R.err("节点当前离线，无法执行受控环境检测");
+        if (!WebSocketServer.supportsProbe(id, "nftCapV1")) {
+            return R.err("节点版本过旧，不支持 nftables 受控环境检测");
+        }
+        GostDto ack = WebSocketServer.send_msg(id, new JSONObject(), "NftVerifyCapability", "nftCapV1");
+        if (ack == null || !Objects.equals(ack.getCode(), 0)) {
+            return R.err(ack != null && ack.getMsg() != null ? ack.getMsg() : "受控环境检测失败");
+        }
+        if (ack.getData() != null && nftCapabilityRegistry != null) {
+            JSONObject capJson = ack.getData() instanceof JSONObject jo ? jo : JSON.parseObject(JSON.toJSONString(ack.getData()));
+            String session = ack.getSessionId();
+            if (session == null || !session.equals(WebSocketServer.activeSessionId(id))
+                    || !Objects.equals(capJson.getLong("nodeId"), id)
+                    || !Objects.equals(capJson.getString("sessionId"), WebSocketServer.activeNftSessionId(id)))
+                return R.err(409, "节点会话已变更，请重新检测");
+            var snap = nftCapabilityRegistry.updateFromNode(id, session, capJson);
+            if (snap != null) {
+                this.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Node>()
+                        .eq("id", id)
+                        .set("nft_capability_json", snap.getRawJson())
+                        .setSql("READY".equals(snap.getState())
+                                ? "nft_admin_state=IF(nft_enabled=1,'READY',nft_admin_state)"
+                                : "nft_admin_state=IF(nft_enabled=1,'BLOCKED',nft_admin_state)"));
+                return R.ok(snap.toViewMap(System.currentTimeMillis()));
+            }
+        }
+        return R.ok(ack.getData());
+    }
+
+    @Override
+    public R getNodeNftImpact(Long id) {
+        Node node = this.getById(id);
+        if (node == null) return R.err(ERROR_NODE_NOT_FOUND);
+        if (engineDeploymentService == null) {
+            return R.ok(java.util.Map.of("nodeId", id, "forwardCount", 0, "chainCount", 0, "requiresDrain", false));
+        }
+        return R.ok(engineDeploymentService.previewNodeNftImpact(id));
+    }
+
     @javax.annotation.Resource private org.springframework.jdbc.core.JdbcTemplate db;
     @javax.annotation.Resource private com.admin.service.NodePortUsageService portUsage;
     @javax.annotation.Resource private com.admin.service.ForwardIntentService intents;
@@ -436,7 +524,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         StringBuilder command = new StringBuilder();
         
         // 固定发布版本，自动获取 FluxChain 修改版节点；参数始终经过 shell 转义。
-        command.append("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.2/install.sh -o install.sh && bash ./install.sh");
+        command.append("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.3/install.sh -o install.sh && bash ./install.sh");
         
         // 处理服务器地址，如果是IPv6需要添加方括号
         String processedServerAddr = processServerAddress(viteConfig.getValue());

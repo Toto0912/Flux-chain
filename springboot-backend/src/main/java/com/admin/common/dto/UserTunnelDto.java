@@ -37,4 +37,6 @@ public class UserTunnelDto {
      * 限速规则ID（可选，null表示不限速）
      */
     private Integer speedId;
+
+    private Boolean allowNftNetworkAccounting;
 } 

@@ -83,6 +83,8 @@ public class UserTunnelWithDetailDto {
      */
     private Long outFlow;
 
+    private Boolean allowNftNetworkAccounting;
+
     private Integer status;
 
 } 

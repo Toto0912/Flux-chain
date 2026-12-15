@@ -334,6 +334,10 @@ public class GostUtil {
         return listener;
     }
 
+    public static Object forwardHealthSettings(String remoteAddr, String strategy, String targetHealthConfig) {
+        return createForwarder(remoteAddr,strategy,targetHealthConfig).get("targetHealth");
+    }
+
     private static JSONObject createForwarder(String remoteAddr, String strategy, String targetHealthConfig) {
         JSONObject forwarder = new JSONObject();
         JSONArray nodes = new JSONArray();

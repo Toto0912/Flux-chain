@@ -1,0 +1,141 @@
+//go:build linux
+
+package nftforward
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+
+	ct "github.com/florianl/go-conntrack"
+	"golang.org/x/sys/unix"
+)
+
+func listConntrack(ctx context.Context) ([]ConntrackFlow, error) {
+	nfct, err := ct.Open(&ct.Config{})
+	if err != nil {
+		return nil, err
+	}
+	defer nfct.Close()
+
+	var result []ConntrackFlow
+	for _, fam := range []ct.Family{ct.IPv4, ct.IPv6} {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sessions, err := nfct.Dump(ct.Conntrack, fam)
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range sessions {
+			if s.Mark == nil {
+				continue
+			}
+			tok := DecodeMarkValue(*s.Mark)
+			if tok == 0 {
+				continue
+			}
+			var proto uint8
+			var origDst, replySrc string
+			var origPort, replyPort uint16
+			if s.Origin != nil {
+				if s.Origin.Proto != nil && s.Origin.Proto.Number != nil {
+					proto = *s.Origin.Proto.Number
+				}
+				if s.Origin.Dst != nil {
+					origDst = s.Origin.Dst.String()
+				}
+				if s.Origin.Proto != nil && s.Origin.Proto.DstPort != nil {
+					origPort = *s.Origin.Proto.DstPort
+				}
+			}
+			if s.Reply != nil {
+				if s.Reply.Src != nil {
+					replySrc = s.Reply.Src.String()
+				}
+				if s.Reply.Proto != nil && s.Reply.Proto.SrcPort != nil {
+					replyPort = *s.Reply.Proto.SrcPort
+				}
+			}
+			f := 4
+			if fam == ct.IPv6 {
+				f = 6
+			}
+			result = append(result, ConntrackFlow{
+				Family:    f,
+				Proto:     proto,
+				Token:     tok,
+				OrigDst:   origDst,
+				OrigPort:  origPort,
+				ReplySrc:  replySrc,
+				ReplyPort: replyPort,
+			})
+		}
+	}
+	return result, nil
+}
+
+// Dump each affected family once. Only exact tuples of the requested tokens
+// in the default zone are eligible for deletion.
+func deleteConntrackByTuple(ctx context.Context, items map[uint16]PlanItem) error {
+	nfct, err := ct.Open(&ct.Config{})
+	if err != nil {
+		return err
+	}
+	defer nfct.Close()
+
+	families := make(map[int]ct.Family)
+	for _, it := range items {
+		switch it.Family {
+		case 4:
+			families[4] = ct.IPv4
+		case 6:
+			families[6] = ct.IPv6
+		default:
+			return errors.New("unknown conntrack family")
+		}
+	}
+	for id, fam := range families {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sessions, err := nfct.Dump(ct.Conntrack, fam)
+		if err != nil {
+			return err
+		}
+		for _, s := range sessions {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if s.Mark == nil || (s.Zone != nil && *s.Zone != 0) {
+				continue
+			}
+			item, ok := items[DecodeMarkValue(*s.Mark)]
+			if !ok || item.Family != id || s.Origin == nil || s.Origin.Proto == nil ||
+				s.Origin.Proto.Number == nil || *s.Origin.Proto.Number != protoByte(item.Transport) ||
+				s.Origin.Proto.DstPort == nil || int(*s.Origin.Proto.DstPort) != item.Listen.Port ||
+				s.Origin.Dst == nil || s.Origin.Src == nil || s.Origin.Proto.SrcPort == nil ||
+				s.Reply == nil || s.Reply.Src == nil || s.Reply.Proto == nil || s.Reply.Proto.SrcPort == nil {
+				continue
+			}
+			ip := NormalizeAddr(item.Listen.IP)
+			if ip != "" && ip != "0.0.0.0" && ip != "::" && ip != s.Origin.Dst.String() {
+				continue
+			}
+			matches := func(ip string, port int) bool {
+				addr, err := netip.ParseAddr(ip)
+				return err == nil && addr.Unmap().String() == s.Reply.Src.String() && port == int(*s.Reply.Proto.SrcPort)
+			}
+			match := item.Next != nil && matches(item.Next.IP, item.Next.Port)
+			for _, t := range item.Targets {
+				match = match || matches(t.IP, t.Port)
+			}
+			if match {
+				if err := nfct.Delete(ct.Conntrack, fam, s); err != nil && !errors.Is(err, unix.ENOENT) {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}

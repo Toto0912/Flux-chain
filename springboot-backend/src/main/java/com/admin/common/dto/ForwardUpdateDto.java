@@ -47,4 +47,7 @@ public class ForwardUpdateDto {
 
     @TableField(updateStrategy = FieldStrategy.IGNORED)
     private String interfaceName;
+
+    @Pattern(regexp = "gost|nftables", message = "转发引擎仅支持 gost 或 nftables")
+    private String forwardEngine;
 } 

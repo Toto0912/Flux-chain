@@ -1,0 +1,1013 @@
+//go:build linux
+
+package nftforward
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
+	"github.com/google/nftables/expr"
+	"github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// BatchBudget bounds per-Flush netlink message count, byte size, and elements per message.
+type BatchBudget struct {
+	MaxMsgs        int
+	MaxBytes       int
+	MaxElemsPerMsg int
+}
+
+// DefaultBatchBudget is frozen from Phase 2A budget sweep measurements.
+var DefaultBatchBudget = BatchBudget{
+	MaxMsgs:        16,
+	MaxBytes:       16384,
+	MaxElemsPerMsg: 32,
+}
+
+// ApplyStats records netlink batch activity for diagnostics and tests.
+type ApplyStats struct {
+	Batches int
+	Ops     int
+	NoOp    bool
+}
+
+type batchRunner struct {
+	conn     *nftables.Conn
+	nl       *netlink.Conn
+	budget   BatchBudget
+	curMsgs  int
+	curBytes int
+	stats    ApplyStats
+}
+
+func newBatchRunner(conn *nftables.Conn, nl *netlink.Conn, budget BatchBudget) *batchRunner {
+	if budget.MaxMsgs <= 0 {
+		budget.MaxMsgs = DefaultBatchBudget.MaxMsgs
+	}
+	if budget.MaxBytes <= 0 {
+		budget.MaxBytes = DefaultBatchBudget.MaxBytes
+	}
+	if budget.MaxElemsPerMsg <= 0 {
+		budget.MaxElemsPerMsg = DefaultBatchBudget.MaxElemsPerMsg
+	}
+	return &batchRunner{conn: conn, nl: nl, budget: budget}
+}
+
+func (r *batchRunner) flush() error {
+	if r.curMsgs == 0 {
+		return nil
+	}
+	if err := r.conn.Flush(); err != nil {
+		r.curMsgs = 0
+		r.curBytes = 0
+		return err
+	}
+	r.stats.Batches++
+	r.curMsgs = 0
+	r.curBytes = 0
+	return nil
+}
+
+func (r *batchRunner) ensureRoom(msgs int, approxBytes int) error {
+	if msgs > r.budget.MaxMsgs || approxBytes > r.budget.MaxBytes {
+		return fmt.Errorf("%s: atomic batch (%d msgs, %d bytes) exceeds budget (%d msgs, %d bytes)",
+			ErrCodeInvalidPlan, msgs, approxBytes, r.budget.MaxMsgs, r.budget.MaxBytes)
+	}
+	if r.curMsgs > 0 && (r.curMsgs+msgs > r.budget.MaxMsgs || r.curBytes+approxBytes > r.budget.MaxBytes) {
+		return r.flush()
+	}
+	return nil
+}
+
+func (r *batchRunner) addOp(approxBytes int) {
+	r.curMsgs++
+	r.curBytes += approxBytes
+	r.stats.Ops++
+}
+
+func (r *batchRunner) addSetElems(s *nftables.Set, elems []nftables.SetElement) error {
+	return r.writeChunks(s, elems, 64, r.conn.SetAddElements)
+}
+
+func (r *batchRunner) delSetElems(s *nftables.Set, elems []nftables.SetElement) error {
+	return r.writeChunks(s, elems, 48, r.conn.SetDeleteElements)
+}
+
+// A timed element can disappear between the dump and the transaction.
+// Isolate lease edits so ENOENT cannot replay other mappings or a fence.
+// Re-read the set and retry once only if a requested deletion is now absent.
+func (r *batchRunner) updateLeases(s *nftables.Set, del, add []nftables.SetElement) error {
+	if len(del) == 0 {
+		return r.addSetElems(s, add)
+	}
+	if err := r.flush(); err != nil {
+		return err
+	}
+	apply := func() error {
+		if err := r.delSetElems(s, del); err != nil {
+			return err
+		}
+		if err := r.addSetElems(s, add); err != nil {
+			return err
+		}
+		return r.flush()
+	}
+	err := apply()
+	if !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	elems, readErr := r.conn.GetSetElements(&nftables.Set{Table: s.Table, Name: s.Name})
+	if readErr != nil {
+		return readErr
+	}
+	present := make(map[string]bool, len(elems))
+	for _, e := range elems {
+		present[string(e.Key)] = true
+	}
+	remaining := make([]nftables.SetElement, 0, len(del))
+	for _, e := range del {
+		if present[string(e.Key)] {
+			remaining = append(remaining, e)
+		}
+	}
+	if len(remaining) == len(del) {
+		return err
+	}
+	del = remaining
+	return apply()
+}
+
+func (r *batchRunner) writeChunks(s *nftables.Set, elems []nftables.SetElement, bytesPerElem int, write func(*nftables.Set, []nftables.SetElement) error) error {
+	limit := min(r.budget.MaxElemsPerMsg, (r.budget.MaxBytes-128)/bytesPerElem)
+	if len(elems) > 0 && limit < 1 {
+		return fmt.Errorf("%s: element exceeds batch byte budget", ErrCodeInvalidPlan)
+	}
+	for i := 0; i < len(elems); i += limit {
+		end := min(i+limit, len(elems))
+		chunk := elems[i:end]
+		approx := 128 + len(chunk)*bytesPerElem
+		if err := r.ensureRoom(1, approx); err != nil {
+			return err
+		}
+		if err := write(s, chunk); err != nil {
+			return err
+		}
+		r.addOp(approx)
+	}
+	return nil
+}
+
+func (r *batchRunner) execRawMsgs(msgs []netlink.Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	if err := r.flush(); err != nil {
+		return err
+	}
+	for i := 0; i < len(msgs); {
+		end := i
+		bytesSum := 0
+		for end < len(msgs) && (end-i) < r.budget.MaxMsgs {
+			mLen := 32 + len(msgs[end].Data)
+			if mLen > r.budget.MaxBytes {
+				return fmt.Errorf("%s: raw message exceeds batch byte budget", ErrCodeInvalidPlan)
+			}
+			if bytesSum+mLen > r.budget.MaxBytes {
+				break
+			}
+			bytesSum += mLen
+			end++
+		}
+		if err := rawExecBatch(r.nl, msgs[i:end]); err != nil {
+			return err
+		}
+		r.stats.Batches++
+		r.stats.Ops += (end - i)
+		i = end
+	}
+	return nil
+}
+
+func applyFamilyDiff(conn *nftables.Conn, nl *netlink.Conn, live *LiveFamilyState, diff *FamilyDiff, budget BatchBudget) (ApplyStats, error) {
+	if diff.IsEmpty() {
+		return ApplyStats{NoOp: true}, nil
+	}
+	r := newBatchRunner(conn, nl, budget)
+	if err := r.initializeFamily(live, diff); err != nil {
+		return r.stats, err
+	}
+	if err := r.createObjects(live, diff); err != nil {
+		return r.stats, err
+	}
+	if err := r.prepareMappings(live, diff); err != nil {
+		return r.stats, err
+	}
+	if err := r.publish(live.Sets, diff); err != nil {
+		return r.stats, err
+	}
+	err := r.collect(live, diff)
+	if err != nil && isEBUSY(err) {
+		err = fmt.Errorf("%s: %w", ErrCodeCleanupPending, err)
+	}
+	return r.stats, err
+}
+
+func (r *batchRunner) deleteChain(ch *nftables.Chain) error {
+	if ch == nil {
+		return nil
+	}
+	if err := r.ensureRoom(2, 256); err != nil {
+		return err
+	}
+	r.conn.FlushChain(ch)
+	r.addOp(128)
+	r.conn.DelChain(ch)
+	r.addOp(128)
+	return nil
+}
+
+func (r *batchRunner) initializeFamily(live *LiveFamilyState, diff *FamilyDiff) error {
+	conn, nftFam := r.conn, live.NftFamily
+	if live.Table == nil {
+		live.Table = conn.AddTable(&nftables.Table{Family: nftFam, Name: live.TableName})
+		r.addOp(128)
+		if err := r.flush(); err != nil {
+			return err
+		}
+	}
+
+	if diff.UpgradeFromV1 {
+		for _, ch := range live.BaseChains {
+			if err := r.ensureRoom(1, 128); err != nil {
+				return err
+			}
+			conn.FlushChain(ch)
+			r.addOp(128)
+		}
+		if err := r.flush(); err != nil {
+			return err
+		}
+		for sName, s := range live.Sets {
+			if strings.HasPrefix(sName, "vmap_") || strings.HasPrefix(sName, "peers_") {
+				if err := r.ensureRoom(1, 128); err != nil {
+					return err
+				}
+				conn.DelSet(s)
+				r.addOp(128)
+			}
+		}
+		for tcName, ch := range live.TargetChains {
+			if err := r.deleteChain(ch); err != nil {
+				return err
+			}
+			delete(live.TargetChains, tcName)
+		}
+		// Old v1 tgt_* chains weren't prefixed t_, check all non-base chains via ListChainsOfTableFamily
+		chains, err := conn.ListChainsOfTableFamily(nftFam)
+		if err != nil {
+			return err
+		}
+		for _, ch := range chains {
+			if ch.Table != nil && ch.Table.Name == live.TableName && strings.HasPrefix(ch.Name, "tgt_") {
+				if err := r.deleteChain(ch); err != nil {
+					return err
+				}
+			}
+		}
+		if err := r.flush(); err != nil {
+			return err
+		}
+	}
+	if diff.BootstrapV2 {
+		return bootstrapV2Family(r, conn, r.nl, live.Table, live.Family, nftFam, live.Sets, live.BaseChains, diff.UpgradeFromV1)
+	}
+	return nil
+}
+
+func (r *batchRunner) createObjects(live *LiveFamilyState, diff *FamilyDiff) error {
+	conn, tbl := r.conn, live.Table
+	for _, cName := range diff.CreateCounters {
+		if err := r.ensureRoom(1, 128); err != nil {
+			return err
+		}
+		conn.AddObject(&nftables.CounterObj{Table: tbl, Name: cName})
+		r.addOp(128)
+	}
+	for _, tok := range diff.CreateMarkChains {
+		if err := r.ensureRoom(2, 320); err != nil {
+			return err
+		}
+		ch := conn.AddChain(&nftables.Chain{Table: tbl, Name: fmt.Sprintf("m_%d", tok)})
+		r.addOp(128)
+		conn.AddRule(&nftables.Rule{
+			Table: tbl,
+			Chain: ch,
+			Exprs: []expr.Any{
+				&expr.Ct{Key: expr.CtKeyMARK, Register: 1},
+				&expr.Bitwise{
+					SourceRegister: 1,
+					DestRegister:   1,
+					Len:            4,
+					Mask:           binaryutil.NativeEndian.PutUint32(^DefaultMarkMask),
+					Xor:            binaryutil.NativeEndian.PutUint32(EncodeMarkValue(tok)),
+				},
+				&expr.Ct{Key: expr.CtKeyMARK, SourceRegister: true, Register: 1},
+			},
+		})
+		r.addOp(192)
+	}
+	if err := r.flush(); err != nil {
+		return err
+	}
+
+	for _, pool := range diff.CreatePools {
+		var tElems []nftables.SetElement
+		for idx, t := range pool.Targets {
+			tcName := strings.Replace(pool.Chain, "p_", "t_", 1) + fmt.Sprintf("_%d", idx)
+			if err := r.ensureRoom(2, 384); err != nil {
+				return err
+			}
+			tc := conn.AddChain(&nftables.Chain{Table: tbl, Name: tcName})
+			r.addOp(128)
+			conn.AddRule(&nftables.Rule{
+				Table: tbl,
+				Chain: tc,
+				Exprs: buildSingleDNATExprs(live.Family, t),
+			})
+			r.addOp(256)
+			tElems = append(tElems, nftables.SetElement{
+				Key:         binaryutil.NativeEndian.PutUint32(uint32(idx)),
+				VerdictData: &expr.Verdict{Kind: expr.VerdictJump, Chain: tcName},
+			})
+		}
+		if err := r.flush(); err != nil {
+			return err
+		}
+
+		vm := &nftables.Set{
+			Table:    tbl,
+			Name:     pool.MapName,
+			IsMap:    true,
+			KeyType:  nftables.TypeInteger,
+			DataType: nftables.TypeVerdict,
+		}
+		if err := r.ensureRoom(1, 256); err != nil {
+			return err
+		}
+		if err := conn.AddSet(vm, nil); err != nil {
+			return err
+		}
+		r.addOp(256)
+		if err := r.addSetElems(vm, tElems); err != nil {
+			return err
+		}
+		if err := r.flush(); err != nil {
+			return err
+		}
+
+		ngMode := uint32(unix.NFT_NG_INCREMENTAL)
+		if pool.Strategy == "rand" {
+			ngMode = uint32(unix.NFT_NG_RANDOM)
+		}
+		if err := r.ensureRoom(2, 384); err != nil {
+			return err
+		}
+		pc := conn.AddChain(&nftables.Chain{Table: tbl, Name: pool.Chain})
+		r.addOp(128)
+		conn.AddRule(&nftables.Rule{
+			Table: tbl,
+			Chain: pc,
+			Exprs: []expr.Any{
+				&expr.Numgen{Register: 1, Modulus: uint32(len(pool.Targets)), Type: ngMode},
+				&expr.Lookup{SourceRegister: 1, DestRegister: 0, IsDestRegSet: true, SetName: vm.Name, SetID: vm.ID},
+			},
+		})
+		r.addOp(256)
+		if err := r.flush(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *batchRunner) prepareMappings(live *LiveFamilyState, diff *FamilyDiff) error {
+	sets := live.Sets
+	if len(diff.AcctAdd) > 0 {
+		msgs, err := buildRawObjMapElemMsgs(live.NftFamily, live.Table.Name, mapAcct, true, diff.AcctAdd, r.budget.MaxElemsPerMsg)
+		if err != nil {
+			return err
+		}
+		if err := r.execRawMsgs(msgs); err != nil {
+			return err
+		}
+	}
+	if err := r.addSetElems(sets[setPeerEnforced], keysToSetElems(diff.PeerEnforcedAdd)); err != nil {
+		return err
+	}
+	if err := r.addSetElems(sets[setPeerAllow], keysToSetElems(diff.PeerAllowAdd)); err != nil {
+		return err
+	}
+	if err := r.addSetElems(sets[mapSNATIP], kvToSetElems(diff.SNATIPAdd)); err != nil {
+		return err
+	}
+	if err := r.addSetElems(sets[setMasq], keysToSetElems(diff.MasqAdd)); err != nil {
+		return err
+	}
+	for _, sw := range diff.SNATSwaps {
+		key := encodeMarkBytes(sw.Token)
+		if err := r.swap(
+			removeKey(sets[mapSNATIP], key, sw.DelSNATIP),
+			removeKey(sets[setMasq], key, sw.DelMasq),
+			addKey(sets[mapSNATIP], key, sw.AddSNATIP, len(sw.AddSNATIP) > 0),
+			addKey(sets[setMasq], key, nil, sw.AddMasq),
+		); err != nil {
+			return err
+		}
+	}
+	if err := r.addSetElems(sets[mapDNATIP], kvToSetElems(diff.DNATIPAdd)); err != nil {
+		return err
+	}
+	if err := r.addSetElems(sets[mapDNATPort], kvToSetElems(diff.DNATPortAdd)); err != nil {
+		return err
+	}
+	if err := r.addSetElems(sets[mapPoolVmap], verdictKVToSetElems(diff.PoolVmapAdd)); err != nil {
+		return err
+	}
+	for _, sw := range diff.DNATSwaps {
+		key := encodeMarkBytes(sw.Token)
+		pool := setEdit{set: sets[mapPoolVmap]}
+		if sw.AddPoolVmap != "" {
+			pool.add = []nftables.SetElement{{
+				Key:         key,
+				VerdictData: &expr.Verdict{Kind: expr.VerdictJump, Chain: sw.AddPoolVmap},
+			}}
+		}
+		if err := r.swap(
+			removeKey(sets[mapDNATIP], key, sw.DelDNATIP),
+			removeKey(sets[mapDNATPort], key, sw.DelDNATPort),
+			removeKey(sets[mapPoolVmap], key, sw.DelPoolVmap),
+			addKey(sets[mapDNATIP], key, sw.AddDNATIP, len(sw.AddDNATIP) > 0),
+			addKey(sets[mapDNATPort], key, sw.AddDNATPort, len(sw.AddDNATPort) > 0),
+			pool,
+		); err != nil {
+			return err
+		}
+	}
+	leases := make([]nftables.SetElement, 0, len(diff.LeaseAdd))
+	for _, la := range diff.LeaseAdd {
+		leases = append(leases, nftables.SetElement{
+			Key:     encodeMarkBytes(la.Token),
+			Timeout: time.Duration(la.Seconds) * time.Second,
+		})
+	}
+	if err := r.updateLeases(sets[setLease], keysToSetElems(diff.LeaseDel), leases); err != nil {
+		return err
+	}
+	if err := r.delSetElems(sets[setDrop], keysToSetElems(diff.DropDel)); err != nil {
+		return err
+	}
+	if err := r.addSetElems(sets[setDrop], keysToSetElems(diff.DropAdd)); err != nil {
+		return err
+	}
+	if err := r.addSetElems(sets[setManagedIP], keysToSetElems(diff.ManagedIPAdd)); err != nil {
+		return err
+	}
+	if err := r.addSetElems(sets[setManagedAny], keysToSetElems(diff.ManagedAnyAdd)); err != nil {
+		return err
+	}
+	return r.flush()
+}
+
+type setEdit struct {
+	set      *nftables.Set
+	del, add []nftables.SetElement
+}
+
+func removeKey(s *nftables.Set, key []byte, enabled bool) setEdit {
+	e := setEdit{set: s}
+	if enabled {
+		e.del = []nftables.SetElement{{Key: key}}
+	}
+	return e
+}
+
+func addKey(s *nftables.Set, key, value []byte, enabled bool) setEdit {
+	e := setEdit{set: s}
+	if enabled {
+		e.add = []nftables.SetElement{{Key: key, Val: value}}
+	}
+	return e
+}
+
+// Reserve the whole group before queuing any messages. A single owner/port
+// must never publish TCP and UDP in separate commits.
+func (r *batchRunner) queueGroup(bytesPerMsg int, edits ...setEdit) error {
+	n := 0
+	for _, e := range edits {
+		if len(e.del) > 0 {
+			n++
+		}
+		if len(e.add) > 0 {
+			n++
+		}
+	}
+	if err := r.ensureRoom(n, n*bytesPerMsg); err != nil {
+		return err
+	}
+	for _, e := range edits {
+		if len(e.del) > 0 {
+			if err := r.conn.SetDeleteElements(e.set, e.del); err != nil {
+				return err
+			}
+			r.addOp(bytesPerMsg)
+		}
+		if len(e.add) > 0 {
+			if err := r.conn.SetAddElements(e.set, e.add); err != nil {
+				return err
+			}
+			r.addOp(bytesPerMsg)
+		}
+	}
+	return nil
+}
+
+func (r *batchRunner) swap(edits ...setEdit) error {
+	if err := r.flush(); err != nil {
+		return err
+	}
+	if err := r.queueGroup(128, edits...); err != nil {
+		return err
+	}
+	return r.flush()
+}
+
+func (r *batchRunner) publish(sets map[string]*nftables.Set, diff *FamilyDiff) error {
+	for _, pg := range diff.PublishGroups {
+		if err := r.queueGroup(256,
+			setEdit{sets[mapIngressIP], keysToSetElems(pg.IngressIPDel), kvToSetElems(pg.IngressIPAdd)},
+			setEdit{sets[mapIngressAny], keysToSetElems(pg.IngressAnyDel), kvToSetElems(pg.IngressAnyAdd)},
+			setEdit{sets[mapMarkIP], keysToSetElems(pg.MarkIPDel), verdictKVToSetElems(pg.MarkIPAdd)},
+			setEdit{sets[mapMarkAny], keysToSetElems(pg.MarkAnyDel), verdictKVToSetElems(pg.MarkAnyAdd)},
+		); err != nil {
+			return err
+		}
+	}
+	return r.flush()
+}
+
+func (r *batchRunner) collect(live *LiveFamilyState, diff *FamilyDiff) error {
+	sets := live.Sets
+	if err := r.delSetElems(sets[setManagedIP], keysToSetElems(diff.ManagedIPDel)); err != nil {
+		return err
+	}
+	if err := r.delSetElems(sets[setManagedAny], keysToSetElems(diff.ManagedAnyDel)); err != nil {
+		return err
+	}
+	if err := r.delSetElems(sets[setPeerEnforced], keysToSetElems(diff.PeerEnforcedDel)); err != nil {
+		return err
+	}
+	if err := r.delSetElems(sets[setPeerAllow], keysToSetElems(diff.PeerAllowDel)); err != nil {
+		return err
+	}
+	if err := r.delSetElems(sets[mapSNATIP], keysToSetElems(diff.SNATIPDel)); err != nil {
+		return err
+	}
+	if err := r.delSetElems(sets[setMasq], keysToSetElems(diff.MasqDel)); err != nil {
+		return err
+	}
+	if err := r.delSetElems(sets[mapDNATIP], keysToSetElems(diff.DNATIPDel)); err != nil {
+		return err
+	}
+	if err := r.delSetElems(sets[mapDNATPort], keysToSetElems(diff.DNATPortDel)); err != nil {
+		return err
+	}
+	if err := r.delSetElems(sets[mapPoolVmap], keysToSetElems(diff.PoolVmapDel)); err != nil {
+		return err
+	}
+	if err := r.flush(); err != nil {
+		return err
+	}
+	if len(diff.AcctDel) > 0 {
+		msgs, err := buildRawObjMapElemMsgs(live.NftFamily, live.Table.Name, mapAcct, false, diff.AcctDel, r.budget.MaxElemsPerMsg)
+		if err != nil {
+			return err
+		}
+		if err := r.execRawMsgs(msgs); err != nil {
+			return err
+		}
+	}
+	for _, name := range diff.DeletePoolChains {
+		if err := r.deleteChain(live.PoolChains[name]); err != nil {
+			return err
+		}
+	}
+	for _, tok := range diff.DeleteMarkChains {
+		if err := r.deleteChain(live.MarkChains[tok]); err != nil {
+			return err
+		}
+	}
+	if err := r.flush(); err != nil {
+		return err
+	}
+
+	for _, vmName := range diff.DeletePoolMaps {
+		if s := live.PoolMaps[vmName]; s != nil {
+			if err := r.ensureRoom(1, 128); err != nil {
+				return err
+			}
+			r.conn.DelSet(s)
+			r.addOp(128)
+		}
+	}
+	for _, name := range diff.DeleteTargetChains {
+		if err := r.deleteChain(live.TargetChains[name]); err != nil {
+			return err
+		}
+	}
+	for _, cName := range diff.DeleteCounters {
+		if co := live.Counters[cName]; co != nil {
+			if err := r.ensureRoom(1, 128); err != nil {
+				return err
+			}
+			r.conn.DeleteObject(co)
+			r.addOp(128)
+		}
+	}
+	return r.flush()
+}
+
+func bootstrapV2Family(
+	r *batchRunner,
+	conn *nftables.Conn,
+	nl *netlink.Conn,
+	tbl *nftables.Table,
+	family int,
+	nftFam nftables.TableFamily,
+	sets map[string]*nftables.Set,
+	baseChains map[string]*nftables.Chain,
+	forceRebuild bool,
+) error {
+	ipType := nftables.TypeIPAddr
+	if family == 6 {
+		ipType = nftables.TypeIP6Addr
+	}
+	keyIPProtoPort, _ := nftables.ConcatSetType(ipType, nftables.TypeInetProto, nftables.TypeInetService)
+	keyProtoPort, _ := nftables.ConcatSetType(nftables.TypeInetProto, nftables.TypeInetService)
+	keyMarkIP, _ := nftables.ConcatSetType(nftables.TypeMark, ipType)
+	keyMarkDir, _ := nftables.ConcatSetType(nftables.TypeMark, nftables.TypeCTDir)
+
+	setSpecs := []*nftables.Set{
+		{Table: tbl, Name: v2MetaSetName, KeyType: nftables.TypeInteger},
+		{Table: tbl, Name: setManagedIP, Concatenation: true, KeyType: keyIPProtoPort},
+		{Table: tbl, Name: setManagedAny, Concatenation: true, KeyType: keyProtoPort},
+		{Table: tbl, Name: mapIngressIP, IsMap: true, Concatenation: true, KeyType: keyIPProtoPort, DataType: nftables.TypeMark},
+		{Table: tbl, Name: mapIngressAny, IsMap: true, Concatenation: true, KeyType: keyProtoPort, DataType: nftables.TypeMark},
+		{Table: tbl, Name: mapMarkIP, IsMap: true, Concatenation: true, KeyType: keyIPProtoPort, DataType: nftables.TypeVerdict},
+		{Table: tbl, Name: mapMarkAny, IsMap: true, Concatenation: true, KeyType: keyProtoPort, DataType: nftables.TypeVerdict},
+		{Table: tbl, Name: mapDNATIP, IsMap: true, KeyType: nftables.TypeMark, DataType: ipType},
+		{Table: tbl, Name: mapDNATPort, IsMap: true, KeyType: nftables.TypeMark, DataType: nftables.TypeInetService},
+		{Table: tbl, Name: mapPoolVmap, IsMap: true, KeyType: nftables.TypeMark, DataType: nftables.TypeVerdict},
+		{Table: tbl, Name: mapSNATIP, IsMap: true, KeyType: nftables.TypeMark, DataType: ipType},
+		{Table: tbl, Name: setMasq, KeyType: nftables.TypeMark},
+		{Table: tbl, Name: setPeerEnforced, KeyType: nftables.TypeMark},
+		{Table: tbl, Name: setPeerAllow, Concatenation: true, KeyType: keyMarkIP},
+		{Table: tbl, Name: setLease, KeyType: nftables.TypeMark, HasTimeout: true},
+		{Table: tbl, Name: setDrop, KeyType: nftables.TypeMark},
+	}
+
+	metaWasMissing := sets[v2MetaSetName] == nil
+	for _, spec := range setSpecs {
+		if sets[spec.Name] != nil {
+			continue
+		}
+		if err := r.ensureRoom(1, 256); err != nil {
+			return err
+		}
+		if err := conn.AddSet(spec, nil); err != nil {
+			return err
+		}
+		sets[spec.Name] = spec
+		r.addOp(256)
+	}
+	if err := r.flush(); err != nil {
+		return err
+	}
+
+	var acctID uint32
+	if sets[mapAcct] == nil {
+		msg, id, err := buildRawAddObjMapMsg(nftFam, tbl.Name, mapAcct, keyMarkDir, true, unix.NFT_OBJECT_COUNTER, 0)
+		if err != nil {
+			return err
+		}
+		if err := r.execRawMsgs([]netlink.Message{msg}); err != nil {
+			return err
+		}
+		acctID = id
+		sets[mapAcct] = &nftables.Set{Table: tbl, Name: mapAcct, ID: acctID}
+	} else {
+		acctID = sets[mapAcct].ID
+	}
+
+	if metaWasMissing || forceRebuild {
+		if err := r.addSetElems(sets[v2MetaSetName], []nftables.SetElement{{Key: binaryutil.BigEndian.PutUint32(v2TemplateVersion)}}); err != nil {
+			return err
+		}
+	}
+
+	policyAccept := nftables.ChainPolicyAccept
+	hookDefs := []struct {
+		name  string
+		hook  *nftables.ChainHook
+		prio  *nftables.ChainPriority
+		ctype nftables.ChainType
+	}{
+		{"pre_filter", nftables.ChainHookPrerouting, nftables.ChainPriorityRef(-110), nftables.ChainTypeFilter},
+		{"pre_nat", nftables.ChainHookPrerouting, nftables.ChainPriorityNATDest, nftables.ChainTypeNAT},
+		{"input_guard", nftables.ChainHookInput, nftables.ChainPriorityRef(-10), nftables.ChainTypeFilter},
+		{"fwd_filter", nftables.ChainHookForward, nftables.ChainPriorityRef(-10), nftables.ChainTypeFilter},
+		{"post_nat", nftables.ChainHookPostrouting, nftables.ChainPriorityNATSource, nftables.ChainTypeNAT},
+		{"post_acct", nftables.ChainHookPostrouting, nftables.ChainPriorityRef(110), nftables.ChainTypeFilter},
+	}
+
+	for _, hd := range hookDefs {
+		ch := baseChains[hd.name]
+		needInstall := ch == nil || forceRebuild
+		if ch != nil && !needInstall {
+			if rules, rErr := conn.GetRules(tbl, ch); rErr != nil || len(rules) == 0 {
+				needInstall = true
+			}
+		}
+		if ch == nil {
+			if err := r.ensureRoom(1, 128); err != nil {
+				return err
+			}
+			ch = conn.AddChain(&nftables.Chain{
+				Table: tbl, Name: hd.name, Hooknum: hd.hook, Priority: hd.prio, Type: hd.ctype, Policy: &policyAccept,
+			})
+			baseChains[hd.name] = ch
+			r.addOp(128)
+			if err := r.flush(); err != nil {
+				return err
+			}
+		} else if needInstall {
+			if err := r.ensureRoom(1, 128); err != nil {
+				return err
+			}
+			conn.FlushChain(ch)
+			r.addOp(128)
+			if err := r.flush(); err != nil {
+				return err
+			}
+		}
+		if !needInstall {
+			continue
+		}
+
+		if hd.name == "post_acct" {
+			ruleMsg, err := buildRawObjRefMapRuleMsg(nftFam, tbl.Name, "post_acct", DefaultMarkMask, mapAcct, acctID)
+			if err != nil {
+				return err
+			}
+			if err := r.execRawMsgs([]netlink.Message{ruleMsg}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		rules := buildBaseChainRules(family, hd.name, sets)
+		for _, exprs := range rules {
+			if err := r.ensureRoom(1, 512); err != nil {
+				return err
+			}
+			conn.AddRule(&nftables.Rule{Table: tbl, Chain: ch, Exprs: exprs})
+			r.addOp(512)
+		}
+		if err := r.flush(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func buildBaseChainRules(family int, chainName string, sets map[string]*nftables.Set) [][]expr.Any {
+	dropSet := sets[setDrop]
+	leaseSet := sets[setLease]
+	peerEnf := sets[setPeerEnforced]
+	peerAllow := sets[setPeerAllow]
+	managedIP := sets[setManagedIP]
+	managedAny := sets[setManagedAny]
+	ingressIP := sets[mapIngressIP]
+	ingressAny := sets[mapIngressAny]
+	markIP := sets[mapMarkIP]
+	markAny := sets[mapMarkAny]
+	dnatIP := sets[mapDNATIP]
+	dnatPort := sets[mapDNATPort]
+	poolVmap := sets[mapPoolVmap]
+	snatIP := sets[mapSNATIP]
+	masqSet := sets[setMasq]
+
+	switch chainName {
+	case "pre_filter":
+		notInIngressIP := append(loadIPProtoPortExprs(family),
+			&expr.Lookup{SourceRegister: 1, SetName: ingressIP.Name, SetID: ingressIP.ID, Invert: true},
+		)
+		ipIngressLookup := append(append(matchLocalNewExprs(), loadIPProtoPortExprs(family)...),
+			&expr.Lookup{SourceRegister: 1, DestRegister: 1, IsDestRegSet: true, SetName: ingressIP.Name, SetID: ingressIP.ID},
+		)
+		anyIngressLookup := append(append(append(matchLocalNewExprs(), notInIngressIP...), loadProtoPortExprs()...),
+			&expr.Lookup{SourceRegister: 1, DestRegister: 1, IsDestRegSet: true, SetName: ingressAny.Name, SetID: ingressAny.ID},
+		)
+		return [][]expr.Any{
+			// 1. Fenced/paused established flows in both directions
+			append(markMaskExprs(),
+				&expr.Lookup{SourceRegister: 1, SetName: dropSet.Name, SetID: dropSet.ID},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			// 2. Peer-enforced established original-direction flows
+			append(append([]expr.Any{
+				&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
+			}, markMaskExprs()...),
+				&expr.Lookup{SourceRegister: 1, SetName: peerEnf.Name, SetID: peerEnf.ID},
+				loadSrcAddrIntoReg9Expr(family),
+				&expr.Lookup{SourceRegister: 1, SetName: peerAllow.Name, SetID: peerAllow.ID, Invert: true},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			// 3. New flow hitting explicit-IP ingress -> drop if in drop_set
+			append(append([]expr.Any(nil), ipIngressLookup...),
+				&expr.Lookup{SourceRegister: 1, SetName: dropSet.Name, SetID: dropSet.ID},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			// 4. New flow hitting explicit-IP ingress -> drop if not in lease_set
+			append(append([]expr.Any(nil), ipIngressLookup...),
+				&expr.Lookup{SourceRegister: 1, SetName: leaseSet.Name, SetID: leaseSet.ID, Invert: true},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			// 5. New flow hitting explicit-IP ingress -> drop if peer enforced & src not allowed
+			append(append([]expr.Any(nil), ipIngressLookup...),
+				&expr.Lookup{SourceRegister: 1, SetName: peerEnf.Name, SetID: peerEnf.ID},
+				loadSrcAddrIntoReg9Expr(family),
+				&expr.Lookup{SourceRegister: 1, SetName: peerAllow.Name, SetID: peerAllow.ID, Invert: true},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			// 6a. New flow hitting wildcard ingress (not explicit-IP) -> drop if in drop_set
+			append(append([]expr.Any(nil), anyIngressLookup...),
+				&expr.Lookup{SourceRegister: 1, SetName: dropSet.Name, SetID: dropSet.ID},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			// 6b. New flow hitting wildcard ingress -> drop if not in lease_set
+			append(append([]expr.Any(nil), anyIngressLookup...),
+				&expr.Lookup{SourceRegister: 1, SetName: leaseSet.Name, SetID: leaseSet.ID, Invert: true},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			// 6c. New flow hitting wildcard ingress -> drop if peer enforced & src not allowed
+			append(append([]expr.Any(nil), anyIngressLookup...),
+				&expr.Lookup{SourceRegister: 1, SetName: peerEnf.Name, SetID: peerEnf.ID},
+				loadSrcAddrIntoReg9Expr(family),
+				&expr.Lookup{SourceRegister: 1, SetName: peerAllow.Name, SetID: peerAllow.ID, Invert: true},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			// 7. New flow hitting paused/prepared/draining-only explicit-IP managed port
+			append(append(matchLocalNewExprs(), loadIPProtoPortExprs(family)...),
+				&expr.Lookup{SourceRegister: 1, SetName: managedIP.Name, SetID: managedIP.ID},
+				&expr.Lookup{SourceRegister: 1, SetName: ingressIP.Name, SetID: ingressIP.ID, Invert: true},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			// 8. New flow hitting paused/prepared/draining-only wildcard managed port
+			append(append(append(matchLocalNewExprs(), notInIngressIP...), loadProtoPortExprs()...),
+				&expr.Lookup{SourceRegister: 1, SetName: managedAny.Name, SetID: managedAny.ID},
+				&expr.Lookup{SourceRegister: 1, SetName: ingressAny.Name, SetID: ingressAny.ID, Invert: true},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+		}
+
+	case "pre_nat":
+		nfFam := uint32(unix.NFPROTO_IPV4)
+		if family == 6 {
+			nfFam = unix.NFPROTO_IPV6
+		}
+		dnatProtoRule := func(l4 byte) []expr.Any {
+			return append([]expr.Any{
+				&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{l4}},
+			}, append(markMaskExprs(),
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
+				&expr.Lookup{SourceRegister: 1, DestRegister: 2, IsDestRegSet: true, SetName: dnatPort.Name, SetID: dnatPort.ID},
+				&expr.Lookup{SourceRegister: 1, DestRegister: 1, IsDestRegSet: true, SetName: dnatIP.Name, SetID: dnatIP.ID},
+				&expr.NAT{Type: expr.NATTypeDestNAT, Family: nfFam, RegAddrMin: 1, RegProtoMin: 2},
+			)...)
+		}
+		return [][]expr.Any{
+			append(append(matchLocalNewExprs(), loadIPProtoPortExprs(family)...),
+				&expr.Lookup{SourceRegister: 1, DestRegister: 0, IsDestRegSet: true, SetName: markIP.Name, SetID: markIP.ID},
+			),
+			append(append(matchLocalNewExprs(), loadProtoPortExprs()...),
+				&expr.Lookup{SourceRegister: 1, DestRegister: 0, IsDestRegSet: true, SetName: markAny.Name, SetID: markAny.ID},
+			),
+			dnatProtoRule(byte(unix.IPPROTO_TCP)),
+			dnatProtoRule(byte(unix.IPPROTO_UDP)),
+			append(markMaskExprs(),
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
+				&expr.Lookup{SourceRegister: 1, DestRegister: 0, IsDestRegSet: true, SetName: poolVmap.Name, SetID: poolVmap.ID},
+			),
+		}
+
+	case "input_guard":
+		return [][]expr.Any{
+			append(markMaskExprs(),
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			append(append([]expr.Any{
+				&expr.Meta{Key: expr.MetaKeyIIFTYPE, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint16(unix.ARPHRD_LOOPBACK)},
+				&expr.Fib{Register: 1, ResultADDRTYPE: true, FlagDADDR: true},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL)},
+			}, loadIPProtoPortExprs(family)...),
+				&expr.Lookup{SourceRegister: 1, SetName: managedIP.Name, SetID: managedIP.ID},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			append(append([]expr.Any{
+				&expr.Meta{Key: expr.MetaKeyIIFTYPE, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint16(unix.ARPHRD_LOOPBACK)},
+				&expr.Fib{Register: 1, ResultADDRTYPE: true, FlagDADDR: true},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL)},
+			}, loadProtoPortExprs()...),
+				&expr.Lookup{SourceRegister: 1, SetName: managedAny.Name, SetID: managedAny.ID},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+		}
+
+	case "fwd_filter":
+		return [][]expr.Any{
+			append(markMaskExprs(),
+				&expr.Lookup{SourceRegister: 1, SetName: dropSet.Name, SetID: dropSet.ID},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			append(markMaskExprs(),
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
+				&expr.Lookup{SourceRegister: 1, SetName: leaseSet.Name, SetID: leaseSet.ID, Invert: true},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+			append(append([]expr.Any{
+				&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
+			}, markMaskExprs()...),
+				&expr.Lookup{SourceRegister: 1, SetName: peerEnf.Name, SetID: peerEnf.ID},
+				loadSrcAddrIntoReg9Expr(family),
+				&expr.Lookup{SourceRegister: 1, SetName: peerAllow.Name, SetID: peerAllow.ID, Invert: true},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
+		}
+
+	case "post_nat":
+		nfFam := uint32(unix.NFPROTO_IPV4)
+		if family == 6 {
+			nfFam = unix.NFPROTO_IPV6
+		}
+		return [][]expr.Any{
+			append(markMaskExprs(),
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
+				&expr.Lookup{SourceRegister: 1, DestRegister: 1, IsDestRegSet: true, SetName: snatIP.Name, SetID: snatIP.ID},
+				&expr.NAT{Type: expr.NATTypeSourceNAT, Family: nfFam, RegAddrMin: 1},
+			),
+			append(markMaskExprs(),
+				&expr.Lookup{SourceRegister: 1, SetName: masqSet.Name, SetID: masqSet.ID},
+				&expr.Masq{},
+			),
+		}
+	}
+	return nil
+}
+
+func keysToSetElems(keys [][]byte) []nftables.SetElement {
+	out := make([]nftables.SetElement, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, nftables.SetElement{Key: k})
+	}
+	return out
+}
+
+func kvToSetElems(kvs []SetElemKV) []nftables.SetElement {
+	out := make([]nftables.SetElement, 0, len(kvs))
+	for _, kv := range kvs {
+		out = append(out, nftables.SetElement{Key: kv.Key, Val: kv.Val})
+	}
+	return out
+}
+
+func verdictKVToSetElems(kvs []VerdictElemKV) []nftables.SetElement {
+	out := make([]nftables.SetElement, 0, len(kvs))
+	for _, kv := range kvs {
+		out = append(out, nftables.SetElement{
+			Key:         kv.Key,
+			VerdictData: &expr.Verdict{Kind: expr.VerdictJump, Chain: kv.Chain},
+		})
+	}
+	return out
+}

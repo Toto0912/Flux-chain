@@ -21,8 +21,22 @@ import {
   getNodeList, 
   updateNode, 
   deleteNode,
-  getNodeInstallCommands
+  getNodeInstallCommands,
+  verifyNodeNft,
+  getNodeNftImpact
 } from "@/api";
+
+interface NftLiveCapability {
+  state: string;
+  fresh: boolean;
+  activeVerified: boolean;
+  ipv4Ready: boolean;
+  ipv6Ready: boolean;
+  numgenInc?: boolean;
+  numgenRandom?: boolean;
+  flowtableRisk?: boolean;
+  reasons?: string[];
+}
 
 interface Node {
   id: number;
@@ -35,6 +49,10 @@ interface Node {
   http?: number; // 0 关 1 开
   tls?: number;  // 0 关 1 开
   socks?: number; // 0 关 1 开
+  nftEnabled?: boolean;
+  nftAdminState?: string;
+  nftLiveCapability?: NftLiveCapability;
+  nftActiveCount?: number;
   status: number; // 1: 在线, 0: 离线
   connectionStatus: 'online' | 'offline';
   systemInfo?: {
@@ -61,6 +79,7 @@ interface NodeForm {
   http: number; // 0 关 1 开
   tls: number;  // 0 关 1 开
   socks: number; // 0 关 1 开
+  nftEnabled: boolean;
 }
 
 export default function NodePage() {
@@ -75,6 +94,22 @@ export default function NodePage() {
   const [nodeToDelete, setNodeToDelete] = useState<Node | null>(null);
   const [protocolDisabled, setProtocolDisabled] = useState(false);
   const [protocolDisabledReason, setProtocolDisabledReason] = useState('');
+  const [editingNode, setEditingNode] = useState<Node | null>(null);
+  const [verifyingNft, setVerifyingNft] = useState(false);
+  const [nftImpact, setNftImpact] = useState<{ chainCount: number; forwardCount: number; pausedForwardCount: number } | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const editorVersion = useRef(0);
+  const resetNftRequests = () => {
+    editorVersion.current++;
+    setVerifyingNft(false);
+    setPreviewing(false);
+    setNftImpact(null);
+    setSubmitLoading(false);
+  };
+  const closeEditor = () => {
+    resetNftRequests();
+    setDialogVisible(false);
+  };
   const [form, setForm] = useState<NodeForm>({
     id: null,
     name: '',
@@ -84,7 +119,8 @@ export default function NodePage() {
     portEnd: 65535,
     http: 0,
     tls: 0,
-    socks: 0
+    socks: 0,
+    nftEnabled: false
   });
   const [errors, setErrors] = useState<Record<string, string>>({});
   
@@ -422,6 +458,7 @@ export default function NodePage() {
     setDialogTitle('新增节点');
     setIsEdit(false);
     setDialogVisible(true);
+    resetNftRequests();
     resetForm();
     setProtocolDisabled(true);
     setProtocolDisabledReason('节点未在线，等待节点上线后再设置');
@@ -429,6 +466,7 @@ export default function NodePage() {
 
   // 编辑节点
   const handleEdit = (node: Node) => {
+    resetNftRequests();
     setDialogTitle('编辑节点');
     setIsEdit(true);
     setForm({
@@ -440,8 +478,10 @@ export default function NodePage() {
       portEnd: node.portEnd,
       http: typeof node.http === 'number' ? node.http : 1,
       tls: typeof node.tls === 'number' ? node.tls : 1,
-      socks: typeof node.socks === 'number' ? node.socks : 1
+      socks: typeof node.socks === 'number' ? node.socks : 1,
+      nftEnabled: Boolean(node.nftEnabled)
     });
+    setEditingNode(node);
     const offline = node.connectionStatus !== 'online';
     setProtocolDisabled(offline);
     setProtocolDisabledReason(offline ? '节点未在线，等待节点上线后再设置' : '');
@@ -512,7 +552,8 @@ export default function NodePage() {
 
   // 提交表单
   const handleSubmit = async () => {
-    if (!validateForm()) return;
+    if (submitLoading || previewing || !validateForm()) return;
+    const version = editorVersion.current;
     
     setSubmitLoading(true);
     
@@ -542,38 +583,66 @@ export default function NodePage() {
       };
       
       const res = await apiCall(data);
-      if (res.code === 0) {
-        toast.success(isEdit ? '更新成功' : '创建成功');
-        setDialogVisible(false);
-        
-        if (isEdit) {
-          setNodeList(prev => prev.map(n => 
-            n.id === form.id ? {
-              ...n,
-              name: form.name,
-              ip: ipString,
-              serverIp: form.serverIp,
-              portSta: form.portSta,
-              portEnd: form.portEnd,
-              http: form.http,
-              tls: form.tls,
-              socks: form.socks
-            } : n
-          ));
-        } else {
-          loadNodes();
-        }
+      if (version !== editorVersion.current) {
+        void loadNodes();
+        return;
+      }
+      if (res.code === 0 || res.code === 202) {
+        if (res.code === 202) toast(res.msg || '已受理，等待节点确认');
+        else toast.success(isEdit ? '更新成功' : '创建成功');
+        closeEditor();
+        void loadNodes();
       } else {
         toast.error(res.msg || (isEdit ? '更新失败' : '创建失败'));
+        if (editingNode?.nftEnabled && !form.nftEnabled) void loadNodes();
       }
-    } catch (error) {
-      toast.error('网络错误，请重试');
+    } catch {
+      if (version === editorVersion.current) toast.error('网络错误，请重试');
     } finally {
-      setSubmitLoading(false);
+      if (version === editorVersion.current) setSubmitLoading(false);
     }
   };
 
   // 重置表单
+  const handleVerifyNft = async (nodeId: number) => {
+    const version = editorVersion.current;
+    setVerifyingNft(true);
+    try {
+      const res = await verifyNodeNft(nodeId);
+      if (version !== editorVersion.current) return;
+      if (res.code === 0 && res.data) {
+        toast.success('受控环境检测完成');
+        setEditingNode((prev) => (prev?.id === nodeId ? { ...prev, nftLiveCapability: res.data } : prev));
+        loadNodes();
+      } else {
+        toast.error(res.msg || '受控环境检测失败');
+      }
+    } catch {
+      if (version === editorVersion.current) toast.error('网络错误，检测失败');
+    } finally {
+      if (version === editorVersion.current) setVerifyingNft(false);
+    }
+  };
+
+  const handlePreviewNftDisable = async (nodeId: number) => {
+    const version = editorVersion.current;
+    setPreviewing(true);
+    try {
+      const res = await getNodeNftImpact(nodeId);
+      if (version !== editorVersion.current) return;
+      if (res.code === 0 && res.data) {
+        setNftImpact(res.data);
+        setForm(prev => prev.id === nodeId ? { ...prev, nftEnabled: false } : prev);
+      } else {
+        toast.error(res.msg || '未能获取影响范围，请重试');
+      }
+    } catch {
+      if (version === editorVersion.current) toast.error('未能获取影响范围，请重试');
+    } finally {
+      if (version === editorVersion.current) setPreviewing(false);
+    }
+  };
+
   const resetForm = () => {
     setForm({
       id: null,
@@ -584,8 +653,11 @@ export default function NodePage() {
       portEnd: 65535,
       http: 0,
       tls: 0,
-      socks: 0
+      socks: 0,
+      nftEnabled: false
     });
+    setEditingNode(null);
+    setNftImpact(null);
     setErrors({});
   };
 
@@ -646,7 +718,26 @@ export default function NodePage() {
                       <h3 className="font-semibold text-foreground truncate text-sm">{node.name}</h3>
                       <p className="text-xs text-default-500 truncate">{node.serverIp}</p>
                     </div>
-                    <div className="flex items-center gap-1.5 ml-2">
+                    <div className="flex items-center gap-1.5 ml-2 flex-wrap justify-end">
+                      {node.nftEnabled && (
+                        <Chip
+                          color={
+                            node.nftAdminState === 'READY'
+                              ? 'primary'
+                              : node.nftAdminState === 'DRAINING'
+                                ? 'warning'
+                                : node.nftAdminState === 'BLOCKED'
+                                  ? 'danger'
+                                  : 'default'
+                          }
+                          variant="flat"
+                          size="sm"
+                          className="text-xs"
+                        >
+                          nft {node.nftAdminState || 'CHECKING'}
+                          {node.nftActiveCount ? ` · ${node.nftActiveCount}` : ''}
+                        </Chip>
+                      )}
                       <Chip 
                         color={node.connectionStatus === 'online' ? 'success' : 'danger'} 
                         variant="flat" 
@@ -830,7 +921,7 @@ export default function NodePage() {
         {/* 新增/编辑节点对话框 */}
         <Modal 
           isOpen={dialogVisible} 
-          onClose={() => setDialogVisible(false)}
+          onClose={closeEditor}
           size="2xl"
           scrollBehavior="outside"
           backdrop="blur"
@@ -978,6 +1069,71 @@ export default function NodePage() {
                         description="请不要在出口节点执行屏蔽协议，否则可能影响转发；屏蔽协议仅需在入口节点执行。"
                         className="mt-3"
                       />
+
+                {isEdit && (
+                  <div className="mt-3 rounded-lg border border-divider bg-default-50 dark:bg-default-100/40 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-medium text-foreground">允许 nftables 转发</div>
+                        <div className="text-xs text-default-500">
+                          默认关闭。开启后允许被原生 UDP 转发链及普通端口转发（type=1）选用
+                        </div>
+                      </div>
+                      <Switch
+                        size="sm"
+                      isDisabled={previewing || submitLoading}
+                        isSelected={form.nftEnabled}
+                        onValueChange={(v) => {
+                          if (!v && editingNode?.nftEnabled && form.id) {
+                            void handlePreviewNftDisable(form.id);
+                          } else {
+                          setNftImpact(null);
+                            setForm((prev) => ({ ...prev, nftEnabled: v }));
+                          }
+                        }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Chip size="sm" variant="flat" color={editingNode?.nftLiveCapability?.fresh ? 'success' : 'default'}>
+                          环境：{editingNode?.nftLiveCapability?.state || 'UNVERIFIED'}
+                        </Chip>
+                        <Chip size="sm" variant="flat" color={editingNode?.nftLiveCapability?.ipv4Ready ? 'success' : 'default'}>
+                          IPv4 {editingNode?.nftLiveCapability?.ipv4Ready ? '就绪' : '未就绪'}
+                        </Chip>
+                        <Chip size="sm" variant="flat" color={editingNode?.nftLiveCapability?.ipv6Ready ? 'success' : 'default'}>
+                          IPv6 {editingNode?.nftLiveCapability?.ipv6Ready ? '就绪' : '未就绪'}
+                        </Chip>
+                        <Chip size="sm" variant="flat">
+                          运行数量：{editingNode?.nftActiveCount || 0}
+                        </Chip>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="flat"
+                        color="primary"
+                        isLoading={verifyingNft}
+                        isDisabled={editingNode?.connectionStatus !== 'online'}
+                        onPress={() => form.id && void handleVerifyNft(form.id)}
+                      >
+                        受控环境复检
+                      </Button>
+                    </div>
+                    {editingNode?.nftLiveCapability?.reasons && editingNode.nftLiveCapability.reasons.length > 0 && (
+                      <div className="text-xs text-warning-600 dark:text-warning-400">
+                        {editingNode.nftLiveCapability.reasons.join('；')}
+                      </div>
+                    )}
+                    {previewing && <p className="text-xs text-default-500">正在核实受影响的规则…</p>}
+                    {!form.nftEnabled && nftImpact && (nftImpact.chainCount > 0 || nftImpact.forwardCount > 0) && (
+                      <Alert
+                        color="warning"
+                        variant="flat"
+                        description={`该节点仍承载 ${nftImpact.chainCount} 条转发链、${nftImpact.forwardCount} 条普通规则（含 ${nftImpact.pausedForwardCount} 条已暂停），关闭后将逐条迁回 GOST。`}
+                      />
+                    )}
+                  </div>
+                )}
                 
                 <Alert
                         color="primary"
@@ -990,7 +1146,7 @@ export default function NodePage() {
             <ModalFooter>
               <Button
                 variant="flat"
-                onPress={() => setDialogVisible(false)}
+                onPress={closeEditor}
               >
                 取消
               </Button>
@@ -998,6 +1154,7 @@ export default function NodePage() {
                 color="primary"
                 onPress={handleSubmit}
                 isLoading={submitLoading}
+                isDisabled={previewing}
               >
                 {submitLoading ? '提交中...' : '确定'}
               </Button>

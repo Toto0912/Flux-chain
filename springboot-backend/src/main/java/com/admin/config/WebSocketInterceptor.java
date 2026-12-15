@@ -19,6 +19,7 @@ import javax.annotation.Resource;
 import java.net.InetSocketAddress;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 
 
 @Configuration
@@ -63,6 +64,12 @@ public class WebSocketInterceptor extends HttpSessionHandshakeInterceptor {
             }
             attributes.put("id", node.getId());
             attributes.put("nodeSecret", secret);
+            String nftSessionId = UUID.randomUUID().toString();
+            attributes.put("nftSessionId", nftSessionId);
+            if (response != null && response.getHeaders() != null) {
+                response.getHeaders().set("X-FluxChain-Node-Id", String.valueOf(node.getId()));
+                response.getHeaders().set("X-FluxChain-Session-Id", nftSessionId);
+            }
             if ("1".equals(serverHttpRequest.getServletRequest().getParameter("encryptedCommands"))) {
                 attributes.put("encryptedCommands", true);
                 response.getHeaders().set("X-FluxChain-Encrypted", "1");
@@ -78,7 +85,7 @@ public class WebSocketInterceptor extends HttpSessionHandshakeInterceptor {
             attributes.put("udpEchoAuth", "1".equals(serverHttpRequest.getServletRequest().getParameter("udpEchoAuth")));
             attributes.put("forwardEgressStun", "1".equals(serverHttpRequest.getServletRequest().getParameter("forwardEgressStun")));
             attributes.put("forwardTargetHealth", "1".equals(serverHttpRequest.getServletRequest().getParameter("forwardTargetHealth")));
-            for (String capability : java.util.List.of("chainSegmentProbeV1", "localAck", "targetProbe", "segment_tcp", "segment_tls", "segment_udp", "segment_quic")) {
+            for (String capability : java.util.List.of("chainSegmentProbeV1", "localAck", "targetProbe", "segment_tcp", "segment_tls", "segment_udp", "segment_quic", "nftPlanV1", "nftPlanV2", "nftUsageV1", "nftProbeV1", "nftCapV1")) {
                 attributes.put(capability, "1".equals(serverHttpRequest.getServletRequest().getParameter(capability)));
             }
             attributes.put("quicUdpProbe", "1".equals(serverHttpRequest.getServletRequest().getParameter("quicUdpProbe")));

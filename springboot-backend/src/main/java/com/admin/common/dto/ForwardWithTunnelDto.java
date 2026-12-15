@@ -105,4 +105,21 @@ public class ForwardWithTunnelDto {
     private Integer inx;
 
     private String interfaceName;
+
+    private Integer tunnelType;
+
+    private String forwardEngine;
+
+    private String effectiveEngine;
+
+    private Long desiredRev;
+
+    private Long confirmedRev;
+
+    private Long policyEpoch;
+
+    private String engineOperationId;
+
+    private String engineOperationPhase;
+    private String nftLeaseIssue;
 }

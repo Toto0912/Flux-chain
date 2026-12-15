@@ -137,7 +137,18 @@ public final class SegmentRound {
             );
         }
         Set<Long> missing = new LinkedHashSet<>();
+        boolean nft = isNftChain();
         for (Edge e : graph.edges.values()) {
+            if (nft && !graph.stun && !graph.echo) {
+                if (sessions.containsKey(e.sourceNodeId()) && !WebSocketServer.supportsNftProbeV1(e.sourceNodeId())) {
+                    missing.add(e.sourceNodeId());
+                }
+                if (e.destNodeId() != null && sessions.containsKey(e.destNodeId())
+                        && !WebSocketServer.supportsNftProbeV1(e.destNodeId())) {
+                    missing.add(e.destNodeId());
+                }
+                continue;
+            }
             if (
                 sessions.containsKey(e.sourceNodeId()) &&
                 (!WebSocketServer.supportsProbe(e.sourceNodeId(), "segment_" + e.transport()) ||
@@ -224,9 +235,16 @@ public final class SegmentRound {
         return node != null && !Objects.equals(sessions.get(node), WebSocketServer.probeSession(node));
     }
 
+    private boolean isNftChain() {
+        return "nftables".equals(chain.getEffectiveEngine()) || "nftables".equals(chain.getChainEngine());
+    }
+
     private Sample measure(Edge e) {
         if (!current(e.sourceNodeId())) return Sample.unknown("SOURCE_OFFLINE");
         if (!current(e.destNodeId())) return Sample.unknown("PREPARE_UNAVAILABLE");
+        if (isNftChain() && "RELAY_LOCAL".equals(e.kind()) && e.destNodeId() != null) {
+            return measureNftTcpSegment(e);
+        }
         JSONObject q = JSONObject.of(
             "chainId",
             chain.getId(),
@@ -292,7 +310,7 @@ public final class SegmentRound {
         var r = result[0];
         if (r == null || !Objects.equals(0, r.getCode())) return JSONObject.of(
             "reason",
-            r != null && Objects.equals(429, r.getCode())
+            r != null && (Objects.equals(429, r.getCode()) || "PRE_SEND_BUSY".equals(r.getTransportStatus()))
                 ? "BUSY"
                 : r != null && Objects.equals(1, r.getCode())
                     ? "AUTH_ERROR"
@@ -308,5 +326,88 @@ public final class SegmentRound {
             !q.get("edgeId").equals(d.get("edgeId"))
         ) return JSONObject.of("reason", "INVALID_RESULT");
         return d;
+    }
+
+    private Sample measureNftTcpSegment(Edge e) {
+        long requesting = System.nanoTime();
+        if (cancelled || requesting >= deadline || !current(e.sourceNodeId()) || !current(e.destNodeId())) {
+            return Sample.unknown("STALE_SESSION");
+        }
+        long rev = chain.getConfirmedRev() != null && chain.getConfirmedRev() > 0 ? chain.getConfirmedRev() : 1L;
+        JSONObject scope = new JSONObject();
+        scope.put("chainId", chain.getId());
+        scope.put("deploymentId", deployment);
+        scope.put("revision", rev);
+        scope.put("roundId", round);
+        scope.put("session", sessions.getOrDefault(e.destNodeId(), ""));
+        scope.put("source", e.sourceNodeId());
+        scope.put("destination", e.destNodeId());
+        scope.put("suffix", e.suffix() == null ? "" : e.suffix());
+        scope.put("nonce", UUID.randomUUID().toString());
+
+        prepares.incrementAndGet();
+        JSONObject issueReq = new JSONObject();
+        issueReq.put("action", "issue");
+        issueReq.put("scope", scope);
+        issueReq.put("listenPort", e.endpoint().port());
+        issueReq.put("allowedKind", "TCP_LOCAL");
+        JSONObject prepared = callCap(e.destNodeId(), issueReq, "NftProbeTcpSegment", "nftProbeV1");
+        prepareNanos.add(System.nanoTime() - requesting);
+        String ticket = prepared.getString("ticket");
+        if (ticket == null || ticket.isBlank()) {
+            String reason = prepared.getString("reason");
+            return Sample.unknown(reason != null ? reason : "PREPARE_UNAVAILABLE");
+        }
+        if (cancelled || !current(e.sourceNodeId()) || !current(e.destNodeId())) return Sample.unknown("STALE_SESSION");
+        if (System.nanoTime() >= deadline) return Sample.unknown("ROUND_BUDGET");
+
+        String host = e.endpoint().host();
+        String addr = (host != null && host.contains(":") && !host.startsWith("["))
+                ? "[" + host + "]:" + e.endpoint().port()
+                : host + ":" + e.endpoint().port();
+        JSONObject probeReq = new JSONObject();
+        probeReq.put("action", "probeLocal");
+        probeReq.put("addr", addr);
+        probeReq.put("scope", scope);
+        probeReq.put("ticket", ticket);
+        probeReq.put("timeoutMs", chain.getProbeTimeoutMs());
+
+        probes.incrementAndGet();
+        JSONObject data = callCap(e.sourceNodeId(), probeReq, "NftProbeTcpSegment", "nftProbeV1");
+        if (!data.containsKey("state")) {
+            return Sample.unknown(data.getString("reason") != null ? data.getString("reason") : "INVALID_RESULT");
+        }
+        Sample sample = Sample.parse(data);
+        if ("UNKNOWN".equals(sample.state())) return sample;
+        if ("UP".equals(sample.state()) && !"LOCAL_ACK".equals(sample.phase())) {
+            return Sample.unknown("INVALID_RESULT");
+        }
+        if (sample.latencyMs() != null && sample.latencyMs() > chain.getProbeTimeoutMs()) {
+            return Sample.unknown("INVALID_RESULT");
+        }
+        return sample;
+    }
+
+    private JSONObject callCap(long node, JSONObject q, String type, String cap) {
+        GostDto[] result = new GostDto[1];
+        WebSocketServer.withBudget(deadline, () -> {
+            result[0] = WebSocketServer.withProbeSessions(sessions, () ->
+                WebSocketServer.send_msg(node, q, type, cap)
+            );
+            return true;
+        });
+        var r = result[0];
+        if (r == null || !Objects.equals(0, r.getCode())) return JSONObject.of(
+            "reason",
+            r != null && (Objects.equals(429, r.getCode()) || "PRE_SEND_BUSY".equals(r.getTransportStatus()))
+                ? "BUSY"
+                : r != null && Objects.equals(1, r.getCode())
+                    ? "AUTH_ERROR"
+                    : "CONTROL_TIMEOUT"
+        );
+        if (r.getData() instanceof JSONObject d) return d;
+        if (r.getData() == null) return JSONObject.of("reason", "INVALID_RESULT");
+        JSONObject parsed = JSON.parseObject(JSON.toJSONString(r.getData()));
+        return parsed != null ? parsed : JSONObject.of("reason", "INVALID_RESULT");
     }
 }

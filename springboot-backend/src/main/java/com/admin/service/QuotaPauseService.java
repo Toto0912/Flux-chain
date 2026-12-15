@@ -23,6 +23,9 @@ public class QuotaPauseService {
     @Resource private com.admin.telegram.TelegramReminderPlans reminders;
     @Resource private BillingCycle billingCycle;
     @Resource private ForwardIntentService intents;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineDeploymentService engineDeploymentService;
     @Resource private org.springframework.jdbc.core.JdbcTemplate db;
     private final java.util.concurrent.ThreadPoolExecutor workers=new java.util.concurrent.ThreadPoolExecutor(6,6,0,java.util.concurrent.TimeUnit.SECONDS,new java.util.concurrent.ArrayBlockingQueue<>(32),
         r->{Thread t=new Thread(r,"quota-pause"); t.setDaemon(true);return t;});
@@ -92,11 +95,37 @@ public class QuotaPauseService {
         Forward rule=forwards.getById(id);
         if(rule!=null && !List.of(-2,-3).contains(rule.getStatus()))return;
         ForwardIntentService.Operation op=intents.operation(id);
+        if (rule != null && Objects.equals(rule.getStatus(), -3) && op != null && "deploy".equals(op.type())
+                && engineDeploymentService != null && engineDeploymentService.awaitingConfirmation("forward",id)) {
+            postpone(id);
+            return;
+        }
         java.util.Set<String> issues=new java.util.LinkedHashSet<>();
         Result result;
         if(op!=null){
-            if(rule==null)intents.normalizeDetached(id,op);
-            result=clean(id,op,issues);
+            if ("nftables".equals(rule != null ? rule.getEffectiveEngine() : null)
+                    || "nftables".equals(rule != null ? rule.getForwardEngine() : null)) {
+                Tunnel tunnel = rule != null ? tunnels.getById(rule.getTunnelId()) : null;
+                if (engineDeploymentService != null && tunnel != null && tunnel.getInNodeId() != null) {
+                    com.admin.common.lang.R retireRes = engineDeploymentService.retireForward(
+                            rule.getId(), tunnel.getInNodeId(), "remove".equals(op.type()));
+                    if (retireRes.getCode() == 0) {
+                        for (var resource : intents.resources(op)) {
+                            intents.confirmed(id, op.token(), resource.bit());
+                        }
+                        result = Result.CONFIRMED;
+                    } else {
+                        issues.add(retireRes.getMsg());
+                        result = Result.FAILED;
+                    }
+                } else {
+                    result = Result.FAILED;
+                    issues.add("nftables 规则待核实或缺少隧道信息");
+                }
+            } else {
+                if(rule==null)intents.normalizeDetached(id,op);
+                result=clean(id,op,issues);
+            }
         }else{
             if(rule==null)return;
             Tunnel tunnel=tunnels.getById(rule.getTunnelId());
@@ -105,9 +134,17 @@ public class QuotaPauseService {
             if(tunnel==null || owner==null || matches.size()>1 || matches.isEmpty() && !Objects.equals(owner.getRoleId(),0)){
                 reasons.put(id,"缺少隧道、所属账号或唯一授权");postpone(id);log.warn("转发 {} 缺少唯一授权或节点元数据，等待同步",id);return;
             }
-            ForwardIntentService.End end=intents.end(rule,tunnel,matches.isEmpty()?null:matches.get(0));
-            result=stopEnd(end.entry(),end.name(),false,issues);
-            if(end.exit()!=null)result=result.merge(stopEnd(end.exit(),end.name(),true,issues));
+            if ("nftables".equals(rule.getEffectiveEngine()) && engineDeploymentService != null) {
+                com.admin.common.lang.R fenceRes = engineDeploymentService.fenceForward(rule.getId(), tunnel.getInNodeId(),
+                        rule.getConfirmedRev() == null ? 0L : rule.getConfirmedRev(),
+                        (rule.getPolicyEpoch() == null ? 0L : rule.getPolicyEpoch()) + 1L, false);
+                result = fenceRes.getCode() == 0 ? Result.CONFIRMED : Result.FAILED;
+                if (result != Result.CONFIRMED) issues.add(fenceRes.getMsg());
+            } else {
+                ForwardIntentService.End end=intents.end(rule,tunnel,matches.isEmpty()?null:matches.get(0));
+                result=stopEnd(end.entry(),end.name(),false,issues);
+                if(end.exit()!=null)result=result.merge(stopEnd(end.exit(),end.name(),true,issues));
+            }
         }
         if(result==Result.CONFIRMED){
             if(rule==null)intents.forgetDetached(id,op.token());

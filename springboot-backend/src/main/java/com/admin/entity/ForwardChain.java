@@ -24,6 +24,14 @@ public class ForwardChain extends BaseEntity {
     @TableField(exist = false) private String lastBusinessTarget;
     private String strategy;
     private String protocol;
+    private String chainEngine;
+    private String effectiveEngine;
+    private Long desiredRev;
+    private Long confirmedRev;
+    private Long policyEpoch;
+    @TableField(exist = false) private String engineOperationId;
+    @TableField(exist = false) private String engineOperationPhase;
+    @TableField(exist = false) private String nftLeaseIssue;
     private String probeMode;
     @TableField(exist = false) private java.util.Map<String, Object> topologySummary;
     private Integer udpEchoPort;

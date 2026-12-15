@@ -195,6 +195,10 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
 
 
         if(up!=0 && pendingOperations(tunnelUpdateDto.getId()))return R.err("目标隧道已有未完成的转发部署");
+        if (engineEligibilityService != null) {
+            String conflict = engineEligibilityService.checkTunnelMutationConflicts(existingTunnel, tunnelUpdateDto.getInterfaceName());
+            if (conflict != null) return R.err(conflict);
+        }
         if (up != 0 && forwardService.count(new QueryWrapper<Forward>().eq("tunnel_id", existingTunnel.getId())
                 .ne("status", 1)) > 0) {
             return R.err("隧道含暂停或异常转发，无法同步监听配置");
@@ -645,6 +649,9 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
      * @param tunnel 隧道实体
      * @return 隧道列表DTO
      */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineEligibilityService engineEligibilityService;
+
     private TunnelListDto convertToTunnelListDto(Tunnel tunnel) {
         TunnelListDto dto = new TunnelListDto();
         dto.setId(tunnel.getId().intValue());
@@ -652,16 +659,35 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
         dto.setIp(tunnel.getInIp());
         dto.setType(tunnel.getType());
         dto.setProtocol(tunnel.getProtocol());
-        
+
         // 获取入口节点的端口范围信息
         if (tunnel.getInNodeId() != null) {
             Node inNode = nodeService.getById(tunnel.getInNodeId());
             if (inNode != null) {
                 dto.setInNodePortSta(inNode.getPortSta());
                 dto.setInNodePortEnd(inNode.getPortEnd());
+                boolean nftOk = Objects.equals(tunnel.getType(), 1)
+                        && Boolean.TRUE.equals(inNode.getNftEnabled())
+                        && (tunnel.getInterfaceName() == null || tunnel.getInterfaceName().isBlank())
+                        && !Integer.valueOf(1).equals(inNode.getHttp())
+                        && !Integer.valueOf(1).equals(inNode.getTls())
+                        && !Integer.valueOf(1).equals(inNode.getSocks())
+                        && com.admin.common.utils.WebSocketServer.supportsNftPlanV1(inNode.getId());
+                dto.setNftEligible(nftOk);
+                if (!nftOk) {
+                    if (!Objects.equals(tunnel.getType(), 1)) {
+                        dto.setNftIneligibleReason("仅普通端口转发（type=1）支持 nftables");
+                    } else if (!Boolean.TRUE.equals(inNode.getNftEnabled())) {
+                        dto.setNftIneligibleReason("入口节点未开启 nftables 授权");
+                    } else if (tunnel.getInterfaceName() != null && !tunnel.getInterfaceName().isBlank()) {
+                        dto.setNftIneligibleReason("已指定出站网卡，需使用 GOST");
+                    } else {
+                        dto.setNftIneligibleReason("入口节点协议屏蔽或能力未就绪");
+                    }
+                }
             }
         }
-        
+
         return dto;
     }
 

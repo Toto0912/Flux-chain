@@ -46,7 +46,12 @@ CREATE TABLE `forward` (
   `created_time` bigint(20) NOT NULL,
   `updated_time` bigint(20) NOT NULL,
   `status` int(10) NOT NULL,
-  `inx` int(10) NOT NULL DEFAULT '0'
+  `inx` int(10) NOT NULL DEFAULT '0',
+  `forward_engine` varchar(16) NOT NULL DEFAULT 'gost',
+  `effective_engine` varchar(16) NOT NULL DEFAULT 'gost',
+  `desired_rev` bigint(20) NOT NULL DEFAULT '0',
+  `confirmed_rev` bigint(20) NOT NULL DEFAULT '0',
+  `policy_epoch` bigint(20) NOT NULL DEFAULT '0'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- --------------------------------------------------------
@@ -77,6 +82,10 @@ CREATE TABLE `node` (
   `telegram_notify_expire_days` int(10) NOT NULL DEFAULT 3,
   `telegram_notify_remain_flow_gb` int(10) NOT NULL DEFAULT 5,
   UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
+  `nft_enabled` tinyint(1) NOT NULL DEFAULT '0',
+  `nft_admin_state` varchar(16) NOT NULL DEFAULT 'OFF',
+  `nft_policy_epoch` bigint(20) NOT NULL DEFAULT '0',
+  `nft_capability_json` longtext NULL,
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -100,6 +109,10 @@ CREATE TABLE `speed_limit` (
   `telegram_notify_expire_days` int(10) NOT NULL DEFAULT 3,
   `telegram_notify_remain_flow_gb` int(10) NOT NULL DEFAULT 5,
   UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
+  `nft_enabled` tinyint(1) NOT NULL DEFAULT '0',
+  `nft_admin_state` varchar(16) NOT NULL DEFAULT 'OFF',
+  `nft_policy_epoch` bigint(20) NOT NULL DEFAULT '0',
+  `nft_capability_json` longtext NULL,
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -172,6 +185,10 @@ CREATE TABLE `user` (
   `telegram_notify_expire_days` int(10) NOT NULL DEFAULT 3,
   `telegram_notify_remain_flow_gb` int(10) NOT NULL DEFAULT 5,
   UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
+  `nft_enabled` tinyint(1) NOT NULL DEFAULT '0',
+  `nft_admin_state` varchar(16) NOT NULL DEFAULT 'OFF',
+  `nft_policy_epoch` bigint(20) NOT NULL DEFAULT '0',
+  `nft_capability_json` longtext NULL,
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -200,6 +217,7 @@ CREATE TABLE `user_tunnel` (
   `flow_reset_time` bigint(20) NOT NULL,
   `settled_period` int NULL,
   `exp_time` bigint(20) NOT NULL,
+  `allow_nft_network_accounting` tinyint(1) NOT NULL DEFAULT '0',
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -362,6 +380,11 @@ CREATE TABLE IF NOT EXISTS `forward_chain` (
   `created_time` bigint NOT NULL,
   `updated_time` bigint NOT NULL,
   `status` int NOT NULL DEFAULT 1,
+  `chain_engine` varchar(16) NOT NULL DEFAULT 'gost',
+  `effective_engine` varchar(16) NOT NULL DEFAULT 'gost',
+  `desired_rev` bigint NOT NULL DEFAULT 0,
+  `confirmed_rev` bigint NOT NULL DEFAULT 0,
+  `policy_epoch` bigint NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_forward_chain_entry_port` (`in_node_id`, `in_port`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -384,7 +407,7 @@ CREATE TABLE IF NOT EXISTS tunnel_sync (
 CREATE TABLE IF NOT EXISTS chain_cleanup (
  chain_id BIGINT NOT NULL PRIMARY KEY, kind VARCHAR(16) NOT NULL, resources LONGTEXT NOT NULL,
  previous_config LONGTEXT NULL
-) ENGINE=InnoDB;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS limiter_cleanup (
  node_id BIGINT NOT NULL, limiter_id BIGINT NOT NULL, version CHAR(36) NOT NULL,
@@ -456,4 +479,162 @@ CREATE TABLE IF NOT EXISTS telegram_reminder_event (
   KEY idx_reminder_lease (status,lease_until,id),
   KEY idx_reminder_user (user_id,status),
   CONSTRAINT fk_reminder_state FOREIGN KEY (state_id) REFERENCES telegram_reminder_state(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- nftables 内核转发编排、预留、资源与累计计量表
+CREATE TABLE IF NOT EXISTS `engine_operation` (
+  `op_id` varchar(64) NOT NULL,
+  `owner_kind` varchar(16) NOT NULL,
+  `owner_id` bigint NOT NULL,
+  `rev` bigint NOT NULL,
+  `expected_rev` bigint NOT NULL DEFAULT 0,
+  `policy_epoch` bigint NOT NULL DEFAULT 0,
+  `operation_kind` varchar(24) NOT NULL,
+  `phase` varchar(32) NOT NULL,
+  `request_digest` varchar(96) NULL,
+  `failure_category` varchar(32) NULL,
+  `idempotency_key` varchar(128) NULL,
+  `claim_until` bigint NOT NULL DEFAULT 0,
+  `attempt_count` int NOT NULL DEFAULT 0,
+  `old_plan` longtext NULL,
+  `new_plan` longtext NULL,
+  `error` longtext NULL,
+  `retry_at` bigint NOT NULL DEFAULT 0,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`op_id`),
+  UNIQUE KEY `uk_engine_op_owner_rev` (`owner_kind`, `owner_id`, `rev`),
+  KEY `idx_engine_op_phase_retry` (`phase`, `retry_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `engine_operation_command` (
+  `command_id` varchar(128) NOT NULL,
+  `op_id` varchar(64) NOT NULL,
+  `node_id` bigint NOT NULL,
+  `action` varchar(24) NOT NULL,
+  `step_id` varchar(32) NOT NULL DEFAULT '0',
+  `session_id` varchar(64) NULL,
+  `boot_id` varchar(64) NULL,
+  `request_digest` varchar(96) NULL,
+  `expected_digest` varchar(96) NULL,
+  `actual_digest` varchar(96) NULL,
+  `phase` varchar(32) NOT NULL,
+  `failure_code` varchar(48) NULL,
+  `failure_category` varchar(32) NULL,
+  `attempt_count` int NOT NULL DEFAULT 0,
+  `next_retry_at` bigint NOT NULL DEFAULT 0,
+  `last_receipt` longtext NULL,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`command_id`),
+  KEY `idx_eoc_op` (`op_id`),
+  KEY `idx_eoc_phase_retry` (`phase`, `next_retry_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `engine_operation_node` (
+  `op_id` varchar(64) NOT NULL,
+  `node_id` bigint NOT NULL,
+  `session_id` varchar(64) NULL,
+  `boot_id` varchar(64) NULL,
+  `expected_digest` varchar(96) NULL,
+  `actual_digest` varchar(96) NULL,
+  `phase` varchar(32) NOT NULL,
+  `ack` tinyint(1) NOT NULL DEFAULT 0,
+  `retry_count` int NOT NULL DEFAULT 0,
+  `error` longtext NULL,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`op_id`, `node_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `engine_resource` (
+  `node_id` bigint NOT NULL,
+  `resource_id` varchar(128) NOT NULL,
+  `owner_kind` varchar(16) NOT NULL,
+  `owner_id` bigint NOT NULL,
+  `generation` bigint NOT NULL DEFAULT 0,
+  `policy_epoch` bigint NOT NULL DEFAULT 0,
+  `token` int NOT NULL DEFAULT 0,
+  `suffix_hash` varchar(64) NULL,
+  `role` varchar(16) NOT NULL,
+  `protocol` varchar(12) NOT NULL,
+  `family` int NOT NULL DEFAULT 4,
+  `listen_ip` varchar(64) NULL,
+  `port` int NOT NULL,
+  `service_name` varchar(128) NULL,
+  `target_json` longtext NULL,
+  `allowed_peers_json` longtext NULL,
+  `probe_port` int NOT NULL DEFAULT 0,
+  `probe_service` varchar(128) NULL,
+  `op_id` varchar(64) NULL,
+  `engine` varchar(16) NOT NULL DEFAULT 'nftables',
+  `state` varchar(24) NOT NULL,
+  `lease_until` bigint NOT NULL DEFAULT 0,
+  `meter_epoch` bigint NOT NULL DEFAULT 0,
+  `binding_id` varchar(64) NULL,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`node_id`, `resource_id`),
+  KEY `idx_engine_res_owner` (`owner_kind`, `owner_id`),
+  KEY `idx_engine_res_node_port` (`node_id`, `port`),
+  KEY `idx_engine_res_state` (`state`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `node_port_reservation` (
+  `node_id` bigint NOT NULL,
+  `port` int NOT NULL,
+  `owner_kind` varchar(16) NOT NULL,
+  `owner_id` bigint NOT NULL,
+  `reservation_id` varchar(64) NOT NULL,
+  `resource_ref` varchar(128) NULL,
+  `phase` varchar(24) NOT NULL,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`node_id`, `port`),
+  KEY `idx_port_res_owner` (`owner_kind`, `owner_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `engine_owner_floor` (
+  `owner_kind` varchar(16) NOT NULL,
+  `owner_id` bigint NOT NULL,
+  `max_rev` bigint NOT NULL DEFAULT 0,
+  `max_policy_epoch` bigint NOT NULL DEFAULT 0,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`owner_kind`, `owner_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `engine_usage_binding` (
+  `binding_id` varchar(64) NOT NULL,
+  `owner_kind` varchar(16) NOT NULL,
+  `owner_id` bigint NOT NULL,
+  `forward_id` bigint NULL,
+  `user_id` bigint NULL,
+  `user_tunnel_id` bigint NULL,
+  `tunnel_id` bigint NULL,
+  `node_id` bigint NOT NULL,
+  `meter_basis` varchar(32) NOT NULL DEFAULT 'nft_ip_bytes',
+  `traffic_ratio` decimal(10,1) NOT NULL DEFAULT 1.0,
+  `flow_mode` int NOT NULL DEFAULT 1,
+  `settled_period` int NULL,
+  `valid_from` bigint NOT NULL DEFAULT 0,
+  `valid_to` bigint NULL,
+  `settlement_status` varchar(24) NOT NULL DEFAULT 'ACTIVE',
+  `created_at` bigint NOT NULL DEFAULT 0,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`binding_id`),
+  KEY `idx_usage_bind_owner` (`owner_kind`, `owner_id`),
+  KEY `idx_usage_bind_status` (`settlement_status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `engine_usage_cursor` (
+  `node_id` bigint NOT NULL,
+  `resource_id` varchar(128) NOT NULL,
+  `meter_epoch` bigint NOT NULL,
+  `instance_id` varchar(32) NULL,
+  `last_seq` bigint NOT NULL DEFAULT 0,
+  `raw_d` varchar(32) NOT NULL DEFAULT '0',
+  `raw_u` varchar(32) NOT NULL DEFAULT '0',
+  `charged_d` bigint NOT NULL DEFAULT 0,
+  `charged_u` bigint NOT NULL DEFAULT 0,
+  `meter_basis` varchar(32) NOT NULL DEFAULT 'nft_ip_bytes',
+  `binding_id` varchar(64) NULL,
+  `last_digest` varchar(96) NULL,
+  `finalized` tinyint(1) NOT NULL DEFAULT 0,
+  `updated_at` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`node_id`, `resource_id`, `meter_epoch`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

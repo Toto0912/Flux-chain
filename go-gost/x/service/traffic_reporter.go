@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptrace"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/go-gost/core/observer/stats"
 	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/internal/util/crypto"
+	"github.com/go-gost/x/internal/util/nftforward"
 	"github.com/go-gost/x/internal/util/panelurl"
 	xstats "github.com/go-gost/x/observer/stats"
 	"github.com/go-gost/x/registry"
@@ -40,6 +42,16 @@ var httpAESCrypto *crypto.AESCrypto // 新增：HTTP上报加密器
 
 func SetUseQuerySecret(enabled bool) {
 	useQuerySecret.Store(enabled)
+}
+
+func StartNftCoordinator(ctx context.Context) {
+	coord := nftforward.DefaultCoordinator()
+	coord.SetUsageSender(SendUsageV2Batch)
+	coord.Start(ctx)
+}
+
+func StopNftCoordinator() {
+	nftforward.DefaultCoordinator().Stop()
 }
 
 // TrafficReportItem 流量报告项（压缩格式）
@@ -132,6 +144,53 @@ func sendTrafficReportWithClient(ctx context.Context, reportItems TrafficReportI
 	return true, nil
 }
 
+// SendUsageV2Batch sends an immutable cumulative nftables usage batch to /flow/usage-v2.
+func SendUsageV2Batch(ctx context.Context, batch nftforward.UsageBatch) error {
+	if httpAESCrypto == nil {
+		return errors.New("http aes crypto not initialized")
+	}
+	jsonData, err := json.Marshal(struct {
+		nftforward.UsageBatch
+		AckVersion int `json:"ackVersion"`
+	}{batch, 2})
+	if err != nil {
+		return err
+	}
+	requestBody, err := httpAESCrypto.Envelope(jsonData)
+	if err != nil {
+		return err
+	}
+	req, err := buildReportRequest(ctx, "/flow/usage-v2", requestBody, "GOST-Traffic-Reporter/2.0")
+	if err != nil {
+		return fmt.Errorf("create usage-v2 request failed: %s", panelurl.SanitizeError(err, httpNodeSecret))
+	}
+	client := panelurl.NewHTTPClient(5 * time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("send usage-v2 request failed: %s", panelurl.SanitizeError(err, httpNodeSecret))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict && resp.Header.Get("X-FluxChain-Accounting") == "rolled-back" {
+		return errors.New("panel rolled back usage-v2 transaction")
+	}
+	var ack struct {
+		InstanceID string
+		ResourceID string
+		BindingID  string
+		MeterEpoch int64
+		AckSeq     int64
+		RawD       string
+		RawU       string
+		Digest     string
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&ack) != nil ||
+		ack.ResourceID != batch.ResourceID || ack.BindingID != batch.BindingID || ack.InstanceID != batch.InstanceID ||
+		ack.MeterEpoch != batch.MeterEpoch || ack.AckSeq != batch.Seq || ack.RawD != batch.RawD || ack.RawU != batch.RawU || ack.Digest != batch.Digest {
+		return errors.New("usage-v2 unconfirmed: invalid acknowledgement")
+	}
+	return nil
+}
+
 // sendConfigReport 发送配置报告到HTTP接口
 func sendConfigReport(ctx context.Context) (bool, error) {
 	if configReportURL == "" {
@@ -217,10 +276,6 @@ type serviceStatus interface {
 }
 
 // getConfigResponse 配置响应结构
-type getConfigResponse struct {
-	Config *config.Config `json:"config"`
-}
-
 // getConfigData 获取配置数据（避免循环依赖）
 func getConfigData() ([]byte, error) {
 	c := config.Global()
@@ -247,11 +302,20 @@ func getConfigData() ([]byte, error) {
 			}
 		}
 	}
-	var resp getConfigResponse
-	resp.Config = c
+
+	cfgBuf := &bytes.Buffer{}
+	if err := c.Write(cfgBuf, "json"); err != nil {
+		return nil, err
+	}
+	payload := make(map[string]any)
+	if err := json.Unmarshal(cfgBuf.Bytes(), &payload); err != nil {
+		return nil, err
+	}
+	payload["nftResources"] = nftforward.DefaultCoordinator().SnapshotResources()
+	payload["nftInventoryComplete"] = true
 
 	buf := &bytes.Buffer{}
-	if err := resp.Config.Write(buf, "json"); err != nil {
+	if err := json.NewEncoder(buf).Encode(payload); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

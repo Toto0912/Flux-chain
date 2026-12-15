@@ -47,6 +47,7 @@ export interface UserTunnel {
   inFlow?: number; // 下载流量(字节)
   outFlow?: number; // 上传流量(字节)
   tunnelFlow?: number; // 隧道流量计算类型(1-单向, 2-双向)
+  allowNftNetworkAccounting?: boolean; // 是否允许 nftables 入口IP报文字节计费
 }
 
 export interface UserTunnelForm {
@@ -56,6 +57,7 @@ export interface UserTunnelForm {
   expTime: Date | null;
   flowResetTime: number;
   speedId: number | null;
+  allowNftNetworkAccounting?: boolean;
 }
 
 export interface Tunnel {

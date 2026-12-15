@@ -34,9 +34,11 @@ import org.springframework.transaction.annotation.Transactional;
 import javax.annotation.Resource;
 import java.util.*;
 import java.util.stream.Collectors;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import com.admin.service.nft.ChainPlanCompiler;
+import static com.admin.service.nft.ChainPlanCompiler.sha256Hex;
+import static com.admin.service.nft.ChainPlanCompiler.allocateStagePort;
+import static com.admin.service.nft.ChainPlanCompiler.stageEndpointName;
+import static com.admin.service.nft.ChainPlanCompiler.pathName;
 
 @Slf4j
 @Service
@@ -86,6 +88,23 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             chain.setTopologySummary(segments.summary(chain));
             chain.setManualProbe(probeStatuses.get(chain.getId()));
             chain.setLastBusinessTarget(lastBusinessTarget(chain));
+        }
+        if (engineDeploymentService != null) {
+            Map<Long, Long> revisions = new HashMap<>();
+            for (ForwardChain chain : chains) {
+                if (Objects.equals(chain.getStatus(), 1) && "nftables".equals(chain.getEffectiveEngine()))
+                    revisions.put(chain.getId(), chain.getConfirmedRev());
+            }
+            var issues = engineDeploymentService.leaseIssues("chain", revisions);
+            var ops = engineDeploymentService.latestOperationsByOwnerKind("chain");
+            for (ForwardChain chain : chains) {
+                chain.setNftLeaseIssue(issues.get(chain.getId()));
+                var op = ops.get(chain.getId());
+                if (op != null) {
+                    chain.setEngineOperationId(op.getOpId());
+                    chain.setEngineOperationPhase(op.getPhase());
+                }
+            }
         }
         return R.ok(chains);
     }
@@ -184,6 +203,8 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         String error = validate(dto, existing.getId());
         if (error != null) return R.err(error);
         if (hasJournal(existing.getId())) return pending(existing,"已有未完成的操作");
+        if (engineDeploymentService != null && engineDeploymentService.awaitingConfirmation("chain", existing.getId()))
+            return R.err(202, "前次部署尚待确认，暂不能继续修改");
         if (sameSettings(dto, existing)) {
             String name = dto.getName().trim();
             if (!name.equals(existing.getName()) && !update(new LambdaUpdateWrapper<ForwardChain>()
@@ -204,12 +225,38 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         Map<Long, Set<Integer>> oldEndpointPorts = readEndpointPorts(old);
         retirePorts(retiredPorts, oldEndpointPorts, System.currentTimeMillis() + RETIRED_ENDPOINT_PORT_GRACE_MS);
         beginJournal(existing,"edit",old);
+        if (Objects.equals(old.getStatus(), 0)
+                && ("nftables".equals(old.getEffectiveEngine()) || "nftables".equals(dto.getChainEngine()))) {
+            if ("nftables".equals(old.getEffectiveEngine()) && engineDeploymentService != null) {
+                R retireRes = engineDeploymentService.retireForwardChain(existing.getId(), false);
+                if (retireRes.getCode() != 0) return pending(existing, "旧配置尚未清理，请稍后重试：" + retireRes.getMsg());
+            }
+            if (!drain(existing.getId())) return pending(existing, "旧配置尚未清理，将恢复原配置");
+            copySettings(dto, existing);
+            existing.setStatus(0);
+            existing.setPathsJson("[]");
+            existing.setEndpointPortsJson("{}");
+            existing.setSelectedPathIndex(remapSelectedPath(old, existing));
+            existing.setEffectiveEngine(existing.getChainEngine());
+            existing.setLastProbeTime(0L);
+            existing.setPolicyEpoch((old.getPolicyEpoch() == null ? 0L : old.getPolicyEpoch()) + 1L);
+            existing.setUpdatedTime(System.currentTimeMillis());
+            updateById(existing);
+            persistRetiredPorts(existing, retiredPorts);
+            updateById(existing);
+            clearJournal(existing.getId());
+            return R.ok(getById(existing.getId()));
+        }
+        if ("nftables".equals(old.getEffectiveEngine()) && engineDeploymentService != null) {
+            R retireRes = engineDeploymentService.retireForwardChain(existing.getId(), false);
+            if (retireRes.getCode() != 0) return pending(existing, "旧配置尚未清理，将恢复原配置：" + retireRes.getMsg());
+        }
         if (!drain(existing.getId())) return pending(existing,"旧配置尚未清理，将恢复原配置");
         copySettings(dto, existing);
-        boolean keepPath = (usesUdpProbe(old) || usesUdpProbe(existing)) && sameTopology(old, existing);
+        int previousPath = remapSelectedPath(old, existing);
         existing.setPathsJson("[]");
         existing.setEndpointPortsJson("{}");
-        existing.setSelectedPathIndex(keepPath ? old.getSelectedPathIndex() : Integer.valueOf(0));
+        existing.setSelectedPathIndex(previousPath);
         existing.setLastProbeTime(0L);
         existing.setUpdatedTime(System.currentTimeMillis());
         updateById(existing);
@@ -218,6 +265,10 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         R deployed = deploy(existing, activeRetiredPorts(retiredPorts));
         if (deployed.getCode() != 0) {
             return pending(existing,"新配置下发失败，将清理候选并恢复旧配置：" + deployed.getMsg());
+        }
+        ForwardChain refreshed = getById(existing.getId());
+        if (refreshed != null) {
+            existing = refreshed;
         }
         persistRetiredPorts(existing, retiredPorts);
         updateById(existing);
@@ -232,6 +283,10 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         if (chain == null) return R.err("转发链不存在");
         if (!hasJournal(id)) beginJournal(chain,"delete",null);
         else if (!"delete".equals(kind(id))) return pending(chain,"请等待原操作完成");
+        if ("nftables".equals(chain.getEffectiveEngine()) && engineDeploymentService != null) {
+            R retireRes = engineDeploymentService.retireForwardChain(id, true);
+            if (retireRes.getCode() != 0) return pending(chain, "删除已受理，等待 nftables 节点回收");
+        }
         if (!drain(id)) return pending(chain,"删除已受理");
         finishRemoval(id);
         return R.ok();
@@ -243,8 +298,45 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         ForwardChain chain = getById(id);
         if (chain == null) return R.err("转发链不存在");
         if (hasJournal(id)) return pending(chain,"正在协调节点资源");
+        if (Objects.equals(status, chain.getStatus())) return R.ok(chain);
         Node entry = nodeService.getById(chain.getInNodeId());
         if (entry == null) return R.err("入口节点不存在");
+        if ("nftables".equals(chain.getEffectiveEngine()) && engineDeploymentService != null) {
+            if (status == 0) {
+                R fenceRes = engineDeploymentService.fenceForwardChain(chain, true);
+                if (fenceRes.getCode() != 0) return fenceRes;
+            } else {
+                if (engineEligibilityService != null) {
+                    ForwardChainDto checkDto = new ForwardChainDto();
+                    checkDto.setInNodeId(chain.getInNodeId());
+                    checkDto.setInPort(chain.getInPort());
+                    checkDto.setProtocol(chain.getProtocol());
+                    checkDto.setProbeMode(chain.getProbeMode());
+                    checkDto.setUdpEchoPort(chain.getUdpEchoPort());
+                    checkDto.setRemoteAddr(chain.getRemoteAddr());
+                    checkDto.setStrategy(chain.getStrategy());
+                    checkDto.setChainEngine("nftables");
+                    checkDto.setHops(JSON.parseArray(chain.getHopsJson(), ForwardChainDto.Hop.class));
+                    var pf = engineEligibilityService.preflightChain(checkDto, chain.getId());
+                    if (!pf.isEligible()) {
+                        return R.err(pf.getReasons().isEmpty() ? "当前转发链不满足全链路 nftables 准入条件" : String.join("；", pf.getReasons()));
+                    }
+                }
+                // A paused generation cannot accept further packets. Remove only its owned conntrack entries before reusing listeners.
+                R retireRes = engineDeploymentService.retireForwardChain(id, true);
+                if (retireRes.getCode() != 0) return retireRes;
+                chain.setStatus(1);
+                R depRes = deploy(chain);
+                if (depRes.getCode() != 0) return depRes;
+            }
+            segments.invalidate(id);
+            chain.setStatus(status);
+            chain.setUpdatedTime(System.currentTimeMillis());
+            update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ForwardChain>().eq("id", id)
+                    .set("status", status).set(status == 1, "last_probe_time", 0L).set("updated_time", chain.getUpdatedTime()));
+            if (status == 0) probeExecutor.cancelQueued(id);
+            return R.ok(getById(id));
+        }
         GostDto result = status == 1
                 ? GostUtil.ResumeService(entry.getId(), SERVICE_PREFIX + id)
                 : GostUtil.PauseService(entry.getId(), SERVICE_PREFIX + id);
@@ -291,6 +383,14 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         if (dto.getProbeTimeoutMs() < 1000 || dto.getProbeTimeoutMs() > 5000) return "探测超时必须在1秒到5秒之间";
         if (dto.getSwitchThresholdMs() < 1 || dto.getSwitchThresholdMs() > dto.getProbeTimeoutMs()) return "切换阈值必须在1毫秒到探测超时时间之间";
         if (!Arrays.asList("tls", "quic", "tcp", "udp").contains(dto.getProtocol())) return "节点链路协议仅支持TLS、QUIC、TCP或UDP";
+        String requestedEngine = normalizeChainEngine(dto.getChainEngine(), existing != null ? existing.getChainEngine() : "gost");
+        if (requestedEngine == null) return "转发链引擎仅支持 gost 或 nftables";
+        if ("nftables".equals(requestedEngine) && engineEligibilityService != null) {
+            var pf = engineEligibilityService.preflightChain(dto, excludeId);
+            if (!pf.isEligible()) {
+                return pf.getReasons().isEmpty() ? "当前转发链不满足全链路 nftables 准入条件" : String.join("；", pf.getReasons());
+            }
+        }
         if (dto.getProbeMode() == null) {
             dto.setProbeMode(supportsUdpProbeMode(dto.getProtocol()) && existing != null && usesUdpProbe(existing)
                     ? existing.getProbeMode() : "tcp");
@@ -309,7 +409,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             dto.setInPort(existing.getInPort());
             return null;
         }
-        Node entry = nodeService.getById(dto.getInNodeId());
+        Map<Long, Node> nftNodes = "nftables".equals(requestedEngine)
+                ? ChainPlanCompiler.loadChainNodes(dto.getInNodeId(), dto.getHops(), nodeService::listByIds) : null;
+        Node entry = nftNodes == null ? nodeService.getById(dto.getInNodeId()) : nftNodes.get(dto.getInNodeId());
         if (!usableNode(entry)) return "入口节点不存在或未连接";
         boolean quicProbe = udpProbe && "quic".equals(dto.getProtocol());
         if (quicProbe && !WebSocketServer.supportsProbe(dto.getInNodeId(), "quicUdpProbe")) return "请更新入口节点以支持 QUIC 路径 UDP 探测";
@@ -354,7 +456,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 if (nodeId == null || !seenInHop.add(nodeId)) return "同一跳中不能重复选择节点";
                 if (Objects.equals(nodeId, dto.getInNodeId())) return "候选跳点不能与入口节点相同";
                 if (!seenAcrossHops.add(nodeId)) return "同一节点不能在不同跳中重复使用：" + nodeId;
-                Node candidate = nodeService.getById(nodeId);
+                Node candidate = nftNodes == null ? nodeService.getById(nodeId) : nftNodes.get(nodeId);
                 if (!usableNode(candidate)) return "存在不存在或未连接的候选节点：" + nodeId;
                 if (quicProbe && exitHop && !WebSocketServer.supportsProbe(nodeId, "quicUdpProbe")) return "请更新出口节点 " + candidate.getName() + " 以支持 QUIC 路径 UDP 探测";
                 if (udpProbe && !quicProbe && !supportsUdpProbe(candidate, probeMode)) return udpProbeUpgradeMessage(candidate, probeMode);
@@ -371,16 +473,20 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 candidates.put(nodeId, candidate);
             }
         }
-        return validatePortCapacity(dto, candidates, usedPorts, udpProbe);
+        return validatePortCapacity(dto, candidates, usedPorts, udpProbe, "nftables".equals(requestedEngine), targets.size());
     }
 
     private String validatePortCapacity(ForwardChainDto dto, Map<Long, Node> candidates,
-                                        Map<Long, Set<Integer>> usedPorts, boolean udpProbe) {
-        // Segmented chains reserve one business port per distinct suffix, plus a UDP probe port when needed.
-        boolean segmented = "udp".equals(dto.getProtocol()) || "quic".equals(dto.getProtocol());
-        int portsPerNode = udpProbe && "udp".equals(dto.getProtocol()) ? 2 : 1;
+                                        Map<Long, Set<Integer>> usedPorts, boolean udpProbe, boolean nft, int targetCount) {
+        // nft uses an independent probe listener, also for TCP. A joint path/target
+        // switch must never change the destination of another active suffix.
+        boolean segmented = nft || "udp".equals(dto.getProtocol()) || "quic".equals(dto.getProtocol());
+        int perSuffix = nft ? 1 + ChainPlanCompiler.portsPerSuffix(dto.getStrategy(), targetCount)
+                : udpProbe && "udp".equals(dto.getProtocol()) ? 2 : 1;
         List<ForwardChainDto.Hop> hops = dto.getHops();
+        int[] counts = ChainPlanCompiler.suffixesPerNode(hops);
         for (int i = hops.size() - 1; i >= 0; i--) {
+            long portsPerNode = (long) perSuffix * (segmented ? counts[i] : 1);
             List<Long> nodeIds = hops.get(i).getNodeIds();
             for (Long id : nodeIds) {
                 Node node = candidates.get(id);
@@ -391,10 +497,10 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                     if (used >= start && used <= end) free--;
                 }
                 if (free < portsPerNode) {
-                    return "节点 " + node.getName() + " 可用端口不足，无法" + (udpProbe ? "部署 UDP 探测" : "重新部署转发链");
+                    return "节点 " + node.getName() + " 可用端口不足，无法" + (udpProbe ? "部署 UDP 探测" : "重新部署转发链")
+                            + (nft ? "，需要 " + portsPerNode + " 个端口，可用 " + free + " 个" : "");
                 }
             }
-            if (segmented) portsPerNode = (int) Math.min(65536, (long) portsPerNode * nodeIds.size());
         }
         return null;
     }
@@ -418,6 +524,14 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         return "节点 " + node.getName() + " 尚不支持多目标转发链，请更新节点程序";
     }
 
+    private static JSONObject chainTargetHealth(ForwardChain chain, boolean tcp) {
+        return GostUtil.buildChainTargetHealth(chain.getProtocol(), chain.getProbeMode(), chain.getUdpEchoPort(),
+                Objects.requireNonNullElse(chain.getProbeIntervalMs(), DEFAULT_PROBE_INTERVAL_MS),
+                Objects.requireNonNullElse(chain.getProbeTimeoutMs(), DEFAULT_PROBE_TIMEOUT_MS),
+                Objects.requireNonNullElse(chain.getSwitchThresholdMs(), DEFAULT_SWITCH_THRESHOLD_MS),
+                tcp, tcp ? null : UdpEchoKeyUtil.getEchoKey());
+    }
+
     private static String normalizeStrategy(String strategy) {
         return strategy == null || strategy.isBlank() ? "fifo" : strategy.trim();
     }
@@ -431,7 +545,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 && Objects.equals(requested.getUdpEchoPort(), normalizeUdpEchoPort(chain.getUdpEchoPort()))
                 && Objects.equals(requested.getProbeIntervalMs(), chain.getProbeIntervalMs())
                 && Objects.equals(requested.getProbeTimeoutMs(), chain.getProbeTimeoutMs())
-                && Objects.equals(requested.getSwitchThresholdMs(), chain.getSwitchThresholdMs());
+                && Objects.equals(requested.getSwitchThresholdMs(), chain.getSwitchThresholdMs())
+                && Objects.equals(normalizeChainEngine(dto.getChainEngine(), chain.getChainEngine()),
+                        normalizeChainEngine(chain.getChainEngine(), "gost"));
     }
 
     private boolean sameTargetsForRename(ForwardChain requested, ForwardChain stored) {
@@ -463,12 +579,42 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         chain.setRemoteAddr(dto.getRemoteAddr());
         chain.setStrategy(normalizeStrategy(dto.getStrategy()));
         chain.setProtocol(dto.getProtocol() == null ? "tls" : dto.getProtocol());
+        String eng = normalizeChainEngine(dto.getChainEngine(), chain.getChainEngine() != null ? chain.getChainEngine() : "gost");
+        chain.setChainEngine(eng != null ? eng : "gost");
+        if (chain.getEffectiveEngine() == null) chain.setEffectiveEngine("gost");
         chain.setProbeMode(dto.getProbeMode());
         chain.setUdpEchoPort(normalizeUdpEchoPort(dto.getUdpEchoPort()));
         chain.setHopsJson(JSON.toJSONString(dto.getHops()));
         chain.setProbeIntervalMs(dto.getProbeIntervalMs());
         chain.setProbeTimeoutMs(dto.getProbeTimeoutMs());
         chain.setSwitchThresholdMs(dto.getSwitchThresholdMs());
+    }
+
+    @SerializeNodePorts
+    public synchronized R restoreGost(Long id, Long expectedRev) {
+        ForwardChain chain = getById(id);
+        if (chain == null || !Objects.equals(chain.getDesiredRev(), expectedRev) || hasJournal(id)
+                || !"nftables".equals(chain.getEffectiveEngine())) return R.err(409, "转发链状态已变更");
+        if (engineDeploymentService.awaitingConfirmation("chain", id)) return R.err(202, "原部署尚待核实");
+        if (!canDeployIngress(chain, chain.getInNodeId())) return R.err("节点无法确认暂停创建");
+        R fence = engineDeploymentService.fenceForwardChain(chain, true);
+        if (fence.getCode() != 0) return fence;
+        R retired = engineDeploymentService.retireForwardChain(id, true);
+        if (retired.getCode() != 0) return retired;
+        chain = getById(id);
+        ForwardChain recovery = JSON.parseObject(JSON.toJSONString(chain), ForwardChain.class);
+        recovery.setChainEngine("gost");
+        recovery.setEffectiveEngine(null);
+        beginJournal(chain, "edit", recovery);
+        if (!drain(id)) return pending(chain, "等待原探测服务清理");
+        chain.setChainEngine("gost");
+        chain.setEffectiveEngine(null);
+        JSONArray priorPaths = JSON.parseArray(chain.getPathsJson());
+        JSONObject prior = priorPaths == null || priorPaths.isEmpty() ? null : priorPaths.getJSONObject(validPathIndex(chain, priorPaths));
+        R result = deploy(chain, Collections.emptyMap(), prior);
+        if (result.getCode() != 0) return pending(chain, "等待 GOST 服务确认 " + result.getMsg());
+        clearJournal(id);
+        return R.ok(getById(id));
     }
 
     private R deploy(ForwardChain chain) {
@@ -493,6 +639,11 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
 
     private R deployOnSessions(ForwardChain chain, Map<Long, Set<Integer>> portsToAvoid, JSONObject recoveryPath,
                                List<ForwardChainDto.Hop> hops, ProbeSessions sessions) {
+        if ("nftables".equals(chain.getChainEngine()) && engineDeploymentService != null) {
+            return deployNftChain(chain, hops, portsToAvoid);
+        }
+        // Keep the persisted effective engine unchanged until ingress acknowledges the deployment.
+        chain.setEffectiveEngine(null);
         if ("quic".equals(chain.getProtocol()) || "udp".equals(chain.getProtocol())) {
             return deploySegmentedChain(chain, hops, portsToAvoid, recoveryPath, sessions);
         }
@@ -509,12 +660,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 : new HashSet<>(hops.get(hops.size() - 1).getNodeIds());
         JSONObject exitForwarder = multiTarget
                 ? GostUtil.buildChainForwarder(targets, normalizeStrategy(chain.getStrategy()),
-                        GostUtil.buildChainTargetHealth(chain.getProtocol(), chain.getProbeMode(),
-                                chain.getUdpEchoPort(),
-                                Objects.requireNonNullElse(chain.getProbeIntervalMs(), DEFAULT_PROBE_INTERVAL_MS),
-                                Objects.requireNonNullElse(chain.getProbeTimeoutMs(), DEFAULT_PROBE_TIMEOUT_MS),
-                                Objects.requireNonNullElse(chain.getSwitchThresholdMs(), DEFAULT_SWITCH_THRESHOLD_MS),
-                                true, null))
+                        chainTargetHealth(chain, true))
                 : null;
 
         for (String nodeKey : endpointPorts.keySet()) {
@@ -602,25 +748,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 }
 
                 Node node = nodeService.getById(combination.get(hopIndex));
-                JSONObject pathHop = new JSONObject();
-                pathHop.put("nodeId", node.getId());
-                pathHop.put("nodeName", node.getName());
-                pathHop.put("host", node.getServerIp());
-                pathHop.put("port", endpoint.getInteger("port"));
-                if (udpProbe && hopIndex == 0) pathHop.put("stunPort", endpoint.getInteger("stunPort"));
-                pathHop.put("endpointName", endpoint.getString("name"));
-                pathHop.put("suffixKey", suffixKey);
-                pathHops.add(pathHop);
+                pathHops.add(ChainPlanCompiler.pathHop(node, endpoint, udpProbe && hopIndex == 0));
             }
-
-            JSONObject path = new JSONObject();
-            path.put("name", pathName(chain.getId(), pathIndex));
-            path.put("hops", pathHops);
-            path.put("available", false);
-            path.put("latencyMs", null);
-            path.put("lastProbeTime", null);
-            path.put("error", null);
-            paths.add(path);
+            paths.add(ChainPlanCompiler.path(chain.getId(), pathIndex, pathHops));
         }
 
         JSONObject endpointConfig = new JSONObject();
@@ -688,20 +818,10 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         List<String> targets = ForwardChainTargets.effectiveTargets(chain);
         boolean multiTarget = targets.size() > 1;
         String strategy = normalizeStrategy(chain.getStrategy());
-        int probeIntervalMs = Objects.requireNonNullElse(chain.getProbeIntervalMs(), DEFAULT_PROBE_INTERVAL_MS);
-        int probeTimeoutMs = Objects.requireNonNullElse(chain.getProbeTimeoutMs(), DEFAULT_PROBE_TIMEOUT_MS);
-        int switchThresholdMs = Objects.requireNonNullElse(chain.getSwitchThresholdMs(), DEFAULT_SWITCH_THRESHOLD_MS);
         JSONObject relayExitForwarder = multiTarget || quicProbe
-                ? GostUtil.buildChainForwarder(targets, strategy,
-                        GostUtil.buildChainTargetHealth(chain.getProtocol(), chain.getProbeMode(),
-                                chain.getUdpEchoPort(), probeIntervalMs, probeTimeoutMs, switchThresholdMs, true, null))
-                : null;
+                ? GostUtil.buildChainForwarder(targets, strategy, chainTargetHealth(chain, true)) : null;
         JSONObject udpExitForwarder = multiTarget && splitUdp
-                ? GostUtil.buildChainForwarder(targets, strategy,
-                        GostUtil.buildChainTargetHealth(chain.getProtocol(), chain.getProbeMode(),
-                                chain.getUdpEchoPort(), probeIntervalMs, probeTimeoutMs, switchThresholdMs,
-                                false, UdpEchoKeyUtil.getEchoKey()))
-                : null;
+                ? GostUtil.buildChainForwarder(targets, strategy, chainTargetHealth(chain, false)) : null;
         int echoPort = normalizeUdpEchoPort(chain.getUdpEchoPort());
         List<String> echoTargets = udpProbe && UDP_ECHO.equals(chain.getProbeMode())
                 ? ForwardChainTargets.distinctHosts(targets).stream()
@@ -794,6 +914,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         GostDto ingress = configureIngress(chain, paths.getJSONObject(selected), false);
         if (!success(ingress) || !sessions.current()) return R.err("入口转发服务未确认：" + (ingress == null ? "节点无响应" : ingress.getMsg()));
         chain.setSelectedPathIndex(selected);
+        chain.setEffectiveEngine("gost");
         chain.setPathsJson(paths.toJSONString());
         chain.setLastProbeTime(0L);
         return updateById(chain) ? R.ok() : R.err("部署结果保存失败");
@@ -833,11 +954,22 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         return winner;
     }
 
-    private Integer allocateStagePort(Node node, Set<Integer> used) {
-        for (int port = node.getPortSta(); port <= node.getPortEnd(); port++) {
-            if (used.add(port)) return port;
+    private int remapSelectedPath(ForwardChain old, ForwardChain current) {
+        if (!Objects.equals(old.getInNodeId(),current.getInNodeId())) return 0;
+        if (sameTopology(old,current)) return Objects.requireNonNullElse(old.getSelectedPathIndex(),0);
+        JSONArray oldPaths = JSON.parseArray(old.getPathsJson());
+        if (oldPaths == null || oldPaths.isEmpty()) return 0;
+        List<Long> previous = pathNodes(oldPaths.getJSONObject(validPathIndex(old,oldPaths)));
+        List<ForwardChainDto.Hop> groups = JSON.parseArray(current.getHopsJson(),ForwardChainDto.Hop.class);
+        if (groups.size()!=previous.size()) return 0;
+        int index = 0;
+        for (int i=0; i<groups.size(); i++) {
+            List<Long> ids = groups.get(i).getNodeIds();
+            int position = ids.indexOf(previous.get(i));
+            if (position<0) return 0;
+            index = Math.addExact(Math.multiplyExact(index,ids.size()),position);
         }
-        return null;
+        return index;
     }
 
     private int validPathIndex(ForwardChain chain, JSONArray paths) {
@@ -849,7 +981,17 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         return !Objects.equals(chain.getStatus(), 0) || com.admin.common.utils.WebSocketServer.supportsProbe(node, "pausedIngress");
     }
 
+    private static boolean isNftChain(ForwardChain chain) {
+        return chain != null && ("nftables".equals(chain.getEffectiveEngine()) || "nftables".equals(chain.getChainEngine()));
+    }
+
     private GostDto configureIngress(ForwardChain chain, JSONObject path, boolean update) {
+        if (isNftChain(chain) && engineDeploymentService != null) {
+            JSONObject firstHop = path.getJSONArray("hops").getJSONObject(0);
+            Node entry = nodeService.getById(chain.getInNodeId());
+            return engineDeploymentService.updateChainEntryNextHop(chain, entry,
+                    firstHop.getString("host"), firstHop.getIntValue("port"));
+        }
         JSONObject hop = "udp".equals(chain.getProtocol()) ? path.getJSONArray("hops").getJSONObject(0) : null;
         List<String> targets = ForwardChainTargets.effectiveTargets(chain);
         String ingressTarget = targets.size() > 1
@@ -1003,6 +1145,10 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
     }
 
     private Map<Long, Set<Integer>> collectUsedPorts(ForwardChain chain) {
+        return collectUsedPorts(chain, nodeService::getById);
+    }
+
+    private Map<Long, Set<Integer>> collectUsedPorts(ForwardChain chain, java.util.function.Function<Long, Node> lookup) {
         Map<Long, Set<Integer>> used = portUsageService.collectUsedPorts(null, chain.getId());
         if (chain.getInNodeId() != null && chain.getInPort() != null) {
             used.computeIfAbsent(chain.getInNodeId(), k -> new HashSet<>()).add(chain.getInPort());
@@ -1011,7 +1157,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         if (hops != null && !hops.isEmpty()) {
             String remoteTargets = String.join(",", ForwardChainTargets.effectiveTargets(chain));
             for (Long exitNodeId : hops.get(hops.size() - 1).getNodeIds()) {
-                Node exitNode = nodeService.getById(exitNodeId);
+                Node exitNode = lookup.apply(exitNodeId);
                 if (exitNode == null) continue;
                 Long destinationId = exitNode.getId() != null ? exitNode.getId() : exitNodeId;
                 Set<Integer> forbidden = ForwardLoopGuard.forbiddenPorts(remoteTargets, exitNode, destinationId);
@@ -1035,7 +1181,21 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             for (int i = 0; i < paths.size(); i++) refs.add(new ResourceRef(entry,"route",paths.getJSONObject(i).getString("name")));
         }
         JSONObject ports = JSON.parseObject(chain.getEndpointPortsJson() == null ? "{}" : chain.getEndpointPortsJson());
-        if (Objects.equals(ports.getInteger("format"), 2)) {
+        int epFormat = ports.getIntValue("format");
+        if (epFormat == 3) {
+            JSONArray endpoints = ports.getJSONArray("endpoints");
+            if (endpoints != null) for (int i = 0; i < endpoints.size(); i++) {
+                JSONObject endpoint = endpoints.getJSONObject(i);
+                Long nodeId = endpoint.getLong("nodeId");
+                JSONObject probe = endpoint.getJSONObject("probe");
+                boolean isUdpProbe = probe != null ? !"tcp".equals(probe.getString("kind")) : usesUdpProbe(chain);
+                if (isUdpProbe && endpoint.getInteger("stunPort") != null) {
+                    refs.add(new ResourceRef(nodeId, "service", stunServiceName(endpoint)));
+                }
+            }
+            return new ArrayList<>(refs);
+        }
+        if (epFormat == 2) {
             JSONArray endpoints = ports.getJSONArray("endpoints");
             Set<Long> nodeIds = new HashSet<>();
             if (endpoints != null) for (int i = 0; i < endpoints.size(); i++) {
@@ -1059,6 +1219,164 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         return new ArrayList<>(refs);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineEligibilityService engineEligibilityService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineDeploymentService engineDeploymentService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.NodePortReservationService nodePortReservationService;
+
+    private static String normalizeChainEngine(String raw, String fallback) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return fallback != null ? fallback : "gost";
+        }
+        String v = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("gost".equals(v) || "nftables".equals(v)) {
+            return v;
+        }
+        return null;
+    }
+
+    private R deployNftChain(ForwardChain chain, List<ForwardChainDto.Hop> hops, Map<Long, Set<Integer>> portsToAvoid) {
+        Map<Long, Node> nodes = ChainPlanCompiler.loadChainNodes(chain.getInNodeId(), hops, nodeService::listByIds);
+        Node entry = nodes.get(chain.getInNodeId());
+        if (entry == null) return R.err("入口节点不存在");
+        List<List<Long>> combinations = new ArrayList<>();
+        expand(hops, 0, new ArrayList<>(), combinations);
+        Map<Long, Set<Integer>> usedPorts = collectUsedPorts(chain, nodes::get);
+        mergePorts(usedPorts, portsToAvoid);
+        List<String> targets = ForwardChainTargets.effectiveTargets(chain);
+        String strategy = normalizeStrategy(chain.getStrategy());
+        int family = ChainPlanCompiler.literalFamily(entry.getServerIp());
+        if (family == 0) return R.err("入口节点缺少有效的转发 IP");
+        List<Map<String, Object>> targetSpecs;
+        ChainPlanCompiler.ChainLayout layout;
+        try {
+            targetSpecs = ChainPlanCompiler.parseAndValidateTargets(String.join(",", targets), family);
+            layout = ChainPlanCompiler.layout(chain, combinations, nodes, usedPorts, family, targetSpecs.size());
+        } catch (IllegalArgumentException invalid) {
+            return R.err(invalid.getMessage());
+        }
+        var endpoints = layout.endpoints();
+        var paths = layout.paths();
+        var reservedPorts = layout.reservedPorts();
+        boolean udpProbe = usesUdpProbe(chain);
+        boolean independentTargets = ChainPlanCompiler.portsPerSuffix(strategy, targetSpecs.size()) > 1;
+        JSONObject health = targetSpecs.size() > 1 && !independentTargets ? chainTargetHealth(chain, !udpProbe) : null;
+        var rules = new ChainPlanCompiler.ChainRules(chain.getId(), family, strategy, targetSpecs, udpProbe, health);
+        Map<Long, List<ChainPlanCompiler.ChainRule>> nodePlanItems = new LinkedHashMap<>();
+        // Preserve the selected suffix on resume and same-topology edits.
+        if (!paths.isEmpty()) {
+            int selected = validPathIndex(chain, paths);
+            chain.setSelectedPathIndex(selected);
+            JSONObject firstHop = paths.getJSONObject(selected).getJSONArray("hops").getJSONObject(0);
+            int entryNextPort = firstHop.getIntValue("port");
+            if (independentTargets) {
+                JSONArray old = JSON.parseArray(chain.getPathsJson());
+                JSONObject prior = old == null || old.isEmpty() ? null : old.getJSONObject(validPathIndex(chain, old));
+                String last = prior == null ? null : configuredTarget(targets, prior.getString("activeTarget"));
+                int index = last == null ? 0 : targets.indexOf(last);
+                entryNextPort = endpoints.get(firstHop.getString("suffixKey")).getJSONArray("targetPorts").getIntValue(index);
+                paths.getJSONObject(selected).put("activeTarget", targets.get(index));
+            }
+            nodePlanItems.put(entry.getId(), rules.entry(entry, chain.getInPort(), SERVICE_PREFIX + chain.getId(),
+                    firstHop.getString("host"), entryNextPort));
+        }
+        String stunKey = udpProbe ? udpStunKey(chain, entry) : null;
+        int echoPort = normalizeUdpEchoPort(chain.getUdpEchoPort());
+        List<String> echoHosts = udpProbe && UDP_ECHO.equals(chain.getProbeMode())
+                ? ForwardChainTargets.distinctHosts(targets)
+                : List.of();
+        List<String> echoTargets = udpProbe && UDP_ECHO.equals(chain.getProbeMode())
+                ? echoHosts.stream().map(host -> formatAddress(host, echoPort)).toList()
+                : List.of();
+        // Before the first UDP listener is started, persist *all* cleanup names.
+        // A process interruption can otherwise strand a probe without an engine plan.
+        if (udpProbe && hasJournal(chain.getId())) {
+            List<ResourceRef> pending = endpoints.values().stream().map(ep ->
+                    new ResourceRef(ep.getLongValue("nodeId"), "service", stunServiceName(ep))).toList();
+            if (journal.update("UPDATE chain_cleanup SET resources=? WHERE chain_id=?",
+                    JSON.toJSONString(pending), chain.getId()) != 1) return R.err("探测清单写入失败");
+        }
+        if (udpProbe && nodePortReservationService != null && !reservedPorts.isEmpty()) {
+            String preResId = "pre-chain-" + chain.getId();
+            if (!nodePortReservationService.reservePorts("chain", chain.getId(), preResId, reservedPorts, "PREPARING")) {
+                return R.err("PORT_IN_USE: 转发链端口预留冲突");
+            }
+        }
+        Set<ResourceRef> previousProbes = new HashSet<>();
+        if (udpProbe && chain.getEndpointPortsJson() != null) {
+            JSONObject oldSnapshot = JSON.parseObject(chain.getEndpointPortsJson());
+            if (oldSnapshot != null && oldSnapshot.getIntValue("format") == 3
+                    && oldSnapshot.getJSONArray("endpoints") != null) {
+                for (JSONObject old : oldSnapshot.getJSONArray("endpoints").toJavaList(JSONObject.class)) {
+                    previousProbes.add(new ResourceRef(old.getLongValue("nodeId"), "service", stunServiceName(old)));
+                }
+            }
+        }
+        for (JSONObject ep : endpoints.values()) {
+            long nodeId = ep.getLongValue("nodeId");
+            Node node = nodes.get(nodeId);
+            JSONObject nextEp = layout.downstream(ep);
+            String nextHost = nextEp == null ? null : nodes.get(nextEp.getLongValue("nodeId")).getServerIp();
+            if (udpProbe) {
+                String nextProbe = nextEp == null ? null : formatAddress(nextHost, nextEp.getIntValue("stunPort"));
+                List<String> stageEchoTargets = nextEp == null ? echoTargets : List.of();
+                String echoKey = !stageEchoTargets.isEmpty() ? UdpEchoKeyUtil.getEchoKey() : null;
+                GostDto probeService = GostUtil.AddUdpProbeStage(nodeId, stunServiceName(ep),
+                        ep.getIntValue("stunPort"), nextProbe, stageEchoTargets, stunKey, echoKey);
+                // Fencing nft rules leaves the independent UDP probe running. Only
+                // refresh a duplicate that belongs to this chain's confirmed snapshot.
+                String probeName = stunServiceName(ep);
+                if (!success(probeService) && probeService != null
+                        && ("service already exists: " + probeName).equals(probeService.getMsg())
+                        && previousProbes.contains(new ResourceRef(nodeId, "service", probeName))) {
+                    probeService = GostUtil.deployUdpProbeStage(nodeId, probeName, ep.getIntValue("stunPort"),
+                            nextProbe, stageEchoTargets, stunKey, echoKey, true);
+                }
+                if (!success(probeService)) {
+                    return R.err("创建 UDP 探测中继失败：" + node.getName() + "，" + (probeService == null ? "节点无响应" : probeService.getMsg()));
+                }
+                if (nextEp == null && !echoHosts.isEmpty()) {
+                    ep.put("echoHosts", echoHosts);
+                }
+            }
+            Set<String> peers = layout.peers().getOrDefault(ep.getString("suffixKey"), Collections.emptySet());
+            nodePlanItems.computeIfAbsent(nodeId, k -> new ArrayList<>())
+                    .addAll(rules.endpoint(node, ep, peers, nextEp, nextHost));
+        }
+        // Persist the selected path and target only in the confirmed deployment transaction.
+        chain.setPathsJson(paths.toJSONString());
+        R depRes = engineDeploymentService.deployForwardChain(chain, entry, new ArrayList<>(endpoints.values()),
+                nodePlanItems, reservedPorts, "deploy");
+        if (depRes.getCode() == 0) {
+            ForwardChain fresh = getById(chain.getId());
+            if (fresh != null) {
+                if (udpProbe && !echoHosts.isEmpty() && fresh.getEndpointPortsJson() != null) {
+                    JSONObject epJson = JSON.parseObject(fresh.getEndpointPortsJson());
+                    if (epJson != null) {
+                        epJson.put("echoHosts", echoHosts);
+                        epJson.put("echoHostCount", echoHosts.size());
+                        fresh.setEndpointPortsJson(epJson.toJSONString());
+                        update(new LambdaUpdateWrapper<ForwardChain>().eq(ForwardChain::getId, fresh.getId())
+                                .set(ForwardChain::getEndpointPortsJson, fresh.getEndpointPortsJson()));
+                    }
+                }
+                chain.setEndpointPortsJson(fresh.getEndpointPortsJson());
+                chain.setEffectiveEngine(fresh.getEffectiveEngine());
+                chain.setDesiredRev(fresh.getDesiredRev());
+                chain.setConfirmedRev(fresh.getConfirmedRev());
+                chain.setPolicyEpoch(fresh.getPolicyEpoch());
+                if (hasJournal(chain.getId())) {
+                    recordPlan(fresh);
+                }
+            }
+        }
+        return depRes;
+    }
+
     private String deploymentBlock(ForwardChainDto dto) {
         var nodes = new LinkedHashSet<Long>();
         nodes.add(dto.getInNodeId());
@@ -1067,6 +1385,15 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             if (!com.admin.common.utils.WebSocketServer.online(node) || intents.blocksDeployment(node))
                 return "节点 " + node + " 离线或有未确认的资源清理";
         return null;
+    }
+
+    public synchronized void finishRecoveredChain(long id, long revision) {
+        ForwardChain current = getById(id);
+        if (current != null && Objects.equals(current.getConfirmedRev(), revision)
+                && hasJournal(id) && Set.of("create","edit").contains(kind(id))) {
+            segments.invalidate(id);
+            clearJournal(id);
+        }
     }
 
     private boolean hasJournal(long id) {
@@ -1126,6 +1453,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 if (!done) break;
             }
         }
+        if (refs.isEmpty() && nodePortReservationService != null) {
+            nodePortReservationService.releaseByReservationId("pre-chain-" + id);
+        }
         return refs.isEmpty();
     }
     private R pending(ForwardChain chain,String reason) {
@@ -1144,6 +1474,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         cleanupCursor = batch.isEmpty() ? 0 : batch.get(0);
         for (long id : batch) {
             try {
+                if (engineDeploymentService != null && engineDeploymentService.awaitingConfirmation("chain", id)) continue;
+                if ("delete".equals(kind(id)) && engineDeploymentService != null
+                        && engineDeploymentService.retireForwardChain(id, true).getCode() != 0) continue;
                 if (!drain(id)) continue;
                 if (!"edit".equals(kind(id))) { finishRemoval(id); continue; }
                 ForwardChain old=JSON.parseObject(journal.queryForObject("SELECT previous_config FROM chain_cleanup WHERE chain_id=?",String.class,id),ForwardChain.class);
@@ -1772,10 +2105,23 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             }
             JSONObject winner = paths.getJSONObject(selected);
             String desired = target;
-            boolean pinned = trusted(sessions) && success(WebSocketServer.withProbeSessions(sessions.ids(),
-                    () -> pinExit(chain, winner, targets, desired))) && sessions.current();
-            boolean ingressUncertain = pending || (pinned && selected != oldPath);
-            pending = !pinned || (ingressUncertain && (!success(WebSocketServer.withProbeSessions(sessions.ids(), () -> configureIngress(chain, winner, true))) || !sessions.current()));
+            boolean independent = isNftChain(chain) && engineDeploymentService != null;
+            boolean ingressUncertain;
+            if (independent) {
+                ingressUncertain = true;
+                GostDto ack = trusted(sessions) ? WebSocketServer.withProbeSessions(sessions.ids(),
+                        () -> engineDeploymentService.selectChainPair(chain, nodeService.getById(chain.getInNodeId()),
+                                winner, targets, desired)) : null;
+                pending = !success(ack) || !sessions.current();
+                if (pending) log.warn("转发链 {} 组合切换待确认: {}", chain.getId(),
+                        ack == null ? PROBE_SESSION_WARNING : ack.getMsg());
+            } else {
+                boolean pinned = trusted(sessions) && success(WebSocketServer.withProbeSessions(sessions.ids(),
+                        () -> pinExit(chain, winner, targets, desired))) && sessions.current();
+                ingressUncertain = pending || (pinned && selected != oldPath);
+                pending = !pinned || (ingressUncertain && (!success(WebSocketServer.withProbeSessions(sessions.ids(),
+                        () -> configureIngress(chain, winner, true))) || !sessions.current()));
+            }
             if (pending) {
                 failed = true;
                 selected = oldPath;
@@ -1783,7 +2129,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 // Restore the last confirmed combination when possible; otherwise retry next cycle.
                 ProbeSessions original = pathSessions.get(oldPath);
                 if (trusted(original) && oldTarget != null && WebSocketServer.withProbeSessions(original.ids(), () ->
-                        success(pinExit(chain, incumbent, targets, oldTarget)) && original.current()
+                        independent ? success(engineDeploymentService.selectChainPair(chain,
+                                nodeService.getById(chain.getInNodeId()), incumbent, targets, oldTarget)) && original.current()
+                                : success(pinExit(chain, incumbent, targets, oldTarget)) && original.current()
                                 && (!ingressUncertain || success(configureIngress(chain, incumbent, true))) && original.current())) pending = false;
             }
         }
@@ -1815,6 +2163,11 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         JSONArray hops = path.getJSONArray("hops");
         JSONObject exit = hops.getJSONObject(hops.size() - 1);
         long node = exit.getLongValue("nodeId");
+        if (isNftChain(chain) && engineDeploymentService != null) {
+            Node exitNode = nodeService.getById(node);
+            String suffixKey = exit.getString("suffixKey");
+            return engineDeploymentService.pinChainExitTarget(chain, exitNode, suffixKey, target);
+        }
         String name = exit.getString("endpointName");
         if (name == null) name = endpointName(chain.getId(), node);
         return GostUtil.selectChainExitTarget(node, name, exit.getIntValue("port"), chain.getProtocol(),
@@ -1847,6 +2200,8 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 if (port == null) throw new IllegalStateException("路径缺少 UDP 探测中继");
                 result = GostUtil.UdpProbeThroughChain(entryId, formatAddress(first.getString("host"), port), stunKey,
                         chain.getProbeTimeoutMs(), chain.getProbeMode(), UDP_ECHO.equals(chain.getProbeMode()) ? targetIndex : 0);
+            } else if (isNftChain(chain)) {
+                result = probeNftTcpChain(chain, path, tcpHost, tcpPort);
             } else {
                 result = GostUtil.TcpPingThroughChain(entryId, path.getString("name"), tcpHost, tcpPort, chain.getProbeTimeoutMs());
             }
@@ -1877,6 +2232,129 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             path.put("error", "探测失败：" + e.getMessage());
         }
         path.put("lastProbeTime", System.currentTimeMillis());
+    }
+
+    private int resolveHopProbePort(ForwardChain chain, JSONObject hop) {
+        if (hop != null && hop.getInteger("stunPort") != null && hop.getIntValue("stunPort") > 0) {
+            return hop.getIntValue("stunPort");
+        }
+        if (chain != null && chain.getEndpointPortsJson() != null && hop != null) {
+            JSONObject epJson = JSON.parseObject(chain.getEndpointPortsJson());
+            JSONArray endpoints = epJson != null ? epJson.getJSONArray("endpoints") : null;
+            String suffixKey = hop.getString("suffixKey");
+            if (endpoints != null && suffixKey != null) {
+                for (int i = 0; i < endpoints.size(); i++) {
+                    JSONObject ep = endpoints.getJSONObject(i);
+                    if (ep != null && suffixKey.equals(ep.getString("suffixKey"))) {
+                        return ep.getIntValue("stunPort");
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    private GostDto probeNftTcpChain(ForwardChain chain, JSONObject path, String tcpHost, int tcpPort) {
+        GostDto out = new GostDto();
+        out.setCode(1);
+        JSONArray hops = path.getJSONArray("hops");
+        if (hops == null || hops.isEmpty()) {
+            out.setMsg("转发链缺少跳点");
+            return out;
+        }
+        long entryId = chain.getInNodeId();
+        long rev = chain.getConfirmedRev() != null && chain.getConfirmedRev() > 0 ? chain.getConfirmedRev() : 1L;
+        String roundId = UUID.randomUUID().toString();
+        String nonce = UUID.randomUUID().toString();
+        String suffixKey = hops.getJSONObject(0).getString("suffixKey");
+        String targetRef = formatAddress(tcpHost, tcpPort);
+
+        JSONObject scope = new JSONObject();
+        scope.put("chainId", chain.getId());
+        scope.put("deploymentId", "op-chain-" + chain.getId() + "-" + rev);
+        scope.put("revision", rev);
+        scope.put("roundId", roundId);
+        scope.put("session", "");
+        scope.put("source", entryId);
+        scope.put("destination", 0L);
+        scope.put("suffix", suffixKey == null ? "" : suffixKey);
+        scope.put("targetRef", targetRef);
+        scope.put("nonce", nonce);
+        List<String> tickets = new ArrayList<>(Collections.nCopies(hops.size(), null));
+        for (int i = hops.size() - 1; i >= 0; i--) {
+            JSONObject hop = hops.getJSONObject(i);
+            long hopNodeId = hop.getLongValue("nodeId");
+            int probePort = resolveHopProbePort(chain, hop);
+            if (probePort <= 0) {
+                out.setMsg("节点 #" + hopNodeId + " 缺少 TCP 探测端口");
+                return out;
+            }
+            JSONObject issueReq = new JSONObject();
+            issueReq.put("action", "issue");
+            issueReq.put("scope", scope);
+            issueReq.put("listenPort", probePort);
+            issueReq.put("allowedKind", "TCP_CHAIN");
+            if (i == hops.size() - 1) {
+                issueReq.put("targetHost", tcpHost);
+                issueReq.put("targetPort", tcpPort);
+            } else {
+                JSONObject nextHop = hops.getJSONObject(i + 1);
+                issueReq.put("nextHost", nextHop.getString("host"));
+                issueReq.put("nextPort", resolveHopProbePort(chain, nextHop));
+            }
+            GostDto issued = WebSocketServer.send_msg(hopNodeId, issueReq, "NftProbeTcpSegment", "nftProbeV1");
+            JSONObject issuedData = issued == null || issued.getData() == null ? null
+                    : JSON.parseObject(JSON.toJSONString(issued.getData()));
+            String ticket = issuedData != null ? issuedData.getString("ticket") : null;
+            if (issued == null || !Integer.valueOf(0).equals(issued.getCode()) || ticket == null || ticket.isBlank()) {
+                out.setMsg(issued != null && issued.getMsg() != null ? issued.getMsg() : "探测授权下发失败");
+                return out;
+            }
+            tickets.set(i, ticket);
+        }
+
+        JSONObject firstHop = hops.getJSONObject(0);
+        int firstProbePort = resolveHopProbePort(chain, firstHop);
+        List<Map<String, Object>> remainingHops = new ArrayList<>();
+        for (int i = 1; i < hops.size(); i++) {
+            JSONObject h = hops.getJSONObject(i);
+            remainingHops.add(Map.of("ip", h.getString("host"), "port", resolveHopProbePort(chain, h)));
+        }
+        JSONObject probeReq = new JSONObject();
+        probeReq.put("action", "probeChain");
+        probeReq.put("addr", formatAddress(firstHop.getString("host"), firstProbePort));
+        probeReq.put("hops", remainingHops);
+        probeReq.put("scope", scope);
+        probeReq.put("ticket", tickets.get(0));
+        if (tickets.size() > 1) {
+            probeReq.put("hopTickets", tickets.subList(1, tickets.size()));
+        }
+        probeReq.put("timeoutMs", chain.getProbeTimeoutMs());
+
+        GostDto resp = WebSocketServer.send_msg(entryId, probeReq, "NftProbeTcpChain", "nftProbeV1");
+        if (resp == null) {
+            out.setMsg("入口节点未响应");
+            return out;
+        }
+        JSONObject rawData = resp.getData() == null ? new JSONObject()
+                : JSON.parseObject(JSON.toJSONString(resp.getData()));
+        boolean up = Integer.valueOf(0).equals(resp.getCode()) && "UP".equals(rawData.getString("state"));
+        boolean inconclusive = "UNKNOWN".equals(rawData.getString("state"));
+        JSONObject normalized = new JSONObject();
+        normalized.put("success", up);
+        if (rawData.get("latencyMs") != null) {
+            normalized.put("averageTime", rawData.get("latencyMs"));
+        }
+        normalized.put("inconclusive", inconclusive);
+        normalized.put("dataFailure", rawData.getBooleanValue("dataFailure"));
+        String errMsg = rawData.getString("errorMessage");
+        if (errMsg == null) errMsg = rawData.getString("reason");
+        if (errMsg == null && !up) errMsg = resp.getMsg();
+        normalized.put("errorMessage", errMsg);
+        out.setCode(resp.getCode() != null ? resp.getCode() : 1);
+        out.setMsg(resp.getMsg());
+        out.setData(normalized);
+        return out;
     }
 
     // A pending acknowledgement can change without a redeployment or updated_time change.
@@ -1944,27 +2422,11 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
     private String autherName(Long chainId, Long nodeId) { return "fc_auth_" + chainId + "_" + nodeId; }
     private String authUsername(Long chainId, Long nodeId) { return "fc_" + chainId + "_" + nodeId; }
     private String authPassword(Long chainId, Node node) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] bytes = digest.digest((node.getSecret() + ":flux-chain:" + chainId + ":" + node.getId()).getBytes(StandardCharsets.UTF_8));
-            StringBuilder out = new StringBuilder();
-            for (byte b : bytes) out.append(String.format("%02x", b));
-            return out.toString();
-        } catch (NoSuchAlgorithmException e) { throw new IllegalStateException("SHA-256不可用", e); }
+        return sha256Hex(node.getSecret() + ":flux-chain:" + chainId + ":" + node.getId());
     }
 
     private String endpointName(Long chainId, Long nodeId) { return "fcx_" + chainId + "_" + nodeId; }
-    private String stageEndpointName(Long chainId, String suffixHash) { return "fcx_" + chainId + "_" + suffixHash; }
     private String stageChainName(Long chainId, String suffixHash) { return "fcstage_" + chainId + "_" + suffixHash; }
-    private String pathName(Long chainId, int index) { return "fcroute_" + chainId + "_" + index; }
     private String formatAddress(String host, Integer port) { return host != null && host.contains(":") && !host.startsWith("[") ? "[" + host + "]:" + port : host + ":" + port; }
-    private String sha256Hex(String value) {
-        try {
-            byte[] bytes = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
-            StringBuilder out = new StringBuilder();
-            for (byte b : bytes) out.append(String.format("%02x", b));
-            return out.toString();
-        } catch (NoSuchAlgorithmException e) { throw new IllegalStateException("SHA-256不可用", e); }
-    }
     private boolean success(GostDto result) { return result != null && result.getCode() != null && result.getCode() == 0; }
 }

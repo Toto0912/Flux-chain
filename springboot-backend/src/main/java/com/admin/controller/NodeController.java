@@ -65,4 +65,20 @@ public class NodeController extends BaseController {
         return nodeService.getInstallCommand(id);
     }
 
+    @LogAnnotation
+    @RequireRole
+    @PostMapping("/nft/verify")
+    public R verifyNft(@RequestBody Map<String, Object> params) {
+        Long id = Long.valueOf(params.get("id").toString());
+        return nodeService.verifyNodeNft(id);
+    }
+
+    @LogAnnotation
+    @RequireRole
+    @PostMapping("/nft/impact")
+    public R nftImpact(@RequestBody Map<String, Object> params) {
+        Long id = Long.valueOf(params.get("id").toString());
+        return nodeService.getNodeNftImpact(id);
+    }
+
 }

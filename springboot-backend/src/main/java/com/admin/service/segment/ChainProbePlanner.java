@@ -59,7 +59,7 @@ public final class ChainProbePlanner {
         "nodeId", "nodeName", "host", "port", "stunPort", "endpointName", "suffixKey"
     );
     private static final Set<String> ENDPOINT_FIELDS = Set.of(
-        "nodeId", "name", "port", "stunPort", "suffixKey", "suffixNodeIds", "udpServiceName", "chainName", "echoHosts"
+        "nodeId", "name", "port", "stunPort", "suffixKey", "suffixNodeIds", "udpServiceName", "chainName", "echoHosts", "probe"
     );
 
     boolean isolated(String id) {
@@ -115,11 +115,13 @@ public final class ChainProbePlanner {
         var stages = new HashMap<String, JSONObject>();
         boolean split = Set.of("udp", "quic").contains(c.getProtocol());
         boolean udp = "udp".equals(c.getProtocol()) && (echo || stun);
+        boolean nft = "nftables".equals(c.getEffectiveEngine()) || "nftables".equals(c.getChainEngine());
         String transport = "udp".equals(c.getProtocol()) && !udp ? "tcp" : c.getProtocol();
         String scope = udp ? "UDP_CHANNEL" : "udp".equals(c.getProtocol()) ? "COMPANION_TCP" : "RELAY";
         var names = new HashSet<String>();
         var listeners = new HashSet<List<Long>>();
-        if (split && ports.getIntValue("format") == 2 && ports.getJSONArray("endpoints") != null) {
+        int fmt = ports.getIntValue("format");
+        if (split && (fmt == 2 || fmt == 3) && ports.getJSONArray("endpoints") != null) {
             for (var ep : ports.getJSONArray("endpoints").toJavaList(JSONObject.class)) {
                 if (!names.add(ep.getString("name")) ||
                     !listeners.add(List.of(ep.getLongValue("nodeId"), ep.getLongValue("port")))) invalid = true;
@@ -173,6 +175,16 @@ public final class ChainProbePlanner {
                     suffix = ids.subList(k, depth).stream().map(String::valueOf).collect(Collectors.joining("_"));
                     var ep = stages.get(suffix);
                     uniform &= ep != null && ENDPOINT_FIELDS.containsAll(ep.keySet());
+                    if (ep != null && ep.containsKey("probe")) {
+                        JSONObject probe = ep.getJSONObject("probe");
+                        boolean known = fmt == 3 && nft && probe != null &&
+                                Set.of("kind", "port", "service").equals(probe.keySet()) &&
+                                Objects.equals(probe.getString("kind"), Objects.requireNonNullElse(c.getProbeMode(), "tcp")) &&
+                                Objects.equals(probe.getString("service"), ep.getString("name") + "_probe") &&
+                                probe.getIntValue("port") > 0 && probe.getIntValue("port") == ep.getIntValue("stunPort");
+                        uniform &= known;
+                        if (probe == null || probe.getIntValue("port") != ep.getIntValue("stunPort")) invalid = true;
+                    }
                     name = hop.getString("endpointName");
                     valid &=
                         ep != null &&
@@ -184,7 +196,7 @@ public final class ChainProbePlanner {
                         port == ep.getIntValue("port") &&
                         ep.getJSONArray("suffixNodeIds") != null &&
                         ids.subList(k, depth).equals(ep.getJSONArray("suffixNodeIds").toJavaList(Long.class));
-                    if (udp) {
+                    if (udp || nft) {
                         port = ep == null ? 0 : ep.getIntValue("stunPort");
                         valid &= k > 0 || port == hop.getIntValue("stunPort");
                     }

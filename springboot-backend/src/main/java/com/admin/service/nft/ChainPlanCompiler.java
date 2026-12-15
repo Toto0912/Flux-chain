@@ -1,0 +1,592 @@
+package com.admin.service.nft;
+
+import com.admin.common.dto.ForwardChainDto;
+import com.admin.entity.*;
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONArray;
+import com.alibaba.fastjson2.JSONObject;
+import org.springframework.stereotype.Service;
+
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.stream.Collectors;
+
+@Service
+public class ChainPlanCompiler {
+
+    public static final int FORMAT_LEGACY = 1;
+    public static final int FORMAT_SEGMENTED_V2 = 2;
+    public static final int FORMAT_NFT_V3 = 3;
+
+    public static Map<Long, Node> loadChainNodes(Long entry, List<ForwardChainDto.Hop> hops,
+            java.util.function.Function<Collection<Long>, List<Node>> loader) {
+        Set<Long> ids = new LinkedHashSet<>();
+        ids.add(entry);
+        for (var hop : hops) ids.addAll(hop.getNodeIds());
+        ids.remove(null);
+        Map<Long, Node> nodes = new HashMap<>();
+        if (!ids.isEmpty()) for (Node n : loader.apply(ids)) nodes.put(n.getId(), n);
+        return nodes;
+    }
+
+    public static int[] suffixesPerNode(List<ForwardChainDto.Hop> hops) {
+        int[] counts = new int[hops.size()];
+        int downstream = 1;
+        for (int i = hops.size() - 1; i >= 0; i--) {
+            counts[i] = downstream;
+            downstream = (int) Math.min(65536, (long) downstream * hops.get(i).getNodeIds().size());
+        }
+        return counts;
+    }
+
+    public static int portsPerSuffix(String strategy, int targetCount) {
+        return "latency".equals(strategy == null ? null : strategy.trim()) ? Math.max(1, targetCount) : 1;
+    }
+
+    public static String stageEndpointName(Long chainId, String suffixHash) { return "fcx_" + chainId + "_" + suffixHash; }
+    public static String pathName(Long chainId, int index) { return "fcroute_" + chainId + "_" + index; }
+
+    public static Integer allocateStagePort(Node node, Set<Integer> used) {
+        for (int port = node.getPortSta(); port <= node.getPortEnd(); port++) {
+            if (used.add(port)) return port;
+        }
+        return null;
+    }
+
+    public static JSONObject pathHop(Node node, JSONObject endpoint, boolean includeProbe) {
+        JSONObject pathHop = new JSONObject();
+        pathHop.put("nodeId", node.getId());
+        pathHop.put("nodeName", node.getName());
+        pathHop.put("host", node.getServerIp());
+        pathHop.put("port", endpoint.getInteger("port"));
+        if (includeProbe) pathHop.put("stunPort", endpoint.getInteger("stunPort"));
+        pathHop.put("endpointName", endpoint.getString("name"));
+        pathHop.put("suffixKey", endpoint.getString("suffixKey"));
+        return pathHop;
+    }
+
+    public static JSONObject path(long chainId, int pathIndex, JSONArray pathHops) {
+        JSONObject path = new JSONObject();
+        path.put("name", pathName(chainId, pathIndex));
+        path.put("hops", pathHops);
+        path.put("available", false);
+        path.put("latencyMs", null);
+        path.put("lastProbeTime", null);
+        path.put("error", null);
+        return path;
+    }
+
+    public record ChainLayout(Map<String, JSONObject> endpoints, JSONArray paths,
+                              Map<Long, Collection<Integer>> reservedPorts, Map<String, Set<String>> peers) {
+        public JSONObject downstream(JSONObject endpoint) {
+            String key = endpoint.getString("suffixKey");
+            int split = key.indexOf('_');
+            return split < 0 ? null : Objects.requireNonNull(endpoints.get(key.substring(split + 1)));
+        }
+    }
+
+    // Work on a deployment-local port inventory. Shared suffixes and their peer
+    // sets are built once, while each complete route retains its own hops.
+    public static ChainLayout layout(ForwardChain chain, List<List<Long>> combinations, Map<Long, Node> nodes,
+                                     Map<Long, Set<Integer>> usedPorts, int family, int targetCount) {
+        Node entry = nodes.get(chain.getInNodeId());
+        LinkedHashMap<String, JSONObject> endpoints = new LinkedHashMap<>();
+        JSONArray paths = new JSONArray();
+        Map<Long, Collection<Integer>> reservedPorts = new LinkedHashMap<>();
+        reservedPorts.put(entry.getId(), new ArrayList<>(List.of(chain.getInPort())));
+        Map<String, Set<String>> peers = new HashMap<>();
+        int width = portsPerSuffix(chain.getStrategy(), targetCount);
+        for (int pathIndex = 0; pathIndex < combinations.size(); pathIndex++) {
+            List<Long> combination = combinations.get(pathIndex);
+            JSONArray pathHops = new JSONArray();
+            for (int hopIndex = 0; hopIndex < combination.size(); hopIndex++) {
+                List<Long> suffix = combination.subList(hopIndex, combination.size());
+                String suffixKey = suffix.stream().map(String::valueOf).collect(Collectors.joining("_"));
+                Long nodeId = combination.get(hopIndex);
+                Node node = nodes.get(nodeId);
+                if (node == null || literalFamily(node.getServerIp()) != family)
+                    throw new IllegalArgumentException("节点 #" + nodeId + " 不存在或转发地址族不匹配");
+                Node peer = hopIndex == 0 ? entry : nodes.get(combination.get(hopIndex - 1));
+                peers.computeIfAbsent(suffixKey, k -> new LinkedHashSet<>()).add(peer.getServerIp().trim());
+                JSONObject endpoint = endpoints.get(suffixKey);
+                if (endpoint == null) {
+                    Set<Integer> used = usedPorts.computeIfAbsent(nodeId, k -> new HashSet<>());
+                    Integer port = allocateStagePort(node, used);
+                    if (port == null) throw new IllegalArgumentException("候选节点端口范围已用尽");
+                    Integer probePort = allocateStagePort(node, used);
+                    if (probePort == null) throw new IllegalArgumentException("候选节点探测端口范围已用尽");
+                    reservedPorts.computeIfAbsent(nodeId, k -> new ArrayList<>()).add(port);
+                    reservedPorts.get(nodeId).add(probePort);
+                    String name = stageEndpointName(chain.getId(), sha256Hex(suffixKey));
+                    endpoint = new JSONObject();
+                    endpoint.put("suffixKey", suffixKey);
+                    endpoint.put("nodeId", nodeId);
+                    endpoint.put("name", name);
+                    endpoint.put("udpServiceName", name + "_udp");
+                    endpoint.put("port", port);
+                    endpoint.put("stunPort", probePort);
+                    if (width > 1) {
+                        JSONArray ports = new JSONArray();
+                        ports.add(port);
+                        for (int t = 1; t < width; t++) {
+                            Integer p = allocateStagePort(node, used);
+                            if (p == null) throw new IllegalArgumentException("节点 " + node.getName() + " 缺少目标独立转发端口");
+                            reservedPorts.get(nodeId).add(p);
+                            ports.add(p);
+                        }
+                        endpoint.put("targetPorts", ports);
+                    }
+                    endpoint.put("probe", Map.of("kind", chain.getProbeMode() == null ? "tcp" : chain.getProbeMode(),
+                            "port", probePort, "service", name + "_probe"));
+                    endpoint.put("suffixNodeIds", new ArrayList<>(suffix));
+                    endpoints.put(suffixKey, endpoint);
+                }
+                pathHops.add(pathHop(node, endpoint, true));
+            }
+            paths.add(path(chain.getId(), pathIndex, pathHops));
+        }
+        return new ChainLayout(endpoints, paths, reservedPorts, peers);
+    }
+
+    // Draft keys are local to the chain. The durable owner revision is allocated
+    // by the deployment service before the final resource ID is constructed.
+    public record ChainRule(String key, Map<String, Object> item) {
+        Map<String, Object> stamp(long chainId, long rev) {
+            item.put("generation", rev);
+            item.put("resourceId", "ch-" + chainId + "-" + key + "-" + item.get("transport") + "-g" + rev);
+            return item;
+        }
+    }
+
+    public record ChainRules(long chainId, int family, String strategy, List<Map<String, Object>> targets,
+                             boolean udpProbe, JSONObject health) {
+        private Map<String, Object> base(Node node, int port, String transport, String role, String name) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("ownerKind", "chain");
+            item.put("ownerId", chainId);
+            item.put("role", role);
+            item.put("engine", "nftables");
+            item.put("family", family);
+            item.put("transport", transport);
+            item.put("listen", Map.of("ip", node.getServerIp(), "port", port));
+            item.put("snat", node.getServerIp());
+            item.put("billing", "entry".equals(role) ? "chain" : "diagnostic");
+            item.put("serviceName", name);
+            item.put("leaseSeconds", 120);
+            return item;
+        }
+
+        public List<ChainRule> entry(Node entry, int port, String name, String nextHost, int nextPort) {
+            List<ChainRule> items = new ArrayList<>(2);
+            for (String transport : List.of("tcp", "udp")) {
+                var item = base(entry, port, transport, "entry", name + "_" + transport);
+                item.put("next", Map.of("ip", nextHost, "port", nextPort));
+                items.add(new ChainRule("entry", item));
+            }
+            return items;
+        }
+
+        public List<ChainRule> endpoint(Node node, JSONObject ep, Set<String> peers, JSONObject next, String nextHost) {
+            int width = portsPerSuffix(strategy, targets.size());
+            List<ChainRule> items = new ArrayList<>(2 * width);
+            for (String transport : List.of("tcp", "udp")) {
+                boolean udp = "udp".equals(transport);
+                for (int t = 0; t < width; t++) {
+                    String key = ep.getString("suffixKey") + (t == 0 ? "" : "_t" + (t + 1));
+                    String name = t == 0 ? ep.getString(udp ? "udpServiceName" : "name")
+                            : stageEndpointName(chainId, sha256Hex(key)) + (udp ? "_udp" : "");
+                    var item = base(node, port(ep, t), transport, next == null ? "exit" : "relay", name);
+                    if (!peers.isEmpty()) item.put("allowedPeers", new ArrayList<>(peers));
+                    item.put("probePort", t == 0 && !udpProbe && !udp ? ep.getIntValue("stunPort") : 0);
+                    if (next == null) {
+                        item.put("targets", width > 1 ? List.of(targets.get(t)) : targets);
+                        item.put("strategy", width > 1 ? "fifo" : strategy);
+                        if (health != null && width == 1) item.put("targetHealth", health);
+                    } else {
+                        item.put("next", Map.of("ip", nextHost, "port", port(next, t)));
+                    }
+                    items.add(new ChainRule(key, item));
+                }
+            }
+            return items;
+        }
+
+        private int port(JSONObject ep, int target) {
+            return target == 0 ? ep.getIntValue("port") : ep.getJSONArray("targetPorts").getIntValue(target);
+        }
+    }
+
+    public int detectEndpointPortsFormat(String json) {
+        if (json == null || json.trim().isEmpty()) {
+            return FORMAT_LEGACY;
+        }
+        try {
+            JSONObject obj = JSON.parseObject(json);
+            if (obj == null) {
+                return -1;
+            }
+            if (obj.containsKey("format")) {
+                int fmt = obj.getIntValue("format");
+                if (fmt < 1 || fmt > FORMAT_NFT_V3) {
+                    return -1; // Unknown format -> refuse write/cleanup
+                }
+                return fmt;
+            }
+            if (obj.containsKey("endpoints")) {
+                return FORMAT_SEGMENTED_V2;
+            }
+            return FORMAT_LEGACY;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /**
+     * Unified reader for endpoint_ports_json across format 1 (legacy nodeId->port map),
+     * format 2 (GOST segmented endpoints), and format 3 (nftables full-chain).
+     * Unknown formats (>3) return an empty set rather than misinterpreting "format" as a nodeId.
+     */
+    public Map<Long, Set<Integer>> collectPortsByNode(String endpointPortsJson, long nowMillis) {
+        int fmt = detectEndpointPortsFormat(endpointPortsJson);
+        if (fmt < 0) {
+            return Collections.emptyMap();
+        }
+        JSONObject obj = JSON.parseObject(endpointPortsJson);
+        if (obj == null) {
+            return Collections.emptyMap();
+        }
+        Map<Long, Set<Integer>> out = new HashMap<>();
+        if (fmt == FORMAT_LEGACY) {
+            for (String key : obj.keySet()) {
+                if ("retiredPorts".equals(key)) {
+                    collectRetiredPorts(obj.getJSONObject("retiredPorts"), out, nowMillis);
+                    continue;
+                }
+                try {
+                    long nodeId = Long.parseLong(key);
+                    int port = obj.getIntValue(key);
+                    if (nodeId > 0 && port > 0) {
+                        out.computeIfAbsent(nodeId, k -> new HashSet<>()).add(port);
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            return out;
+        }
+
+        collectRetiredPorts(obj.getJSONObject("retiredPorts"), out, nowMillis);
+        JSONArray endpoints = obj.getJSONArray("endpoints");
+        if (endpoints != null) {
+            for (int i = 0; i < endpoints.size(); i++) {
+                JSONObject ep = endpoints.getJSONObject(i);
+                if (ep == null) continue;
+                long nodeId = ep.getLongValue("nodeId");
+                int port = ep.getIntValue("port");
+                int stunPort = ep.getIntValue("stunPort");
+                if (nodeId > 0 && port > 0) {
+                    out.computeIfAbsent(nodeId, k -> new HashSet<>()).add(port);
+                }
+                if (nodeId > 0 && stunPort > 0) {
+                    out.computeIfAbsent(nodeId, k -> new HashSet<>()).add(stunPort);
+                }
+                JSONArray targetPorts = ep.getJSONArray("targetPorts");
+            if (nodeId > 0 && targetPorts != null) {
+                for (int iPort = 0; iPort < targetPorts.size(); iPort++) {
+                    int p = targetPorts.getIntValue(iPort);
+                    if (p > 0 && p <= 65535) out.computeIfAbsent(nodeId, k -> new HashSet<>()).add(p);
+                }
+            }
+            JSONObject probe = ep.getJSONObject("probe");
+                if (probe != null && nodeId > 0 && probe.getIntValue("port") > 0) {
+                    out.computeIfAbsent(nodeId, k -> new HashSet<>()).add(probe.getIntValue("port"));
+                }
+            }
+        }
+        return out;
+    }
+
+    private void collectRetiredPorts(JSONObject retired, Map<Long, Set<Integer>> out, long nowMillis) {
+        if (retired == null) return;
+        for (String nodeKey : retired.keySet()) {
+            long nodeId;
+            try {
+                nodeId = Long.parseLong(nodeKey);
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            JSONArray arr = retired.getJSONArray(nodeKey);
+            if (arr == null) continue;
+            for (int i = 0; i < arr.size(); i++) {
+                JSONObject entry = arr.getJSONObject(i);
+                if (entry == null) continue;
+                if (entry.getLongValue("expiresAt") > nowMillis && entry.getIntValue("port") > 0) {
+                    out.computeIfAbsent(nodeId, k -> new HashSet<>()).add(entry.getIntValue("port"));
+                }
+            }
+        }
+    }
+
+    /**
+     * Compiles an ordinary type=1 port forward into per-protocol (TCP + UDP) nftables plan items
+     * sharing the same listen port and revision.
+     */
+    record Targets(int family, List<Map<String, Object>> items) {}
+    record ForwardInputs(Targets targets, String tcpListenIp, String udpListenIp, Object health) {}
+
+    ForwardInputs prepareForward(Forward forward, Tunnel tunnel) {
+        if (forward == null || tunnel == null) throw new IllegalArgumentException("INVALID_PLAN: 转发或隧道不能为空");
+        Targets targets = parseTargets(forward.getRemoteAddr(), 0);
+        String tcp = normalizeAndValidateListenIp(tunnel.getTcpListenAddr(), targets.family(), "tcpListenAddr");
+        String udp = normalizeAndValidateListenIp(tunnel.getUdpListenAddr(), targets.family(), "udpListenAddr");
+        String config = forward.getTargetHealthConfig();
+        Object health = targets.items().size() > 1 && config != null && !config.isBlank()
+                ? com.admin.common.utils.GostUtil.forwardHealthSettings(forward.getRemoteAddr(), forward.getStrategy(), config)
+                : null;
+        return new ForwardInputs(targets, tcp, udp, health);
+    }
+
+    List<Map<String, Object>> compileOrdinaryForwardItems(Forward forward, ForwardInputs inputs, Long userTunnelId,
+                                                         long revision, long meterEpoch, String bindingId, int leaseSeconds) {
+        List<Map<String, Object>> items = new ArrayList<>(2);
+        for (String transport : List.of("tcp", "udp")) {
+            String listenIp = "tcp".equals(transport) ? inputs.tcpListenIp() : inputs.udpListenIp();
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("resourceId", "fwd-" + forward.getId() + "-" + transport + "-g" + revision);
+            item.put("ownerKind", "forward");
+            item.put("ownerId", forward.getId());
+            item.put("role", "forward");
+            item.put("engine", "nftables");
+            item.put("family", inputs.targets().family());
+            item.put("transport", transport);
+            item.put("listen", Map.of("ip", listenIp, "port", forward.getInPort()));
+            item.put("targets", inputs.targets().items());
+            if (inputs.health() != null) item.put("targetHealth", inputs.health());
+            item.put("strategy", forward.getStrategy() == null ? "fifo" : forward.getStrategy());
+            item.put("billing", "account");
+            item.put("bindingId", bindingId);
+            item.put("meterEpoch", meterEpoch);
+            item.put("generation", revision);
+            item.put("leaseSeconds", leaseSeconds);
+            item.put("paused", Objects.equals(forward.getStatus(), 0));
+            item.put("serviceName", forward.getId() + "_" + forward.getUserId() + "_" + Objects.requireNonNullElse(userTunnelId, 0L) + "_" + transport);
+            items.add(item);
+        }
+        return items;
+    }
+
+    /**
+     * Compiles a format=3 endpoint_ports_json document for a native UDP forward chain
+     * running under full-chain nftables.
+     */
+    public JSONObject buildFormat3Snapshot(
+            long chainId,
+            String deploymentId,
+            long confirmedRevision,
+            long policyEpoch,
+            Node entryNode,
+            int entryPort,
+            List<JSONObject> compiledEndpoints) {
+        JSONObject root = new JSONObject();
+        root.put("format", FORMAT_NFT_V3);
+        root.put("engine", "nftables");
+        root.put("deploymentId", deploymentId);
+        root.put("confirmedRevision", confirmedRevision);
+        root.put("policyEpoch", policyEpoch);
+        JSONObject entry = new JSONObject();
+        entry.put("nodeId", entryNode.getId());
+        entry.put("port", entryPort);
+        entry.put("host", entryNode.getServerIp());
+        root.put("entry", entry);
+        root.put("endpoints", compiledEndpoints);
+        root.put("draining", new JSONArray());
+        root.put("retiredPorts", new JSONObject());
+        return root;
+    }
+
+    public static String sha256Hex(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(md.digest(input.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public static String normalizeAndValidateListenIp(String raw, int family, String fieldName) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return family == 6 ? "::" : "0.0.0.0";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length() > 2) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
+        }
+        if ("0.0.0.0".equals(trimmed)) {
+            if (family != 4) {
+                throw new IllegalArgumentException("FAMILY_MISMATCH: " + fieldName + " (0.0.0.0) 与 IPv6 目标族不匹配");
+            }
+            return "0.0.0.0";
+        }
+        if ("::".equals(trimmed)) {
+            if (family != 6) {
+                throw new IllegalArgumentException("FAMILY_MISMATCH: " + fieldName + " (::) 与 IPv4 目标族不匹配");
+            }
+            return "::";
+        }
+        int f = literalFamily(trimmed);
+        if (f == 0) {
+            throw new IllegalArgumentException("INVALID_PLAN: " + fieldName + " 非法 IP 地址：" + raw);
+        }
+        if (f != family) {
+            throw new IllegalArgumentException("FAMILY_MISMATCH: " + fieldName + " (" + trimmed + ") 与目标 IPv" + family + " 不匹配");
+        }
+        return unmapIpLiteral(trimmed);
+    }
+
+    public static List<Map<String, Object>> parseAndValidateTargets(String remoteAddr, int family) {
+        return parseTargets(remoteAddr, family).items();
+    }
+
+    static Targets parseTargets(String remoteAddr, int family) {
+        List<Map<String, Object>> targets = new ArrayList<>();
+        if (remoteAddr == null || remoteAddr.trim().isEmpty()) {
+            throw new IllegalArgumentException("INVALID_PLAN: 目标地址不能为空");
+        }
+        int idx = 1;
+        int seenLiteralFamily = 0;
+        for (String line : remoteAddr.split("[,\\r\\n]+")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) continue;
+            HostPort hp = parseHostPort(trimmed);
+            if (isForbiddenHostLiteral(hp.host)) {
+                throw new IllegalArgumentException("POLICY_CONFLICT: 目标地址「" + hp.host + "」属于受限或保留地址");
+            }
+            int f = literalFamily(hp.host);
+            String normalizedHost = hp.host;
+            if (f != 0) {
+                if (seenLiteralFamily != 0 && seenLiteralFamily != f) {
+                    throw new IllegalArgumentException("FAMILY_MISMATCH: 目标列表中混用了 IPv4 与 IPv6 地址");
+                }
+                seenLiteralFamily = f;
+                if (family != 0 && f != family) {
+                    throw new IllegalArgumentException("FAMILY_MISMATCH: 目标「" + hp.host + "」与 IPv" + family + " 族不匹配");
+                }
+                normalizedHost = unmapIpLiteral(hp.host);
+            }
+            Map<String, Object> t = new LinkedHashMap<>();
+            t.put("targetId", "T" + idx++);
+            t.put("host", hp.host);
+            t.put("ip", normalizedHost);
+            t.put("port", hp.port);
+            t.put("priority", idx - 1);
+            targets.add(t);
+        }
+        if (targets.isEmpty()) throw new IllegalArgumentException("INVALID_PLAN: 目标地址不能为空");
+        return new Targets(family != 0 ? family : seenLiteralFamily != 0 ? seenLiteralFamily : 4, targets);
+    }
+
+    public static final class HostPort {
+        public final String host;
+        public final int port;
+        public HostPort(String host, int port) {
+            this.host = host;
+            this.port = port;
+        }
+    }
+
+    public static HostPort parseHostPort(String trimmed) {
+        if (trimmed == null || trimmed.isEmpty()) {
+            throw new IllegalArgumentException("INVALID_PLAN: 空目标地址");
+        }
+        String host;
+        String portStr;
+        if (trimmed.startsWith("[")) {
+            int end = trimmed.indexOf(']');
+            if (end <= 1 || end + 2 > trimmed.length() || trimmed.charAt(end + 1) != ':') {
+                throw new IllegalArgumentException("INVALID_PLAN: 非法 IPv6 目标格式：" + trimmed);
+            }
+            host = trimmed.substring(1, end).trim();
+            portStr = trimmed.substring(end + 2).trim();
+        } else {
+            int colon = trimmed.lastIndexOf(':');
+            if (colon <= 0 || colon >= trimmed.length() - 1) {
+                throw new IllegalArgumentException("INVALID_PLAN: 目标缺少有效端口：" + trimmed);
+            }
+            if (trimmed.indexOf(':') != colon) {
+                throw new IllegalArgumentException("INVALID_PLAN: IPv6 目标必须使用 [ip]:port 格式：" + trimmed);
+            }
+            host = trimmed.substring(0, colon).trim();
+            portStr = trimmed.substring(colon + 1).trim();
+        }
+        if (host.isEmpty()) {
+            throw new IllegalArgumentException("INVALID_PLAN: 目标主机不能为空：" + trimmed);
+        }
+        int port;
+        try {
+            port = Integer.parseInt(portStr);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("INVALID_PLAN: 目标端口非法：" + trimmed);
+        }
+        if (port < 1 || port > 65535) {
+            throw new IllegalArgumentException("INVALID_PLAN: 目标端口超出范围（1-65535）：" + trimmed);
+        }
+        return new HostPort(host, port);
+    }
+
+    public static int literalFamily(String host) {
+        if (host == null || host.isEmpty()) return 0;
+        String h = host.trim();
+        if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+            h = h.substring(1, h.length() - 1).trim();
+        }
+        if (h.matches("^(\\d{1,3}\\.){3}\\d{1,3}$") || h.contains(":")) {
+            try {
+                InetAddress addr = InetAddress.getByName(h);
+                if (addr instanceof Inet4Address) return 4;
+                if (addr instanceof Inet6Address) return 6;
+            } catch (Exception ignored) {
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    public static String unmapIpLiteral(String host) {
+        String h = host.trim();
+        if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+            h = h.substring(1, h.length() - 1).trim();
+        }
+        try {
+            InetAddress addr = InetAddress.getByName(h);
+            return addr.getHostAddress();
+        } catch (Exception ignored) {
+            return h;
+        }
+    }
+
+    public static boolean isForbiddenHostLiteral(String host) {
+        if (host == null || host.trim().isEmpty()) return true;
+        String lower = host.trim().toLowerCase(Locale.ROOT);
+        if ("localhost".equals(lower) || "0.0.0.0".equals(lower) || "::".equals(lower) || "255.255.255.255".equals(lower)) {
+            return true;
+        }
+        if (literalFamily(lower) != 0) {
+            try {
+                InetAddress ip = InetAddress.getByName(lower);
+                if (ip instanceof Inet4Address) {
+                    byte[] raw = ip.getAddress();
+                    if ((raw[0] & 0xFF) == 0 || (raw[0] & 0xFF) == 255) {
+                        return true;
+                    }
+                }
+                return ip.isAnyLocalAddress() || ip.isLoopbackAddress() || ip.isMulticastAddress() || ip.isLinkLocalAddress();
+            } catch (Exception ignored) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

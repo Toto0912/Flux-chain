@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-gost/x/config"
 	relaylink "github.com/go-gost/x/connector/relay"
+	"github.com/go-gost/x/internal/util/nftforward"
 	"github.com/go-gost/x/internal/util/segment"
 	"github.com/go-gost/x/internal/util/stunprobe"
 	"github.com/go-gost/x/registry"
@@ -108,7 +109,27 @@ func (q segmentCommand) managed(prepare bool) bool {
 	}
 	s := config.ServiceSnapshot(name)
 	if s == nil || s.Handler == nil || s.Listener == nil || registry.ServiceRegistry().Get(name) == nil {
-		return false
+		if prepare {
+			return false
+		}
+		role, listenPort, _, found := nftforward.DefaultCoordinator().FindChainService(name, q.ChainID)
+		if !found {
+			return false
+		}
+		if name == fmt.Sprintf("fc_%d_tcp", q.ChainID) {
+			return role == "entry"
+		}
+		if q.TargetRef != "" {
+			if role != "exit" {
+				return false
+			}
+			ip := net.ParseIP(q.Endpoint.Host)
+			if (strings.EqualFold(q.Endpoint.Host, "localhost") || ip != nil && ip.IsLoopback()) && listenPort == q.Endpoint.Port {
+				return false
+			}
+			return true
+		}
+		return role == "relay"
 	}
 	_, port, err := net.SplitHostPort(s.Addr)
 	if err != nil {

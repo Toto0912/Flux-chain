@@ -74,6 +74,8 @@ func (p *program) Start() error {
 	p.cancel = cancel
 	go p.reload(ctx)
 
+	xservice.StartNftCoordinator(ctx)
+
 	go func() {
 		select {
 		case <-time.After(10 * time.Second):
@@ -178,6 +180,7 @@ func (p *program) Stop() error {
 	if p.cancel != nil {
 		p.cancel()
 	}
+	xservice.StopNftCoordinator()
 
 	for name, srv := range registry.ServiceRegistry().GetAll() {
 		srv.Close()

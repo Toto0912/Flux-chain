@@ -48,4 +48,14 @@ public class Forward extends BaseEntity{
 
     private Integer inx;
 
+    private String forwardEngine;
+
+    private String effectiveEngine;
+
+    private Long desiredRev;
+
+    private Long confirmedRev;
+
+    private Long policyEpoch;
+
 }
