@@ -101,6 +101,7 @@ func NewScopedTcpProbeServer(secret []byte) *ScopedTcpProbeServer {
 }
 
 func (s *ScopedTcpProbeServer) EnsureListener(listenIP string, port int) error {
+	listenIP = NormalizeAddr(listenIP)
 	if port < 1 || port > 65535 {
 		return fmt.Errorf("invalid tcp probe port: %d", port)
 	}
@@ -113,7 +114,7 @@ func (s *ScopedTcpProbeServer) EnsureListener(listenIP string, port int) error {
 		s.mu.Unlock()
 		bound := ln.Addr().(*net.TCPAddr).IP
 		ip := net.ParseIP(strings.TrimSpace(listenIP))
-		if bound.Equal(ip) || (bound.IsUnspecified() && (strings.TrimSpace(listenIP) == "" || ip.IsUnspecified())) {
+		if bound.Equal(ip) || (bound.IsUnspecified() && listenIP == "") {
 			return nil
 		}
 		return fmt.Errorf("tcp probe port %d already bound to another address", port)
@@ -122,7 +123,14 @@ func (s *ScopedTcpProbeServer) EnsureListener(listenIP string, port int) error {
 	if strings.TrimSpace(listenIP) == "" {
 		addr = ":" + strconv.Itoa(port)
 	}
-	ln, err := net.Listen("tcp", addr)
+	network := "tcp"
+	if listenIP != "" {
+		network = "tcp6"
+		if net.ParseIP(listenIP).To4() != nil {
+			network = "tcp4"
+		}
+	}
+	ln, err := net.Listen(network, addr)
 	if err != nil {
 		s.mu.Unlock()
 		return err
@@ -151,6 +159,14 @@ func (s *ScopedTcpProbeServer) StopListener(port int) {
 	}
 }
 
+// Start and Stop are serialized by Coordinator. Close discarded the
+// old grants and listeners, so a new run can bind the same probe ports.
+func (s *ScopedTcpProbeServer) reopen() {
+	s.mu.Lock()
+	s.closed = false
+	s.mu.Unlock()
+}
+
 func (s *ScopedTcpProbeServer) Close() {
 	s.mu.Lock()
 	s.closed = true
@@ -164,6 +180,32 @@ func (s *ScopedTcpProbeServer) Close() {
 	for _, ln := range lns {
 		_ = ln.Close()
 	}
+}
+
+// ValidateProbeDestination is applied at the control boundary, before dialing.
+func ValidateProbeDestination(addr string) error {
+	endpoint, err := netip.ParseAddrPort(addr)
+	if err != nil || endpoint.Port() == 0 || endpoint.Addr().Zone() != "" || isForbiddenEndpointAddr(endpoint.Addr().Unmap()) {
+		return errors.New("invalid probe destination")
+	}
+	return nil
+}
+
+func (c *Coordinator) ValidateProbeScope(scope TcpProbeScope, port int, issue bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.journalCorrupt || c.authNodeID <= 0 || c.sessionID == "" || scope.ChainID <= 0 || scope.Revision <= 0 || scope.SessionID == "" ||
+		(issue && scope.DestNodeID != 0 && scope.DestNodeID != c.authNodeID) || (!issue && scope.SourceNodeID != c.authNodeID) {
+		return errors.New("invalid probe scope")
+	}
+	for _, p := range c.state.Items {
+		it := p.Item
+		if it.OwnerKind == "chain" && it.OwnerID == scope.ChainID && it.Generation == scope.Revision && it.Transport == "tcp" &&
+			p.State == "active" && !it.Paused && !it.Draining && p.LeaseUntil > time.Now().UnixMilli() && (!issue || (port > 0 && it.ProbePort == port)) {
+			return nil
+		}
+	}
+	return errors.New("probe outside active deployment")
 }
 
 // IssueGrant registers a single-use ticket bound to scope and optional approved target.
@@ -272,7 +314,7 @@ func (s *ScopedTcpProbeServer) dialAndExchange(ctx context.Context, addr string,
 		return 0, "DIAL", err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(time.Duration(timeoutMs) * time.Millisecond))
+	_ = conn.SetDeadline(start.Add(time.Duration(timeoutMs) * time.Millisecond))
 
 	rawReq, err := json.Marshal(req)
 	if err != nil {
@@ -322,11 +364,26 @@ func (s *ScopedTcpProbeServer) dialAndExchange(ctx context.Context, addr string,
 }
 
 func (s *ScopedTcpProbeServer) acceptLoop(port int, ln net.Listener) {
+	defer func() {
+		_ = ln.Close()
+		s.mu.Lock()
+		if s.listeners[port] == ln {
+			delete(s.listeners, port)
+		}
+		s.mu.Unlock()
+	}()
+	delay := time.Duration(0)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if temporary, ok := err.(net.Error); ok && temporary.Temporary() {
+				delay = min(time.Second, delay*2+10*time.Millisecond)
+				time.Sleep(delay)
+				continue
+			}
 			return
 		}
+		delay = 0
 		select {
 		case s.sem <- struct{}{}:
 			go func(c net.Conn) {
@@ -343,11 +400,12 @@ func (s *ScopedTcpProbeServer) acceptLoop(port int, ln net.Listener) {
 }
 
 func (s *ScopedTcpProbeServer) handleConn(port int, conn net.Conn) {
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 	line, err := bufio.NewReader(io.LimitReader(conn, tcpProbeMaxPayloadSize)).ReadBytes('\n')
 	if err != nil {
 		return
 	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	var req tcpProbeWireRequest
 	if err := json.Unmarshal(line, &req); err != nil {
 		writeProbeResp(conn, tcpProbeWireResponse{OK: false, Phase: "PREPARE", Reason: "invalid probe frame"})

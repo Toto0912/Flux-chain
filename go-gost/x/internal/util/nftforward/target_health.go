@@ -59,7 +59,7 @@ func healthMonitor(it PlanItem) (*forwardhealth.Monitor, error) {
 	}
 	nodes := make([]*config.ForwardNodeConfig, 0, len(it.Targets))
 	for _, t := range it.Targets {
-		nodes = append(nodes, &config.ForwardNodeConfig{Addr: net.JoinHostPort(t.IP, strconv.Itoa(t.Port))})
+		nodes = append(nodes, &config.ForwardNodeConfig{Addr: net.JoinHostPort(NormalizeAddr(t.IP), strconv.Itoa(t.Port))})
 	}
 	handler := healthProtocol(it)
 	return forwardhealth.New(it.TargetHealth, nodes, it.Strategy, handler, (&net.Dialer{}).DialContext)
@@ -82,7 +82,7 @@ func applyHealth(it *PlanItem, s forwardhealth.Snapshot) bool {
 	targets := append([]TargetSpec(nil), it.Targets...)
 	changed := false
 	for i, t := range targets {
-		good, ok := available[net.JoinHostPort(t.IP, strconv.Itoa(t.Port))]
+		good, ok := available[net.JoinHostPort(NormalizeAddr(t.IP), strconv.Itoa(t.Port))]
 		if !ok {
 			return false
 		}
@@ -144,13 +144,13 @@ func (c *Coordinator) refreshTargets(ctx context.Context) {
 			continue
 		}
 		s, ok := h.monitor.Status()[healthProtocol(item)]
-		if !ok || s.LastProbeAt <= h.last || s.Egress != nil {
+		if !ok || s.LastProbeAt < h.last || s.Egress != nil {
 			continue
 		}
 		versions[key] = s.LastProbeAt
 		for _, rid := range ids {
 			pi := c.state.Items[rid]
-			if !applyHealth(&pi.Item, s) {
+			if pi.LeaseUntil < now+1000 || !applyHealth(&pi.Item, s) {
 				continue
 			}
 			if next == nil {
@@ -175,6 +175,7 @@ func (c *Coordinator) refreshTargets(ctx context.Context) {
 				return
 			}
 		}
+		next.SnapshotGen++
 		if c.journal != nil && c.journal.Path() != "" {
 			if err := c.journal.SaveWithBackup(*next); err != nil {
 				return

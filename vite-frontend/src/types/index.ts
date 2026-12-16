@@ -33,6 +33,7 @@ export interface UserForm {
 }
 
 export interface UserTunnel {
+  tunnelType?: number;
   id: number;
   userId: number;
   tunnelId: number;
@@ -61,6 +62,7 @@ export interface UserTunnelForm {
 }
 
 export interface Tunnel {
+  type?: number;
   id: number;
   name: string;
   entryNodeId: number;

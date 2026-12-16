@@ -128,9 +128,11 @@ public class EngineAccountingService {
         // Older nodes queued a gap marker when the kernel restarted at zero.
         // Only a subsequently healthy meter with the exact already-settled totals
         // can close that marker. Never infer or charge bytes across a gap.
-        if (counterGap && (!Boolean.TRUE.equals(payload.get("counterRecovered"))
-                || cursor == null || !bindingId.equals(cursor.getBindingId())
-                || !rawDStr.equals(cursor.getRawD()) || !rawUStr.equals(cursor.getRawU()))) {
+        boolean settledGap = cursor == null
+                ? seq == 1 && rawD.signum() == 0 && rawU.signum() == 0
+                : bindingId.equals(cursor.getBindingId())
+                    && rawDStr.equals(cursor.getRawD()) && rawUStr.equals(cursor.getRawU());
+        if (counterGap && (!Boolean.TRUE.equals(payload.get("counterRecovered")) || !settledGap)) {
             meterBlocked(nodeId,resourceId,meterEpoch,bindingId,true);
             return R.err("COUNTER_GAP: no matching settled counters");
         }
@@ -185,8 +187,13 @@ public class EngineAccountingService {
         if (!counterGap) {
             BigDecimal ratio = binding.getTrafficRatio() != null ? binding.getTrafficRatio() : BigDecimal.ONE;
             long flowMul = Objects.equals(binding.getFlowMode(), 2) ? 2L : 1L;
-            chargedD = scaledDelta(rawD, prevD, ratio, flowMul);
-            chargedU = scaledDelta(rawU, prevU, ratio, flowMul);
+            try {
+                chargedD = scaledDelta(rawD, prevD, ratio, flowMul);
+                chargedU = scaledDelta(rawU, prevU, ratio, flowMul);
+            } catch (ArithmeticException overflow) {
+                meterBlocked(nodeId,resourceId,meterEpoch,bindingId,true);
+                return R.err("usage charge overflow");
+            }
 
             if ("forward".equals(binding.getOwnerKind()) && binding.getForwardId() != null && forwardMapper != null) {
                 var today = java.time.LocalDate.now();
@@ -201,6 +208,8 @@ public class EngineAccountingService {
                     }
                 }
 
+                var userBefore = user == null ? null : com.admin.telegram.TelegramReminderPlans.balance(user.getFlow(), user.getInFlow(), user.getOutFlow());
+                var grantBefore = ut == null ? null : com.admin.telegram.TelegramReminderPlans.balance(ut.getFlow(), ut.getInFlow(), ut.getOutFlow());
                 forwardMapper.update(null, new UpdateWrapper<Forward>()
                         .eq("id", binding.getForwardId())
                         .setSql("in_flow = in_flow + " + chargedD + ", out_flow = out_flow + " + chargedU));
@@ -228,14 +237,14 @@ public class EngineAccountingService {
                             && !Objects.equals(user.getRoleId(), 0)
                             && Boolean.TRUE.equals(user.getTelegramNotifyEnabled())
                             && user.getTelegramChatId() != null) {
-                        var delta = BigInteger.valueOf(chargedD).add(BigInteger.valueOf(chargedU));
+
                         var before = com.admin.telegram.TelegramReminderPlans.balance(user.getFlow(), user.getInFlow(), user.getOutFlow());
                         telegramReminderPlans.flow(binding.getUserId().intValue(), false, binding.getUserId().intValue(),
-                                before.add(delta), before, false);
+                                userBefore == null ? before : userBefore, before, false);
                         if (ut != null) {
                             var utBefore = com.admin.telegram.TelegramReminderPlans.balance(ut.getFlow(), ut.getInFlow(), ut.getOutFlow());
                             telegramReminderPlans.flow(binding.getUserId().intValue(), true, ut.getId(),
-                                    utBefore.add(delta), utBefore, false);
+                                    grantBefore == null ? utBefore : grantBefore, utBefore, false);
                         }
                     }
                 }
@@ -310,7 +319,7 @@ public class EngineAccountingService {
         if (bindingMapper == null) return null;
         long now = System.currentTimeMillis();
         EngineUsageBinding b = new EngineUsageBinding();
-        b.setBindingId("ub-" + ownerKind + "-" + ownerId + "-" + now);
+        b.setBindingId("ub-" + java.util.UUID.randomUUID());
         b.setOwnerKind(ownerKind);
         b.setOwnerId(ownerId);
         b.setForwardId(forwardId);
@@ -328,6 +337,18 @@ public class EngineAccountingService {
         b.setUpdatedAt(now);
         bindingMapper.insert(b);
         return b;
+    }
+
+    // Called only with terminal node evidence, in the resource deletion transaction.
+    // Both transports can share one binding. Retiring just one must keep the other billable.
+    public void settleRetiredBindings(java.util.Collection<String> ids) {
+        if (bindingMapper == null || ids == null || ids.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        bindingMapper.update(null, new UpdateWrapper<EngineUsageBinding>()
+                .in("binding_id", ids).in("settlement_status", "ACTIVE", "FROZEN")
+                .notExists("SELECT 1 FROM engine_resource r WHERE r.binding_id = engine_usage_binding.binding_id")
+                .set("settlement_status", "SETTLED").setSql("valid_to=COALESCE(valid_to," + now + ")")
+                .set("updated_at", now));
     }
 
     public void freezeBinding(String id) {
@@ -358,20 +379,17 @@ public class EngineAccountingService {
 
     private static boolean shouldPauseTunnel(UserTunnel ut, long now) {
         if (ut == null || !Objects.equals(ut.getStatus(), 1)) return true;
-        if (ut.getExpTime() != null && ut.getExpTime() > 0 && ut.getExpTime() <= now) return true;
-        if (ut.getFlow() != null && ut.getFlow() > 0) {
-            return atQuota(ut.getInFlow(), ut.getOutFlow(), ut.getFlow());
-        }
-        return false;
+        if (ut.getExpTime() == null || ut.getExpTime() <= now) return true;
+        if (ut.getFlow() == null || ut.getFlow() <= 0) return true;
+        return atQuota(ut.getInFlow(), ut.getOutFlow(), ut.getFlow());
     }
 
     private static boolean shouldPauseUserOnly(User user, long now) {
         if (user == null || !Objects.equals(user.getStatus(), 1)) return true;
-        if (user.getExpTime() != null && user.getExpTime() > 0 && user.getExpTime() <= now) return true;
-        if (user.getFlow() != null && user.getFlow() > 0) {
-            return atQuota(user.getInFlow(), user.getOutFlow(), user.getFlow());
-        }
-        return false;
+        if (user.getExpTime() == null || user.getExpTime() <= now) return true;
+        if (Objects.equals(user.getRoleId(),0)) return false;
+        if (user.getFlow() == null || user.getFlow() <= 0) return true;
+        return atQuota(user.getInFlow(), user.getOutFlow(), user.getFlow());
     }
 
     private static boolean atQuota(Long in, Long out, long quotaGb) {

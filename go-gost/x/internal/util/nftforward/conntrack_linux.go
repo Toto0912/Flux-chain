@@ -31,7 +31,7 @@ func listConntrack(ctx context.Context) ([]ConntrackFlow, error) {
 			return nil, err
 		}
 		for _, s := range sessions {
-			if s.Mark == nil {
+			if s.Mark == nil || (s.Zone != nil && *s.Zone != 0) {
 				continue
 			}
 			tok := DecodeMarkValue(*s.Mark)
@@ -126,7 +126,7 @@ func deleteConntrackByTuple(ctx context.Context, items map[uint16]PlanItem) erro
 				continue
 			}
 			matches := func(ip string, port int) bool {
-				addr, err := netip.ParseAddr(ip)
+				addr, err := netip.ParseAddr(NormalizeAddr(ip))
 				return err == nil && addr.Unmap().String() == s.Reply.Src.String() && port == int(*s.Reply.Proto.SrcPort)
 			}
 			match := item.Next != nil && matches(item.Next.IP, item.Next.Port)

@@ -22,18 +22,24 @@ func currentIngressRules(name string, rules []*nftables.Rule) bool {
 	default:
 		return true
 	}
+	var direction, state, owned bool
 	for _, rule := range rules {
 		for _, op := range rule.Exprs {
-			if ct, ok := op.(*expr.Ct); ok && ct.Key == expr.CtKeyDIRECTION {
-				return true
+			switch e := op.(type) {
+			case *expr.Ct:
+				direction = direction || e.Key == expr.CtKeyDIRECTION
+				state = state || e.Key == expr.CtKeySTATE
+			case *expr.Lookup:
+				owned = owned || e.SetName == setOwned && !e.Invert
 			}
 		}
 	}
-	return false
+	return direction && owned && (name != "pre_filter" || state)
 }
 
 // LiveFamilyState holds the actual kernel objects read back for one address family.
 type LiveFamilyState struct {
+	ProtocolPresent    bool
 	Family             int
 	NftFamily          nftables.TableFamily
 	TableName          string
@@ -46,6 +52,7 @@ type LiveFamilyState struct {
 	Counters           map[string]*nftables.CounterObj
 	CounterReadings    map[uint16]CounterReading
 	TokensPresent      map[uint16]bool
+	Owned              map[uint16]bool
 	MarkChains         map[uint16]*nftables.Chain
 	PoolChains         map[string]*nftables.Chain
 	PoolMaps           map[string]*nftables.Set
@@ -78,6 +85,7 @@ func newLiveFamilyState(tableName string, family int, nftFam nftables.TableFamil
 		Counters:        make(map[string]*nftables.CounterObj),
 		CounterReadings: make(map[uint16]CounterReading),
 		TokensPresent:   make(map[uint16]bool),
+		Owned:           make(map[uint16]bool),
 		MarkChains:      make(map[uint16]*nftables.Chain),
 		PoolChains:      make(map[string]*nftables.Chain),
 		PoolMaps:        make(map[string]*nftables.Set),
@@ -192,6 +200,8 @@ func readFamilyState(conn *nftables.Conn, nl *netlink.Conn, instanceID string, f
 			continue
 		}
 		switch {
+		case c.Name == guardName || c.Name == pbSlotA || c.Name == pbSlotB:
+			live.ProtocolPresent = true
 		case isBaseChainName(c.Name):
 			live.BaseChains[c.Name] = c
 		case strings.HasPrefix(c.Name, "m_"):
@@ -229,7 +239,7 @@ func readFamilyState(conn *nftables.Conn, nl *netlink.Conn, instanceID string, f
 			v2MetaSetName, setManagedIP, setManagedAny,
 			mapIngressIP, mapIngressAny, mapMarkIP, mapMarkAny,
 			mapDNATIP, mapDNATPort, mapPoolVmap, mapSNATIP,
-			setMasq, setPeerEnforced, setPeerAllow, setLease, setDrop, mapAcct,
+			setMasq, setPeerEnforced, setPeerAllow, setLease, setDrop, mapAcct, setOwned,
 		}
 		for _, sName := range requiredSets {
 			if live.Sets[sName] == nil {
@@ -243,10 +253,6 @@ func readFamilyState(conn *nftables.Conn, nl *netlink.Conn, instanceID string, f
 		}
 	}
 
-	if live.NeedsUpgradeFromV1 {
-		return live, nil
-	}
-
 	readSet := func(name string) ([]nftables.SetElement, error) {
 		if live.Sets[name] == nil {
 			return nil, nil
@@ -255,6 +261,44 @@ func readFamilyState(conn *nftables.Conn, nl *netlink.Conn, instanceID string, f
 		return conn.GetSetElements(&nftables.Set{Table: live.Table, Name: name})
 	}
 
+	if elems, err := readSet(setOwned); err != nil {
+		return nil, err
+	} else {
+		for _, el := range elems {
+			if len(el.Key) == 4 {
+				live.Owned[DecodeMarkValue(binaryutil.NativeEndian.Uint32(el.Key))] = true
+			}
+		}
+	}
+	if elems, err := readSet(setLease); err != nil {
+		return nil, err
+	} else {
+		for _, el := range elems {
+			if len(el.Key) == 4 {
+				if tok := DecodeMarkValue(binaryutil.NativeEndian.Uint32(el.Key)); tok > 0 {
+					sec := int(el.Expires / time.Second)
+					if sec <= 0 && el.Expires > 0 {
+						sec = 1
+					}
+					live.Leases[tok] = sec
+				}
+			}
+		}
+	}
+	if elems, err := readSet(setDrop); err != nil {
+		return nil, err
+	} else {
+		for _, el := range elems {
+			if len(el.Key) == 4 {
+				if tok := DecodeMarkValue(binaryutil.NativeEndian.Uint32(el.Key)); tok > 0 {
+					live.Drops[tok] = true
+				}
+			}
+		}
+	}
+	if live.NeedsUpgradeFromV1 {
+		return live, nil
+	}
 	if elems, err := readSet(setManagedIP); err != nil {
 		return nil, err
 	} else {
@@ -382,32 +426,6 @@ func readFamilyState(conn *nftables.Conn, nl *netlink.Conn, instanceID string, f
 	} else {
 		for _, el := range elems {
 			live.PeerAllow[string(el.Key)] = true
-		}
-	}
-	if elems, err := readSet(setLease); err != nil {
-		return nil, err
-	} else {
-		for _, el := range elems {
-			if len(el.Key) == 4 {
-				if tok := DecodeMarkValue(binaryutil.NativeEndian.Uint32(el.Key)); tok > 0 {
-					sec := int(el.Expires / time.Second)
-					if sec <= 0 && el.Expires > 0 {
-						sec = 1
-					}
-					live.Leases[tok] = sec
-				}
-			}
-		}
-	}
-	if elems, err := readSet(setDrop); err != nil {
-		return nil, err
-	} else {
-		for _, el := range elems {
-			if len(el.Key) == 4 {
-				if tok := DecodeMarkValue(binaryutil.NativeEndian.Uint32(el.Key)); tok > 0 {
-					live.Drops[tok] = true
-				}
-			}
 		}
 	}
 	if live.Sets[mapAcct] != nil && nl != nil {

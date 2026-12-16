@@ -195,7 +195,9 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             for (ForwardWithTunnelDto row : forwardList) {
                 row.setNftLeaseIssue(issues.get(row.getId()));
                 var op = ops.get(row.getId());
-                if (op != null) {
+                if (op != null && !("FAILED".equals(op.getPhase())
+                        && "gost".equals(row.getEffectiveEngine()) && !"nftables".equals(row.getForwardEngine())
+                        && (Objects.equals(row.getStatus(),1) || Objects.equals(row.getStatus(),0)))) {
                     row.setEngineOperationId(op.getOpId());
                     row.setEngineOperationPhase(op.getPhase());
                 }
@@ -279,6 +281,8 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             ForwardDto pfDto = new ForwardDto();
             pfDto.setName(updatedForward.getName());
             pfDto.setTunnelId(updatedForward.getTunnelId());
+            pfDto.setInPort(updatedForward.getInPort());
+            pfDto.setTargetHealth(ForwardTargetHealthConfig.read(updatedForward.getTargetHealthConfig()));
             pfDto.setRemoteAddr(updatedForward.getRemoteAddr());
             pfDto.setStrategy(updatedForward.getStrategy());
             pfDto.setInterfaceName(updatedForward.getInterfaceName());
@@ -425,10 +429,15 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                     && engineDeploymentService != null && tunnel.getInNodeId() != null) {
                 R retireRes = engineDeploymentService.retireAllForwards(forward.getId());
                 if (retireRes.getCode() != 0) return R.err(202, "删除已受理，正在等待 nftables 节点回收");
+                if ("gost".equals(forward.getEffectiveEngine())) {
+                if (!com.admin.common.utils.WebSocketServer.withCleanupBudget(() -> quotaPauses.cleanForRemoval(id,op)))
+                    return R.err(202,"等待原 GOST 监听回收");
+            } else {
                 for (var resource : intents.resources(op)) {
-                    intents.confirmed(forward.getId(), op.token(), resource.bit());
-                }
-                return intents.settled(forward, op) ? R.ok("端口转发删除成功") : R.err("规则状态已变化，已保留规则及计数");
+                        intents.confirmed(forward.getId(), op.token(), resource.bit());
+                    }
+            }
+            return intents.settled(forward, op) ? R.ok("端口转发删除成功") : R.err("规则状态已变化，已保留规则及计数");
             }
             if (!com.admin.common.utils.WebSocketServer.withCleanupBudget(() -> quotaPauses.cleanForRemoval(id, op))) return R.err(202, "删除已受理，正在等待节点确认");
             return intents.settled(forward,op)?R.ok("端口转发删除成功"):R.err("规则状态已变化，已保留规则及计数");
@@ -1509,6 +1518,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         check.setRemoteAddr(desired.getRemoteAddr());
         check.setStrategy(desired.getStrategy());
         check.setInterfaceName(desired.getInterfaceName());
+        check.setTargetHealth(ForwardTargetHealthConfig.read(desired.getTargetHealthConfig()));
         check.setForwardEngine("nftables");
         return engineEligibilityService.preflightForward(check, desired.getUserId(), owner.getRoleId(), desired.getId());
     }
@@ -1583,25 +1593,38 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                     if (allowed.getCode() != 0) return allowed;
                 }
             }
-            long epoch = (f.getPolicyEpoch() == null ? 0L : f.getPolicyEpoch()) + 1;
-            Long node = nodes.getInNode().getId();
-            R fenced = engineDeploymentService.fenceForward(id, node, f.getConfirmedRev() == null ? 0 : f.getConfirmedRev(), epoch, true);
-            if (fenced.getCode() != 0) return fenced;
-            R retired = engineDeploymentService.retireForward(id, node, true);
+            // Persist the candidate listener before touching either engine.
+            // On timeout, restart or concurrent revocation the normal reconciler
+            // can then retire both the old generation and a possible GOST listener.
+            String token = active ? intents.begin(f, tunnel, grant, intents.end(f, tunnel, grant), f) : null;
+            if (active && token == null) return R.err(409, "转发状态或授权已变更");
+            R retired = engineDeploymentService.retireAllForwards(id);
             if (retired.getCode() != 0) return retired;
-            if (active) {
-                R created = createGostServices(f, tunnel, grant == null ? null : grant.getSpeedId(), nodes, grant);
-                if (created.getCode() != 0) {
-                    update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
-                            .eq("id", id).eq("policy_epoch", epoch).eq("status", 1).set("status", 0));
-                    return created;
-                }
+            if (!active) {
+                return update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                        .eq("id", id).eq("desired_rev", expectedRev).eq("status", 0)
+                        .eq("effective_engine", "nftables").set("forward_engine", "gost")
+                        .set("effective_engine", "gost").set("updated_time", System.currentTimeMillis()))
+                        ? R.ok("已迁回 GOST") : R.err(409, "暂停状态已变化，请重新核实");
             }
-            boolean saved = update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
-                    .eq("id", id).eq("policy_epoch", epoch).eq("status", f.getStatus()).eq("effective_engine", "nftables")
-                    .set("forward_engine", "gost").set("effective_engine", "gost").set("updated_time", System.currentTimeMillis()));
-            if (!saved && active) GostUtil.PauseService(node, buildServiceName(id, f.getUserId(), grant));
-            return saved ? R.ok("已迁回 GOST") : R.err(409, "授权已变化，请核实入口状态");
+            Forward current = getById(id);
+            if (current == null || !Objects.equals(current.getStatus(), -3)
+                    || !Objects.equals(current.getDesiredRev(), expectedRev)
+                    || !intents.canRestore(f, tunnel, grant, token))
+                return R.err(202, "账号或授权已变化，等待回收");
+            R created = createGostServices(f, tunnel, grant == null ? null : grant.getSpeedId(), nodes, grant);
+            if (created.getCode() == 0 && intents.finish(f, tunnel, grant, token, () ->
+                    update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                            .eq("id", id).eq("desired_rev", expectedRev).eq("status", -3)
+                            .eq("effective_engine", "nftables").set("status", 1)
+                            .set("forward_engine", "gost").set("effective_engine", "gost")
+                            .set("updated_time", System.currentTimeMillis())))) {
+                return R.ok("已迁回 GOST");
+            }
+            String service = buildServiceName(id, f.getUserId(), grant);
+            GostUtil.PauseService(nodes.getInNode().getId(), service);
+            GostUtil.DeleteService(nodes.getInNode().getId(), service);
+            return R.err(202, "迁回 GOST 未确认，已保留清理记录");
         } finally {
             intents.release(id);
         }

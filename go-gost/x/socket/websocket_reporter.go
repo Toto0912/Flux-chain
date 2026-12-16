@@ -60,9 +60,12 @@ type MemoryInfo struct {
 
 // CommandMessage 命令消息结构体
 type CommandMessage struct {
-	Type      string      `json:"type"`
-	Data      interface{} `json:"data"`
-	RequestId string      `json:"requestId,omitempty"`
+	ControlSession  string `json:"controlSession,omitempty"`
+	IssuedAt        int64  `json:"issuedAt,omitempty"`
+	protocolSession string
+	Type            string      `json:"type"`
+	Data            interface{} `json:"data"`
+	RequestId       string      `json:"requestId,omitempty"`
 }
 
 // CommandResponse 命令响应结构体
@@ -105,10 +108,12 @@ type WebSocketReporter struct {
 	reconnectTime time.Duration
 	pingInterval  time.Duration
 
-	ctx           context.Context
-	cancel        context.CancelFunc
-	connected     bool
-	encryptedPeer bool
+	ctx             context.Context
+	cancel          context.CancelFunc
+	connected       bool
+	encryptedPeer   bool
+	seenControl     map[string]int64
+	protocolSession string
 
 	connMutex              sync.Mutex        // 新增：连接状态锁
 	aesCrypto              *crypto.AESCrypto // 新增：AES加密器
@@ -177,19 +182,12 @@ func (w *WebSocketReporter) run() {
 }
 
 func (w *WebSocketReporter) connect() (*websocket.Conn, error) {
-	// 重新读取 config.json 获取最新的协议配置
-	type LocalConfig struct {
-		Addr              string `json:"addr"`
-		Secret            string `json:"secret"`
-		Http              int    `json:"http"`
-		Tls               int    `json:"tls"`
-		Socks             int    `json:"socks"`
-		LegacyQuerySecret bool   `json:"legacy_query_secret,omitempty"`
-	}
-
-	var cfg LocalConfig
-	if b, err := os.ReadFile("config.json"); err == nil {
-		json.Unmarshal(b, &cfg)
+	// Connect and edit use the same trusted snapshot of the on-disk settings.
+	protocolUpdateMu.Lock()
+	cfg, _, err := w.readProtocolConfig()
+	protocolUpdateMu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 
 	// 使用最新的配置重新构建 URL（默认仅通过请求头传递密钥；仅当显式开启 legacy_query_secret 时在非 TLS 场景附加 Query 密钥）
@@ -222,14 +220,20 @@ func (w *WebSocketReporter) connect() (*websocket.Conn, error) {
 		conn.Close()
 		return nil, w.ctx.Err()
 	}
+	conn.SetReadLimit(2 << 20)
+	w.protocolSession = ""
+	w.seenControl = make(map[string]int64)
 	w.conn = conn
-	w.encryptedPeer = handshake.Header.Get("X-FluxChain-Encrypted") == "1"
+	w.encryptedPeer = handshake != nil && handshake.Header.Get("X-FluxChain-Encrypted") == "1"
 	w.connected = true
 	if handshake != nil {
 		nid, _ := strconv.ParseInt(strings.TrimSpace(handshake.Header.Get("X-FluxChain-Node-Id")), 10, 64)
 		sid := strings.TrimSpace(handshake.Header.Get("X-FluxChain-Session-Id"))
-		if nid > 0 || sid != "" {
+		w.protocolSession = sid
+		if nid > 0 && sid != "" {
 			nftforward.DefaultCoordinator().ResetSession(nid, sid)
+		} else {
+			w.protocolSession = ""
 		}
 	}
 	return conn, nil
@@ -471,7 +475,8 @@ func (w *WebSocketReporter) handleReceivedMessage(messageType int, message []byt
 		if (cmd.Type == "PrepareChainSegmentV1" || cmd.Type == "ProbeChainSegmentV1") && (!encryptedWrapper.Encrypted || len(message) > 8192) {
 			return
 		}
-		if strings.HasPrefix(cmd.Type, "Nft") && !encryptedWrapper.Encrypted {
+		if (strings.HasPrefix(cmd.Type, "Nft") || cmd.Type == "SetProtocol") &&
+			(!encryptedWrapper.Encrypted || !w.acceptControl(cmd)) {
 			return
 		}
 		if cmd.Type != "call" {
@@ -483,11 +488,44 @@ func (w *WebSocketReporter) handleReceivedMessage(messageType int, message []byt
 	}
 }
 
+// Request identity, session and issue time are inside the authenticated
+// message, not taken from the outer transport wrapper. RPC retries use a
+// fresh request id, while the plan command key retains its idempotency.
+func (w *WebSocketReporter) acceptControl(cmd CommandMessage) bool {
+	w.connMutex.Lock()
+	defer w.connMutex.Unlock()
+	now := time.Now().UnixMilli()
+	if cmd.RequestId == "" || w.protocolSession == "" || cmd.ControlSession != w.protocolSession ||
+		cmd.IssuedAt < now-60000 || cmd.IssuedAt > now+60000 || w.seenControl == nil {
+		return false
+	}
+	if _, seen := w.seenControl[cmd.RequestId]; seen {
+		return false
+	}
+	if len(w.seenControl) >= 2048 {
+		for id, until := range w.seenControl {
+			if until < now {
+				delete(w.seenControl, id)
+			}
+		}
+		if len(w.seenControl) >= 8192 {
+			return false
+		}
+	}
+	w.seenControl[cmd.RequestId] = cmd.IssuedAt + 60000
+	return true
+}
+
 // Keep configuration commands on the ordered reader, but run slow diagnostics
 // separately with bounded admission so pause/update/delete remain responsive.
 func (w *WebSocketReporter) dispatchCommand(cmd CommandMessage) {
 	var worker *boundedProbeDispatcher
 	switch cmd.Type {
+	case "SetProtocol":
+		w.connMutex.Lock()
+		cmd.protocolSession = w.protocolSession
+		w.connMutex.Unlock()
+		worker = w.nftChanges
 	case "NftRenewLease", "NftFenceService":
 		worker = w.nftControl
 	case "NftPreparePlan", "NftActivatePlan", "NftRetirePlan", "NftInspectPlan", "NftAbortPlan":
@@ -523,6 +561,14 @@ func isProbeCommand(command string) bool {
 
 // routeCommand 路由命令到对应的处理函数
 func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
+	if cmd.ControlSession != "" {
+		w.connMutex.Lock()
+		current := cmd.ControlSession == w.protocolSession
+		w.connMutex.Unlock()
+		if !current {
+			return
+		}
+	}
 	if !isProbeCommand(cmd.Type) {
 		fmt.Printf("收到节点命令 %s 请求 %s\n", cmd.Type, cmd.RequestId)
 	}
@@ -621,7 +667,11 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 
 	// Protocol blocking switches
 	case "SetProtocol":
-		err = w.handleSetProtocol(cmd.Data)
+		var applied nftforward.ProtocolState
+		err = w.applyProtocol(cmd.Data, cmd.protocolSession, &applied)
+		if applied.Status != "" {
+			response.Data = map[string]any{"protocolState": applied}
+		}
 		response.Type = "SetProtocolResponse"
 
 	// nftables forwarding control & probe commands
@@ -931,8 +981,37 @@ func (w *WebSocketReporter) handleDeleteLimiter(data interface{}) error {
 	return deleteLimiter(deleteReq)
 }
 
-// handleSetProtocol 处理设置屏蔽协议的命令
-func (w *WebSocketReporter) handleSetProtocol(data interface{}) error {
+type localProtocolConfig struct {
+	Addr, Secret      string
+	Http, Tls, Socks  int
+	LegacyQuerySecret bool `json:"legacy_query_secret,omitempty"`
+}
+
+// Called with protocolUpdateMu held. Missing flags on old nodes mean off.
+// Never merge a patch into malformed or externally replaced credentials.
+func (w *WebSocketReporter) readProtocolConfig() (localProtocolConfig, map[string]json.RawMessage, error) {
+	var cfg localProtocolConfig
+	var values map[string]json.RawMessage
+	raw, err := os.ReadFile("config.json")
+	if err != nil {
+		return cfg, nil, err
+	}
+	if json.Unmarshal(raw, &cfg) != nil || json.Unmarshal(raw, &values) != nil ||
+		cfg.Secret == "" || cfg.Secret != w.secret || strings.TrimSpace(cfg.Addr) == "" || cfg.Addr != w.addr {
+		return cfg, nil, errors.New("config.json 无效或节点凭据与当前连接不一致")
+	}
+	for _, key := range []string{"http", "tls", "socks"} {
+		if v, ok := values[key]; ok && string(v) != "0" && string(v) != "1" {
+			return cfg, nil, fmt.Errorf("config.json 中 %s 必须为 0 或 1", key)
+		}
+	}
+	if service.ValidateProtocolFlags(cfg.Http, cfg.Tls, cfg.Socks) != nil || service.ProtocolMask() != cfg.Http|cfg.Tls<<1|cfg.Socks<<2 {
+		return cfg, nil, errors.New("config.json 与当前协议设置不一致，请核对后重启节点")
+	}
+	return cfg, values, nil
+}
+
+func (w *WebSocketReporter) applyProtocol(data interface{}, session string, applied *nftforward.ProtocolState) error {
 	jsonData, err := json.Marshal(data)
 	if err != nil {
 		return fmt.Errorf("序列化协议设置失败: %v", err)
@@ -948,42 +1027,48 @@ func (w *WebSocketReporter) handleSetProtocol(data interface{}) error {
 		return fmt.Errorf("解析协议设置失败: %v", err)
 	}
 
+	var patch map[string]json.RawMessage
+	if json.Unmarshal(jsonData, &patch) != nil || len(patch) == 0 {
+		return errors.New("协议设置为空")
+	}
+	for k, val := range patch {
+		if (k != "http" && k != "tls" && k != "socks") || string(val) == "null" {
+			return errors.New("无效的协议设置")
+		}
+	}
 	protocolUpdateMu.Lock()
 	defer protocolUpdateMu.Unlock()
-	const file = "config.json"
-	raw, err := os.ReadFile(file)
+	cfg, values, err := w.readProtocolConfig()
 	if err != nil {
 		return err
 	}
-	var values map[string]json.RawMessage
-	if err = json.Unmarshal(raw, &values); err != nil {
-		return err
-	}
-	var credentials struct{ Addr, Secret string }
-	if err = json.Unmarshal(raw, &credentials); err != nil || strings.TrimSpace(credentials.Addr) == "" || credentials.Secret == "" {
-		return fmt.Errorf("config.json 缺少有效的节点凭据")
-	}
-	var flags [3]int
+	flags := [3]int{cfg.Http, cfg.Tls, cfg.Socks}
 	for i, key := range []string{"http", "tls", "socks"} {
-		val := []*int{req.HTTP, req.TLS, req.SOCKS}[i]
-		if val != nil {
+		if val := []*int{req.HTTP, req.TLS, req.SOCKS}[i]; val != nil {
 			flags[i] = *val
-		} else if old := values[key]; old != nil {
-			if err = json.Unmarshal(old, &flags[i]); err != nil {
-				return err
-			}
 		}
-
 		values[key] = json.RawMessage(strconv.Itoa(flags[i]))
 	}
 	if err = service.ValidateProtocolFlags(flags[0], flags[1], flags[2]); err != nil {
 		return err
 	}
-	if err = config.AtomicWrite(file, func(out io.Writer) error { return json.NewEncoder(out).Encode(values) }); err != nil {
+	encoded, err := json.Marshal(values)
+	if err != nil {
 		return err
 	}
-	service.SetProtocolBlock(flags[0], flags[1], flags[2])
-	return nil
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mask := flags[0] | flags[1]<<1 | flags[2]<<2
+	*applied, err = nftforward.DefaultCoordinator().UpdateProtocol(ctx, session, mask, func() error {
+		if err := config.AtomicWrite("config.json", func(out io.Writer) error { _, err := out.Write(encoded); return err }); err != nil {
+			return err
+		}
+		service.SetProtocolBlock(flags[0], flags[1], flags[2])
+		return nil
+	})
+	return err
 }
 
 var protocolUpdateMu sync.Mutex
@@ -1118,7 +1203,7 @@ func StartWebSocketReporterWithConfig(addr string, secret string, http int, tls 
 	return reporter
 }
 
-const probeCapabilities = "&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1&chainSegmentProbeV1=1&localAck=1&targetProbe=1&segment_tcp=1&segment_udp=1&segment_tls=1&segment_quic=1&nftPlanV1=1&nftPlanV2=1&nftUsageV1=1&nftProbeV1=1&nftCapV1=1"
+const probeCapabilities = "&protocolStateV1=1&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1&chainSegmentProbeV1=1&localAck=1&targetProbe=1&segment_tcp=1&segment_udp=1&segment_tls=1&segment_quic=1&nftPlanV1=1&nftPlanV2=1&nftUsageV1=1&nftProbeV1=1&nftCapV1=1"
 
 func (w *WebSocketReporter) handleUdpStunProbe(data interface{}) (interface{}, error) {
 	var request struct {
@@ -1419,6 +1504,9 @@ func (w *WebSocketReporter) handleNftPlanCommand(cmdType string, data interface{
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, fmt.Errorf("invalid nft plan request: %w", err)
 	}
+	if req.Schema >= 2 && ((cmdType == "NftPreparePlan" && req.Action != "prepare") || (cmdType == "NftActivatePlan" && req.Action != "activate")) {
+		return nil, errors.New("nft command/action mismatch")
+	}
 	if (cmdType == "NftPreparePlan" || cmdType == "NftActivatePlan") && req.PlanDigest != "" {
 		var fields map[string]any
 		if err := json.Unmarshal(raw, &fields); err != nil {
@@ -1490,6 +1578,35 @@ func (w *WebSocketReporter) handleNftTcpProbe(cmdType string, data interface{}) 
 	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, fmt.Errorf("invalid nft tcp probe request: %w", err)
+	}
+	switch req.Action {
+	case "issue":
+		if cmdType != "NftProbeTcpSegment" || (req.AllowedKind != "TCP_LOCAL" && req.AllowedKind != "TCP_CHAIN") {
+			return nil, errors.New("invalid probe grant")
+		}
+		hasNext := req.NextHost != "" || req.NextPort != 0
+		hasTarget := req.TargetHost != "" || req.TargetPort != 0
+		if (req.AllowedKind == "TCP_LOCAL" && (hasNext || hasTarget)) || (req.AllowedKind == "TCP_CHAIN" && hasNext == hasTarget) {
+			return nil, errors.New("invalid grant destination")
+		}
+	case "probeLocal":
+		if cmdType != "NftProbeTcpSegment" || req.Ticket == "" {
+			return nil, errors.New("invalid local probe")
+		}
+	case "probeChain":
+		if cmdType != "NftProbeTcpChain" || req.Ticket == "" {
+			return nil, errors.New("invalid chain probe")
+		}
+	default:
+		return nil, errors.New("invalid probe action")
+	}
+	if err := nftforward.DefaultCoordinator().ValidateProbeScope(req.Scope, req.ListenPort, req.Action == "issue"); err != nil {
+		return nil, err
+	}
+	if req.Action != "issue" {
+		if err := nftforward.ValidateProbeDestination(req.Addr); err != nil {
+			return nil, err
+		}
 	}
 	srv := nftforward.DefaultCoordinator().TcpProbeServer()
 	if req.Action == "issue" {

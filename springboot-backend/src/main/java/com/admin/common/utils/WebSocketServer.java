@@ -3,6 +3,7 @@ package com.admin.common.utils;
 
 import com.admin.common.dto.GostDto;
 import com.admin.entity.Node;
+import com.admin.service.nft.ProtocolState;
 import com.admin.mapper.SpeedLimitMapper;
 import com.admin.service.NodeService;
 import com.alibaba.fastjson2.JSON;
@@ -202,30 +203,70 @@ public class WebSocketServer extends TextWebSocketHandler {
         WebSocketSession session=nodeSessions.get(id);
         return session!=null && session.isOpen();
     }
-    public static GostDto setProtocol(long id, Object settings, Object previous, java.util.function.BooleanSupplier save) {
+    public static boolean protocolPending(Long id) {
+        return supportsProbe(id, "protocolPending");
+    }
+
+    private static boolean confirmsProtocol(GostDto ack, JSONObject flags, java.util.List<Integer> families,
+                                            boolean modern, ProtocolState state) {
+        if (ack == null || !Objects.equals(ack.getCode(), 0) || !"OK".equals(ack.getMsg())) return false;
+        if (!modern) return families.isEmpty();
+        int mask = ProtocolState.mask(flags.getInteger("http"), flags.getInteger("tls"), flags.getInteger("socks"));
+        return state != null && state.confirms(mask, families);
+    }
+
+    private static ProtocolState observed(GostDto ack) {
+        return ack != null && ack.getData() instanceof JSONObject json ? ProtocolState.read(json) : null;
+    }
+
+    private static void noteProtocol(long id, WebSocketSession session, ProtocolState observed, boolean pending) {
+        session.getAttributes().put("protocolPending", pending);
+        if (nftCapabilityRegistry != null && Boolean.TRUE.equals(session.getAttributes().get("protocolStateV1")))
+            nftCapabilityRegistry.recordProtocol(id, session.getId(), observed);
+    }
+
+    // Called under @SerializeNodePorts. Never wait for a remote reply while holding nodeLock.
+    public static GostDto setProtocol(long id, String expectedSession, JSONObject settings, JSONObject previous,
+                                      java.util.List<Integer> families, java.util.function.BooleanSupplier save) {
         WebSocketSession session = nodeSessions.get(id);
-        GostDto ack = send(id,session,settings,"SetProtocol",Long.MAX_VALUE);
-        if (!Objects.equals(ack.getCode(),0) || !"OK".equals(ack.getMsg())) {
-            ack.setCode(1);
-            return ack;
+        if (session == null || !session.getId().equals(expectedSession)) return protocolError("节点会话已变化，请刷新重试");
+        boolean modern = Boolean.TRUE.equals(session.getAttributes().get("protocolStateV1"));
+        GostDto ack = send(id, session, settings, "SetProtocol", Long.MAX_VALUE);
+        ProtocolState state = observed(ack);
+        var live = nftCapabilityRegistry == null ? null : nftCapabilityRegistry.getFreshLive(id, expectedSession);
+        ProtocolState seen = live == null ? null : live.getProtocolState();
+        if (!confirmsProtocol(ack, settings, families, modern, state)
+                || (modern && seen != null && state.revision() < seen.revision())) {
+            noteProtocol(id, session, state, true);
+            String detail = ack == null || "OK".equals(ack.getMsg()) ? "节点回执不完整" : ack.getMsg();
+            return protocolError(detail + "，协议设置待核对，请刷新后重新保存");
         }
-        try {
-            synchronized(nodeLock(id)) {
-                if (nodeSessions.get(id)!=session || !session.isOpen()) {
-                    ack.setCode(1);
-                    ack.setMsg("节点会话已变化，请刷新重试");
+        synchronized (nodeLock(id)) {
+            if (nodeSessions.get(id) != session || !session.isOpen())
+                return protocolError("节点会话已变化，协议设置待核对");
+            try {
+                if (save.getAsBoolean()) {
+                    noteProtocol(id, session, state, false);
                     return ack;
                 }
-                if (save.getAsBoolean()) return ack;
+            } catch (RuntimeException failure) {
+                log.warn("节点 {} 协议设置写库失败，尝试恢复", id, failure);
             }
-        } catch (RuntimeException failure) {
-            send(id,session,previous,"SetProtocol",Long.MAX_VALUE);
-            throw failure;
         }
-        GostDto rollback = send(id,session,previous,"SetProtocol",Long.MAX_VALUE);
-        ack.setCode(1);
-        ack.setMsg(Objects.equals(rollback.getCode(),0) ? "面板保存失败，节点已恢复原设置" : "面板保存失败，节点回退尚未确认");
-        return ack;
+        GostDto rollback = send(id, session, previous, "SetProtocol", Long.MAX_VALUE);
+        ProtocolState restored = observed(rollback);
+        boolean confirmed = nodeSessions.get(id) == session && session.isOpen()
+                && confirmsProtocol(rollback, previous, families, modern, restored)
+                && (!modern || restored.revision() > state.revision());
+        noteProtocol(id, session, restored, !confirmed);
+        return protocolError(confirmed ? "面板保存失败，节点已恢复原设置" : "面板保存失败，节点回退待核对");
+    }
+
+    private static GostDto protocolError(String message) {
+        var result = new GostDto();
+        result.setCode(1);
+        result.setMsg(message);
+        return result;
     }
 
     public static void forgetNode(long id, String secret) {
@@ -271,14 +312,33 @@ public class WebSocketServer extends TextWebSocketHandler {
             synchronized (nodeLock(id)) {
                 com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Node> update =
                         new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
+                long connectedAt = System.currentTimeMillis();
+                WebSocketSession current = nodeSessions.get(id);
+                if (current != null && current.getAttributes().get("connectedAt") instanceof Long old)
+                    connectedAt = Math.max(connectedAt, old + 1);
+                session.getAttributes().put("connectedAt", connectedAt);
+                session.getAttributes().put("capabilityLock", new Object());
                 update.eq("id", id).eq("secret", session.getAttributes().get("nodeSecret"))
                         .set("status", 1)
-                        .set("last_online_time", System.currentTimeMillis());
+                        .set("last_online_time", connectedAt);
                 Object version = session.getAttributes().get("nodeVersion");
                 if (version != null) update.set("version", version);
-                for (String key : new String[]{"http", "tls", "socks"}) {
-                    Object flag = session.getAttributes().get(key);
-                    if (flag != null) update.set(key, Integer.valueOf(flag.toString()));
+                // Modern handshakes report observed state. Only a legacy GOST-only
+                // node may initialize flags directly from the query string.
+                if (!Boolean.TRUE.equals(session.getAttributes().get("protocolStateV1"))) {
+                    Node stored = Boolean.TRUE.equals(session.getAttributes().get("nftPlanV1"))
+                            ? nodeService.getById(id) : null;
+                    if (stored != null && (Boolean.TRUE.equals(stored.getNftEnabled()) || "DRAINING".equals(stored.getNftAdminState()))) {
+                        for (String key : new String[]{"http", "tls", "socks"}) {
+                            if ("1".equals(String.valueOf(session.getAttributes().get(key))))
+                                session.getAttributes().put("protocolPending", true);
+                        }
+                    } else {
+                        for (String key : new String[]{"http", "tls", "socks"}) {
+                            Object flag = session.getAttributes().get(key);
+                            if (flag != null) update.set(key, Integer.valueOf(flag.toString()));
+                        }
+                    }
                 }
                 if (nodeService.update(update)) {
                     previous = nodeSessions.put(id, session);
@@ -473,11 +533,70 @@ public class WebSocketServer extends TextWebSocketHandler {
                 || !java.util.Objects.equals(activeNftSessionId(nodeId), nftCap.getString("sessionId"))) {
             return;
         }
-        var snap = nftCapabilityRegistry.updateFromNode(nodeId, session.getId(), nftCap);
-        if (snap != null && nodeService != null) {
-            nodeService.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Node>()
-                    .eq("id", nodeId)
-                    .set("nft_capability_json", snap.getRawJson()));
+        var snap = recordCapability(nodeId, session.getId(), nftCap, nodeService, nftCapabilityRegistry, false);
+        if (snap != null && !snap.isActiveVerified() && supportsProbe(nodeId, "nftCapV1")
+                && session.getAttributes().putIfAbsent("autoVerify", true) == null) {
+            try {
+                capabilityChecks.execute(() -> {
+                    try {
+                        if (nodeSessions.get(nodeId) != session || !session.isOpen()) return;
+                        Node node = nodeService.getById(nodeId);
+                        if (node == null || !Boolean.TRUE.equals(node.getNftEnabled())
+                                || "DRAINING".equals(node.getNftAdminState())) return;
+                        var live = nftCapabilityRegistry.getFreshLive(nodeId, session.getId());
+                        if (live == null || live.isActiveVerified()) return;
+                        long now = System.currentTimeMillis();
+                        Long previous = lastVerification.putIfAbsent(nodeId, now);
+                        if (previous != null && (now - previous < 30_000L
+                                || !lastVerification.replace(nodeId, previous, now))) {
+                            session.getAttributes().remove("autoVerify");
+                            return;
+                        }
+                        if (lastVerification.size() > 512)
+                            lastVerification.entrySet().removeIf(e -> now - e.getValue() > 60_000L);
+                        withProbeSessions(java.util.Map.of(nodeId, session.getId()), () -> nodeService.verifyNodeNft(nodeId));
+                    } catch (RuntimeException e) {
+                        log.warn("Automatic nftables check failed for node {}", nodeId, e);
+                    }
+                });
+            } catch (RejectedExecutionException busy) {
+                session.getAttributes().remove("autoVerify");
+            }
+        }
+    }
+
+    private static final ConcurrentHashMap<Long,Long> lastVerification = new ConcurrentHashMap<>();
+    private static final ThreadPoolExecutor capabilityChecks = new ThreadPoolExecutor(
+            2, 2, 30, TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(32),
+            Thread.ofPlatform().daemon().name("nft-recheck-", 0).factory());
+    static { capabilityChecks.allowCoreThreadTimeOut(true); }
+
+    // Serialize only this connection's snapshot writes. A replacement session
+    // advances last_online_time so an old, slow SQL write no longer matches.
+    public static com.admin.service.nft.NodeNftCapabilityRegistry.CapabilitySnapshot recordCapability(
+            Long id, String sessionId, JSONObject report, NodeService nodes,
+            com.admin.service.nft.NodeNftCapabilityRegistry registry, boolean verified) {
+        WebSocketSession session = nodeSessions.get(id);
+        if (session == null || !session.getId().equals(sessionId)) return null;
+        synchronized (session.getAttributes().getOrDefault("capabilityLock", session.getAttributes())) {
+            if (nodeSessions.get(id) != session || !session.isOpen()) return null;
+            var snap = registry.updateFromNode(id, sessionId, report);
+            if (snap == null || nodes == null || nodeSessions.get(id) != session) return null;
+            var update = new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Node>()
+                    .eq("id", id).eq("status", 1)
+                    .eq("last_online_time", session.getAttributes().get("connectedAt"))
+                    .set("nft_capability_json", snap.getRawJson());
+            if (verified) {
+                String state = switch (String.valueOf(snap.getState())) {
+                    case "READY" -> "READY";
+                    case "LIMITED" -> "LIMITED";
+                    default -> "BLOCKED";
+                };
+                update.setSql("nft_admin_state=IF(nft_enabled=1 AND nft_admin_state<>'DRAINING','"
+                        + state + "',nft_admin_state)");
+            }
+            nodes.update(update);
+            return nodeSessions.get(id) == session ? snap : null;
         }
     }
 
@@ -642,6 +761,10 @@ public class WebSocketServer extends TextWebSocketHandler {
             data.put("type", type);
             data.put("data", msg);
             data.put("requestId", requestId);
+            if (type.startsWith("Nft") || "SetProtocol".equals(type)) {
+                data.put("controlSession",nodeSession.getAttributes().getOrDefault("nftSessionId",nodeSession.getId()));
+                data.put("issuedAt",System.currentTimeMillis());
+            }
             String message = data.toJSONString();
             GostDto result;
             if (deadline == Long.MAX_VALUE) {
@@ -661,9 +784,10 @@ public class WebSocketServer extends TextWebSocketHandler {
                     boolean probe = type.endsWith("ChainSegmentV1") || "TcpPing".equals(type)
                             || "NftProbeTcpSegment".equals(type) || "NftProbeTcpChain".equals(type)
                             || "UdpStunProbe".equals(type) || "QuicUdpProbe".equals(type);
+                    // Once accepted the task may start even if the caller is interrupted.
+                    sendAttempted.set(true);
                     (probe ? segmentWriters : boundedWriters).execute(() -> {
                         try {
-                            sendAttempted.set(true);
                             sendToUser(nodeSession, message, nodeSecret, until);
                         } catch (Exception failure) {
                             future.completeExceptionally(failure);

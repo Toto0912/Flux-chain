@@ -32,7 +32,7 @@ func TestMeterRecoveryPreservesOutstandingUsage(t *testing.T) {
 		{"recreated", false, 5, "105", false},
 		{"busy_before_first_read", false, 150, "250", false},
 		{"ordinary_restart", true, 150, "150", false},
-		{"unexpected_regression", true, 5, "105", true},
+		{"unexpected_regression", true, 5, "100", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -140,6 +140,7 @@ func TestReviewRetireIncludesFinalPacket(t *testing.T) {
 	if !c.ActivatePlan(ctx, stage1Req("install", "activate", 1, stage1Item("a"))).Success {
 		t.Fatal("activate")
 	}
+	c.SetNodeIdentity(1, "")
 	b.token = c.state.Items["a"].Token
 	b.counters[b.token] = CounterReading{Token: b.token, Present: true}
 	if r := c.RetirePlan(ctx, PlanRequest{ResourceIDs: []string{"a"}}); r.Success ||

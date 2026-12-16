@@ -46,6 +46,7 @@ func SetUseQuerySecret(enabled bool) {
 
 func StartNftCoordinator(ctx context.Context) {
 	coord := nftforward.DefaultCoordinator()
+	coord.InitializeProtocol(ProtocolMask())
 	coord.SetUsageSender(SendUsageV2Batch)
 	coord.Start(ctx)
 }

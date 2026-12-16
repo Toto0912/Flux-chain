@@ -596,6 +596,9 @@ WHERE r.resource_id IS NULL AND p.resource_ref IS NULL AND p.phase='ACTIVE'
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='node_port_reservation' AND index_name='idx_port_reservation_id'),
   'SELECT 1', 'ALTER TABLE node_port_reservation ADD INDEX idx_port_reservation_id (reservation_id)');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='node_port_reservation' AND index_name='idx_port_resource_ref'),
+  'SELECT 1', 'ALTER TABLE node_port_reservation ADD INDEX idx_port_resource_ref (resource_ref,phase)');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='engine_resource' AND index_name='idx_engine_lease'),
   'SELECT 1', 'ALTER TABLE engine_resource ADD INDEX idx_engine_lease (engine,state,lease_until)');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;

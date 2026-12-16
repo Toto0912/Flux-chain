@@ -4,6 +4,7 @@ const start = require("./segmented-topology.cjs");
 
 (async () => {
   const { server } = start();
+  if (!server.listening) await require("node:events").once(server, "listening");
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
   try {
     const page = await browser.newPage();
@@ -14,10 +15,61 @@ const start = require("./segmented-topology.cjs");
       json: { code: 0, data: [{ id: 1, name: "node-1", ip: "192.0.2.1", serverIp: "192.0.2.1",
         portSta: 10000, portEnd: 20000, status: 1, nftEnabled: false, nftAdminState: "DRAINING", nftActiveCount: 1 }] },
     }));
-    await page.goto("http://127.0.0.1:" + server.address().port + "/node");
+    const url = "http://127.0.0.1:" + server.address().port + "/node";
+    await page.goto(url);
     await page.getByText(/nft DRAINING/).first().waitFor();
     await page.getByText("编辑", { exact: true }).first().click();
     await page.getByRole("button", { name: "重试迁回" }).waitFor();
+    assert.equal(await page.getByLabel("屏蔽 HTTP").isDisabled(), true);
+    await page.unroute("**/node/list");
+    const node = { id: 1, name: "node-1", ip: "192.0.2.1", serverIp: "192.0.2.1",
+      portSta: 10000, portEnd: 20000, status: 1, nftEnabled: true, nftAdminState: "READY",
+      http: 0, tls: 1, socks: 0, nftLiveCapability: { state: "READY", fresh: true, activeVerified: true, ipv4Ready: true,
+        protocolBlockIPv4: true, protocolBlockIPv6: false, protocolState: { verifiedFamilies: [4] } } };
+    await page.route("**/node/list", route => route.fulfill({ json: { code: 0, data: [node] } }));
+    let submitted;
+    await page.route("**/node/update", route => {
+      submitted = route.request().postDataJSON();
+      node.protocolPending = true;
+      return route.fulfill({ json: { code: -1, msg: "IPv4 协议屏蔽能力未就绪" } });
+    });
+    const edit = async () => {
+      await page.goto(url);
+      await page.getByText("编辑", { exact: true }).first().click();
+      await page.getByText(/首个数据段/).waitFor();
+    };
+    node.nftLiveCapability.activeVerified = false;
+  await edit();
+  await page.getByText("环境：待复检", { exact: true }).waitFor();
+  await page.getByText(/协议屏蔽能力.*IPv4 待复检/).waitFor();
+  node.nftLiveCapability.activeVerified = true;
+  for (const mode of ["light","dark","system"]) {
+      await page.evaluate(theme => localStorage.setItem("fluxchain-theme", theme), mode);
+      await edit();
+      await page.getByText(/协议屏蔽能力.*IPv4 可用.*IPv6 待复检/).waitFor();
+      assert.equal(await page.getByLabel("屏蔽 TLS").isChecked(), true);
+      assert.equal(await page.getByLabel("屏蔽 HTTP").isChecked(), false);
+      assert.equal(await page.getByLabel("屏蔽 SOCKS").isChecked(), false);
+    }
+    await page.getByLabel("屏蔽 HTTP").press("Space");
+    await page.getByRole("button", { name: "确定", exact: true }).click();
+    await page.getByText("IPv4 协议屏蔽能力未就绪", {exact:true}).first().waitFor();
+    await page.getByText("协议待核对", {exact:true}).first().waitFor();
+    assert.deepEqual([submitted.http, submitted.tls, submitted.socks], [1,1,0]);
+    await page.unroute("**/node/update");
+    await page.route("**/node/update", route => route.abort("failed"));
+    await edit();
+    await page.getByRole("button", { name: "确定", exact: true }).click();
+    await page.getByText(/未收到保存结果/).first().waitFor();
+    node.status = 0;
+    await edit();
+    for (const key of ["HTTP","TLS","SOCKS"]) assert(await page.getByLabel("屏蔽 "+key).isDisabled());
+    node.status = 1;
+    delete node.http;
+    await edit();
+    await page.getByText(/协议设置不完整/).first().waitFor();
+    assert(await page.getByLabel("屏蔽 HTTP").isDisabled());
+    console.log("protocol switches, themes, missing settings, offline and unconfirmed response passed");
     assert.deepEqual(errors, []);
     console.log("DRAINING badge and recovery action passed");
   } finally {

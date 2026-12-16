@@ -44,9 +44,23 @@ public class EngineLeaseScheduler {
     private final Set<Long> inFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     @javax.annotation.PreDestroy
-    public void stop() { workers.shutdownNow(); }
+    public void stop() { ticker.shutdownNow(); workers.shutdownNow(); }
 
-    @Scheduled(fixedDelay = 5_000L)
+    private final java.util.concurrent.ScheduledExecutorService ticker =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread t = new Thread(task,"nft-lease-timer");
+                t.setDaemon(true);
+                return t;
+            });
+
+    @javax.annotation.PostConstruct
+    public void start() {
+        ticker.scheduleWithFixedDelay(() -> {
+            try { renewActiveLeases(); }
+            catch (RuntimeException failure) { log.warn("Lease scheduling failed",failure); }
+        }, 5,5,java.util.concurrent.TimeUnit.SECONDS);
+    }
+
     public void renewActiveLeases() {
         if (resourceMapper == null || forwardMapper == null || forwardChainMapper == null) return;
         long now = System.currentTimeMillis();
@@ -88,15 +102,30 @@ public class EngineLeaseScheduler {
                     if (!WebSocketServer.online(node) || !WebSocketServer.supportsNftPlanV1(node)) return;
                     for (String kind : List.of("forward", "chain")) {
                         boolean quota = "forward".equals(kind);
-                        long maximum = now + (quota ? QUOTA_LEASE_SECONDS : CHAIN_LEASE_SECONDS) * 1000L;
+                        Set<Long> owners = new HashSet<>();
+                        for (var r:items) if(kind.equals(r.getOwnerKind())) owners.add(r.getOwnerId());
+                        if (owners.isEmpty()) continue;
+                        // Revalidate after a material queue delay. An in-flight renewal
+                        // may shorten, but never extend, the original grant deadline.
+                        var initial = quota ? ordinaryExpiry : chainExpiry;
+                        var deadlines = System.currentTimeMillis()-now>=1000 ? eligibility.deadlines(owners,!quota) : initial;
+                        long maximum = System.currentTimeMillis() + (quota ? QUOTA_LEASE_SECONDS : CHAIN_LEASE_SECONDS) * 1000L;
                         Map<Long,List<EngineResource>> batches = new TreeMap<>();
                         for (var r : items) if (kind.equals(r.getOwnerKind())) {
-                            long deadline = Math.min(maximum, (quota ? ordinaryExpiry : chainExpiry).get(r.getOwnerId()));
+                            long deadline = Math.min(maximum, Math.min(initial.getOrDefault(r.getOwnerId(),0L),
+                                    deadlines.getOrDefault(r.getOwnerId(),0L)));
+                            if (deadline<=System.currentTimeMillis()+1000L) continue;
                             batches.computeIfAbsent(deadline,k -> new ArrayList<>()).add(r);
                         }
                         batches.forEach((end,group) -> {
                             for (int i=0; i<group.size(); i+=128)
-                                sendRenew(node, group.subList(i,Math.min(i+128,group.size())), end);
+                                {
+                                var part=group.subList(i,Math.min(i+128,group.size()));
+                                WebSocketServer.withBudget(System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(4), () -> {
+                                    sendRenew(node,part,end);
+                                    return true;
+                                });
+                            }
                         });
                     }
                 } catch (RuntimeException e) {
@@ -146,6 +175,12 @@ public class EngineLeaseScheduler {
         }
         confirmed.forEach((deadline, ids) -> resourceMapper.update(null, new UpdateWrapper<EngineResource>()
                 .eq("node_id", nodeId).in("resource_id", ids).in("state", "active", "draining")
-                .eq("meter_blocked",0).set("lease_until", deadline)));
+                .eq("meter_blocked",0).eq("engine","nftables")
+                .and(scope -> {
+                    for (String id : ids) scope.or(row -> row.eq("resource_id",id)
+                            .eq("state", drainOnly.get(id) ? "draining" : "active")
+                            .le("policy_epoch", epochs.get(id)));
+                })
+                .set("lease_until",deadline).set("updated_at",System.currentTimeMillis())));
     }
 }

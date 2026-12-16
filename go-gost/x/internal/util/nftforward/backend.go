@@ -60,6 +60,7 @@ type IngressAnyKey struct {
 
 // InspectSnapshot reflects actual kernel tables, chains, sets, and rules owned by instanceID.
 type InspectSnapshot struct {
+	ProtocolMismatch   map[int]bool
 	IPv4TableOwned     bool
 	IPv6TableOwned     bool
 	ForeignConflict    bool

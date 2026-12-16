@@ -130,6 +130,11 @@ const Network = {
              return resolve({code: 401, msg: '未登录或token已过期', data: null as T});
            }
            
+          if (axios.isCancel(error)) return resolve({ code: -1, msg: '请求已取消', data: null as T });
+          if (error.response) {
+            const status = error.response.status;
+            return resolve({ code: status, msg: error.response.data?.msg || '服务器返回 HTTP ' + status, data: null as T });
+          }
           resolve({ code: -1, msg: error.message || "网络请求失败", data: null as T, transportError: true });
          });
     });

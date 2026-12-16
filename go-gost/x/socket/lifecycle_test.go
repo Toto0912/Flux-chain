@@ -1,6 +1,7 @@
 package socket
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,10 +13,12 @@ import (
 	_ "github.com/go-gost/x/connector/http"
 	_ "github.com/go-gost/x/dialer/tcp"
 	_ "github.com/go-gost/x/handler/forward/local"
+	"github.com/go-gost/x/internal/util/nftforward"
 	_ "github.com/go-gost/x/listener/tcp"
 	_ "github.com/go-gost/x/listener/udp"
 	xlogger "github.com/go-gost/x/logger"
 	"github.com/go-gost/x/registry"
+	xservice "github.com/go-gost/x/service"
 	"io"
 	"net"
 	"os"
@@ -216,14 +219,37 @@ func TestPauseReloadResumeAndRollback(t *testing.T) {
 	}
 }
 
+func TestProtocolBusyKeepsControlLaneOpen(t *testing.T) {
+	ctx := context.Background()
+	w := &WebSocketReporter{nftChanges: newBoundedProbeDispatcher(ctx, 1), nftControl: newBoundedProbeDispatcher(ctx, 1)}
+	exit := make(chan struct{})
+	defer close(exit)
+	if !w.nftChanges.trySubmit(func() { <-exit }) {
+		t.Fatal("setup")
+	}
+	w.dispatchCommand(CommandMessage{Type: "SetProtocol"})
+	done := make(chan struct{})
+	if !w.nftControl.trySubmit(func() { close(done) }) {
+		t.Fatal("control blocked")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("control starved")
+	}
+}
 func TestProtocolUpdatePreservesCredentialsAndUnknownFields(t *testing.T) {
 	old, _ := os.Getwd()
 	os.Chdir(t.TempDir())
 	defer os.Chdir(old)
 	raw := []byte(`{"addr":"localhost:6365","secret":"fixture","tls":1,"legacy_query_secret":true,"custom":{"flag":true}}`)
 	os.WriteFile("config.json", raw, 0600)
-	w := &WebSocketReporter{}
-	if err := w.handleSetProtocol(map[string]int{"http": 1}); err != nil {
+	oldMask := xservice.ProtocolMask()
+	defer xservice.SetProtocolBlock(oldMask&1, (oldMask>>1)&1, (oldMask>>2)&1)
+	xservice.SetProtocolBlock(0, 1, 0)
+	w := &WebSocketReporter{addr: "localhost:6365", secret: "fixture"}
+	var applied nftforward.ProtocolState
+	if err := w.applyProtocol(map[string]int{"http": 1}, "", &applied); err != nil {
 		t.Fatal(err)
 	}
 	out, _ := os.ReadFile("config.json")
@@ -232,9 +258,26 @@ func TestProtocolUpdatePreservesCredentialsAndUnknownFields(t *testing.T) {
 	if c["tls"] != float64(1) || c["http"] != float64(1) || c["secret"] != "fixture" || c["custom"] == nil || c["legacy_query_secret"] != true {
 		t.Fatal("fields lost")
 	}
+	if applied.Mask != 3 || applied.Status != "applied" || len(applied.VerifiedFamilies) != 0 {
+		t.Fatal(applied)
+	}
+	for _, bad := range []any{map[string]int{"http": 2}, map[string]int{"socks": -1}, map[string]any{"tls": nil}, map[string]int{"typo": 1}, map[string]int{}} {
+		if w.applyProtocol(bad, "", &applied) == nil {
+			t.Fatal("accepted invalid patch")
+		}
+	}
+	for _, bad := range []string{`{"addr":"localhost:6365","secret":"fixture","http":0}`, `{"addr":"x","http":0}`, `{"addr":"x","secret":"k","http":null}`, `{"addr":"x","secret":"k","http":4}`} {
+		os.WriteFile("config.json", []byte(bad), 0600)
+		if w.applyProtocol(map[string]int{"http": 1}, "", &applied) == nil {
+			t.Fatal("overwrote invalid config")
+		}
+		if f, _ := os.ReadFile("config.json"); string(f) != bad {
+			t.Fatal("changed broken config")
+		}
+	}
 	invalid := []byte("{")
 	os.WriteFile("config.json", invalid, 0600)
-	if w.handleSetProtocol(map[string]int{"http": 0}) == nil {
+	if w.applyProtocol(map[string]int{"http": 0}, "", &applied) == nil {
 		t.Fatal("accepted broken config")
 	}
 	out, _ = os.ReadFile("config.json")

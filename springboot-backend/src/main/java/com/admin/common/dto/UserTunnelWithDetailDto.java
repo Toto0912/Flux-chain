@@ -67,6 +67,7 @@ public class UserTunnelWithDetailDto {
      * 隧道名称
      */
     private String tunnelName;
+    private Integer tunnelType;
     
     /**
      * 隧道流量计算类型（1-单向，2-双向）

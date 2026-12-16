@@ -224,7 +224,7 @@ func TestStage2HostCtMarkPreservation(t *testing.T) {
 			Table: ht, Name: "pre", Hooknum: nftables.ChainHookPrerouting,
 			Priority: nftables.ChainPriorityRef(-105), Type: nftables.ChainTypeFilter, Policy: &policyAccept,
 		})
-		conn.AddRule(&nftables.Rule{
+		hostRule := &nftables.Rule{
 			Table: ht, Chain: hc,
 			Exprs: []expr.Any{
 				&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
@@ -234,7 +234,25 @@ func TestStage2HostCtMarkPreservation(t *testing.T) {
 				&expr.Immediate{Register: 1, Data: binaryutil.NativeEndian.PutUint32(0xa500005a)},
 				&expr.Ct{Key: expr.CtKeyMARK, SourceRegister: true, Register: 1},
 			},
-		})
+		}
+		conn.AddRule(hostRule)
+		if err := conn.Flush(); err != nil {
+			conn.CloseLasting()
+			return err
+		}
+		// An absolute write clears our mark even when its own bits are disjoint.
+		if err := checkReservedWrites(conn, "s2-mark", false); err == nil || !strings.Contains(err.Error(), "reservation conflict") {
+			conn.CloseLasting()
+			return fmt.Errorf("full mark overwrite not identified: %v", err)
+		}
+		conn.FlushChain(hc)
+		hostRule.Exprs = append(hostRule.Exprs[:4],
+			&expr.Ct{Key: expr.CtKeyMARK, Register: 1},
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4,
+				Mask: binaryutil.NativeEndian.PutUint32(DefaultMarkMask),
+				Xor:  binaryutil.NativeEndian.PutUint32(0xa500005a)},
+			&expr.Ct{Key: expr.CtKeyMARK, SourceRegister: true, Register: 1})
+		conn.AddRule(hostRule)
 		if err := conn.Flush(); err != nil {
 			conn.CloseLasting()
 			return err
@@ -309,6 +327,7 @@ func TestStage2TargetPoolLifecycleNoEBUSY(t *testing.T) {
 	err := runInNS(nsName, func() error {
 		b, _ := NewLinuxNetlinkBackend()
 		coord := NewCoordinator(b, NewJournalStore(filepath.Join(tmpDir, "pool.json")), []byte("k1"))
+		coord.SetNodeIdentity(1, "kernel-test")
 		defer coord.Stop()
 
 		makeTargets := func(n int) []TargetSpec {
@@ -790,6 +809,7 @@ func TestStage2Scale1000AndEditLatency(t *testing.T) {
 		err := runInNS(ns, func() error {
 			b, _ := NewLinuxNetlinkBackend()
 			coord := NewCoordinator(b, NewJournalStore(filepath.Join(tmp, "scale1k.json")), []byte("k1"))
+			coord.SetNodeIdentity(1, "kernel-test")
 			defer coord.Stop()
 
 			items := buildItems(4, "192.0.2.1", 1000, 20000)

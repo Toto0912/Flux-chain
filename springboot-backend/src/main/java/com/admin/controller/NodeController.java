@@ -50,7 +50,8 @@ public class NodeController extends BaseController {
     @RequireRole
     @PostMapping("/delete")
     public R delete(@RequestBody Map<String, Object> params) {
-        Long id = Long.valueOf(params.get("id").toString());
+        Long id = positiveNodeId(params);
+        if (id==null) return R.err("节点 ID 无效");
         return nodeService.deleteNode(id);
     }
 
@@ -58,7 +59,8 @@ public class NodeController extends BaseController {
     @RequireRole
     @PostMapping("/install")
     public R getInstallCommand(@RequestBody Map<String, Object> params) {
-        Long id = Long.valueOf(params.get("id").toString());
+        Long id = positiveNodeId(params);
+        if (id==null) return R.err("节点 ID 无效");
         if (Boolean.TRUE.equals(params.get("includeOffline"))) {
             return nodeService.getInstallCommands(id);
         }
@@ -69,7 +71,8 @@ public class NodeController extends BaseController {
     @RequireRole
     @PostMapping("/nft/verify")
     public R verifyNft(@RequestBody Map<String, Object> params) {
-        Long id = Long.valueOf(params.get("id").toString());
+        Long id = positiveNodeId(params);
+        if (id==null) return R.err("节点 ID 无效");
         return nodeService.verifyNodeNft(id);
     }
 
@@ -77,8 +80,18 @@ public class NodeController extends BaseController {
     @RequireRole
     @PostMapping("/nft/impact")
     public R nftImpact(@RequestBody Map<String, Object> params) {
-        Long id = Long.valueOf(params.get("id").toString());
+        Long id = positiveNodeId(params);
+        if (id==null) return R.err("节点 ID 无效");
         return nodeService.getNodeNftImpact(id);
     }
 
+
+    private static Long positiveNodeId(Map<String,Object> params) {
+        try {
+            long id = Long.parseLong(String.valueOf(params.get("id")));
+            return id>0 ? id : null;
+        } catch (NumberFormatException invalid) {
+            return null;
+        }
+    }
 }

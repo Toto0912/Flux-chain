@@ -30,6 +30,7 @@ type MeterBaseline struct {
 
 // PersistedItem wraps a PlanItem with its assigned token and lease expiration timestamp.
 type PersistedItem struct {
+	ProtocolFenced    bool           `json:"protocolFenced,omitempty"`
 	Finalized         bool           `json:"finalized,omitempty"`
 	PriorDestinations []EndpointAddr `json:"priorDestinations,omitempty"`
 	Item              PlanItem       `json:"item"`
@@ -118,7 +119,7 @@ func (j *JournalStore) Load() (LocalState, error) {
 		}
 	}
 	if st.InstanceID == "" {
-		st.InstanceID = generateInstanceID()
+		return LocalState{}, errors.New("nftforward: missing local instance identity")
 	}
 	if st.Items == nil {
 		st.Items = make(map[string]PersistedItem)
@@ -221,11 +222,16 @@ func writeFileAtomicSync(target string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if df, err := os.Open(dir); err == nil {
-		_ = df.Sync()
-		_ = df.Close()
+	return syncStateDir(dir)
+}
+
+func syncStateDir(dir string) error {
+	df, err := os.Open(dir)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer df.Close()
+	return df.Sync()
 }
 
 func computeStateChecksum(st LocalState) string {

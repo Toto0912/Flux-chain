@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -134,14 +135,21 @@ func rawExecBatch(nl *netlink.Conn, msgs []netlink.Message) error {
 		Data: nlExtraHeader(0, unix.NFNL_SUBSYS_NFTABLES),
 	})
 
-	if _, err := nl.SendMessages(batch); err != nil {
+	if err := nl.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	defer nl.SetDeadline(time.Time{})
+	sent, err := nl.SendMessages(batch)
+	if err != nil {
 		return fmt.Errorf("raw SendMessages: %w", err)
 	}
 
 	acksNeeded := 0
-	for _, m := range msgs {
+	pending := make(map[uint32]bool)
+	for _, m := range sent {
 		if m.Header.Flags&netlink.Acknowledge != 0 {
 			acksNeeded++
+			pending[m.Header.Sequence] = true
 		}
 	}
 	var errs error
@@ -156,8 +164,12 @@ func rawExecBatch(nl *netlink.Conn, msgs []netlink.Message) error {
 		}
 		acksNeeded -= len(replies)
 		for _, r := range replies {
+			if !pending[r.Header.Sequence] || r.Header.Type != netlink.Error || len(r.Data) < 4 {
+				return fmt.Errorf("unexpected netlink acknowledgement %d", r.Header.Sequence)
+			}
+			delete(pending, r.Header.Sequence)
 			if r.Header.Type == netlink.Error && len(r.Data) >= 4 {
-				errno := int32(binary.LittleEndian.Uint32(r.Data[:4]))
+				errno := int32(binary.NativeEndian.Uint32(r.Data[:4]))
 				if errno != 0 {
 					se := syscall.Errno(-errno)
 					if se == syscall.ENOBUFS {
@@ -229,12 +241,12 @@ func buildRawAddObjMapMsg(fam nftables.TableFamily, tableName, mapName string, k
 
 // keyTypeNfx extracts the kernel datatype magic via concat or known types.
 func keyTypeNfx(dt nftables.SetDatatype) uint32 {
-	// TypeMark = 20, TypeCTDir = 27 -> ConcatSetType(TypeMark, TypeCTDir) = (20<<6)|27 = 1307
+	// nf_tables concatenates the userspace datatype IDs in six-bit groups.
 	switch dt.Name {
 	case "mark . ct_dir":
-		return (20 << 6) | 27
+		return (19 << 6) | 27
 	case "mark":
-		return 20
+		return 19
 	case "ct_dir":
 		return 27
 	}

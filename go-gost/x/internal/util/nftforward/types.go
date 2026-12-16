@@ -60,29 +60,33 @@ const (
 
 // FeatureSupport describes kernel/netlink capabilities detected in the node's network namespace.
 type FeatureSupport struct {
-	IPv4           bool `json:"ipv4"`
-	IPv6           bool `json:"ipv6"`
-	NAT            bool `json:"nat"`
-	DirectionMatch bool `json:"directionMatch"`
-	NamedCounter   bool `json:"namedCounter"`
-	TimedSet       bool `json:"timedSet"`
-	CtMark         bool `json:"ctMark"`
-	NumgenInc      bool `json:"numgenInc"`
-	NumgenRandom   bool `json:"numgenRandom"`
-	Conntrack      bool `json:"conntrack"`
-	FibLocal       bool `json:"fibLocal"`
-	ConcatMap      bool `json:"concatMap"`
-	ObjRefMap      bool `json:"objRefMap"`
-	VMap           bool `json:"vmap"`
-	IPv4Forwarding bool `json:"ipv4Forwarding"`
-	IPv6Forwarding bool `json:"ipv6Forwarding"`
-	FlowtableRisk  bool `json:"flowtableRisk"`
-	MarkConflict   bool `json:"markConflict"`
+	ProtocolBlockIPv4 bool `json:"protocolBlockIPv4"`
+	ProtocolBlockIPv6 bool `json:"protocolBlockIPv6"`
+	IPv4              bool `json:"ipv4"`
+	IPv6              bool `json:"ipv6"`
+	NAT               bool `json:"nat"`
+	DirectionMatch    bool `json:"directionMatch"`
+	NamedCounter      bool `json:"namedCounter"`
+	TimedSet          bool `json:"timedSet"`
+	CtMark            bool `json:"ctMark"`
+	NumgenInc         bool `json:"numgenInc"`
+	NumgenRandom      bool `json:"numgenRandom"`
+	Conntrack         bool `json:"conntrack"`
+	FibLocal          bool `json:"fibLocal"`
+	ConcatMap         bool `json:"concatMap"`
+	ObjRefMap         bool `json:"objRefMap"`
+	VMap              bool `json:"vmap"`
+	IPv4Forwarding    bool `json:"ipv4Forwarding"`
+	IPv6Forwarding    bool `json:"ipv6Forwarding"`
+	FlowtableRisk     bool `json:"flowtableRisk"`
+	MarkConflict      bool `json:"markConflict"`
 }
 
 // CapabilityReport is reported on WebSocket connect, periodically every 30s,
 // and on explicit NftVerifyCapability checks.
 type CapabilityReport struct {
+	ProtocolState      ProtocolState  `json:"protocolState"`
+	ProtocolReason     string         `json:"protocolReason,omitempty"`
 	NodeID             int64          `json:"nodeId"`
 	SessionID          string         `json:"sessionId"`
 	BootID             string         `json:"bootId"`
@@ -467,8 +471,8 @@ func expectedPoolChainName(tok uint16, strategy string, targets []TargetSpec) st
 
 // ValidatePlanItem validates address family, transport, port, strategy, role, and IP literals before any state mutation.
 func ValidatePlanItem(it PlanItem) (string, error) {
-	if it.ResourceID == "" {
-		return ErrCodeInvalidPlan, fmt.Errorf("%s: missing resourceId", ErrCodeInvalidPlan)
+	if it.ResourceID == "" || len(it.ResourceID) > 128 {
+		return ErrCodeInvalidPlan, fmt.Errorf("%s: missing or oversized resourceId", ErrCodeInvalidPlan)
 	}
 	if it.Engine != "" && it.Engine != EngineNftables {
 		return ErrCodeInvalidPlan, fmt.Errorf("%s: unsupported engine %q for %s", ErrCodeInvalidPlan, it.Engine, it.ResourceID)
@@ -489,10 +493,28 @@ func ValidatePlanItem(it PlanItem) (string, error) {
 	default:
 		return ErrCodeInvalidPlan, fmt.Errorf("%s: invalid role %q for %s", ErrCodeInvalidPlan, it.Role, it.ResourceID)
 	}
+	if it.ProbePort < 0 || it.ProbePort > 65535 || (it.Transport == "tcp" && it.ProbePort > 0 && it.ProbePort == it.Listen.Port) {
+		return ErrCodeInvalidPlan, fmt.Errorf("invalid probe port for %s", it.ResourceID)
+	}
+	if it.TargetHealth != nil && len(it.TargetHealth.UDPTargets) > 0 {
+		if len(it.TargetHealth.UDPTargets) != len(it.Targets) {
+			return ErrCodeInvalidPlan, fmt.Errorf("target count mismatch")
+		}
+		for _, endpoint := range it.TargetHealth.UDPTargets {
+			if endpoint != "" {
+				if err := ValidateProbeDestination(endpoint); err != nil {
+					return ErrCodePolicyConflict, err
+				}
+			}
+		}
+	}
 	if it.Listen.Port < 1 || it.Listen.Port > 65535 {
 		return ErrCodeInvalidPlan, fmt.Errorf("%s: invalid listen port %d for %s", ErrCodeInvalidPlan, it.Listen.Port, it.ResourceID)
 	}
 	checkAddr := func(raw string, field string, allowWildcard bool, checkForbidden bool, rejectBroadcastOnly bool) (string, error) {
+		if strings.Contains(raw, "%") {
+			return ErrCodeInvalidPlan, fmt.Errorf("zone is not supported for %s", field)
+		}
 		norm := NormalizeAddr(raw)
 		if norm == "" {
 			return "", nil
@@ -522,7 +544,7 @@ func ValidatePlanItem(it PlanItem) (string, error) {
 		}
 		return "", nil
 	}
-	if code, err := checkAddr(it.Listen.IP, "listen ip", true, false, false); err != nil {
+	if code, err := checkAddr(it.Listen.IP, "listen ip", true, false, true); err != nil {
 		return code, err
 	}
 	if code, err := checkAddr(it.SNAT, "snat ip", false, false, true); err != nil {

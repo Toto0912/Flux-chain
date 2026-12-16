@@ -29,7 +29,9 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.23.4'
-          cache-dependency-path: go-gost/go.sum
+          cache-dependency-path: |
+            go-gost/go.sum
+            go-gost/x/go.sum
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '20.19.0'
@@ -101,7 +103,9 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.23.4'
-          cache-dependency-path: go-gost/go.sum
+          cache-dependency-path: |
+            go-gost/go.sum
+            go-gost/x/go.sum
       - name: Verify namespace support and compile outside checkout
         working-directory: go-gost
         run: |
@@ -178,7 +182,9 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.23.4'
-          cache-dependency-path: go-gost/go.sum
+          cache-dependency-path: |
+            go-gost/go.sum
+            go-gost/x/go.sum
       - run: bash build_node.sh amd64 && bash build_node.sh arm64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -237,13 +243,13 @@ jobs:
           version=$(cat VERSION)
           python3 scripts/check_release.py "$GITHUB_REF_NAME"
           release_notes=$(cat <<'EOF'
-          FluxChain v1.2.3 新增 **nftables 内核转发**，支持普通端口转发和原生 UDP 转发链。GOST 仍为默认引擎，已有规则无需重建。
+          FluxChain v1.2.4 为 **nftables 转发** 增加了 HTTP、TLS 和 SOCKS 协议屏蔽。管理员可在节点编辑页分别开启，适用于普通转发和转发链的受管 TCP 流量。
 
-          - Go 节点通过 Netlink 管理 nftables 映射表，结合 conntrack 在 Linux 内核中转发 TCP 和 UDP 流量。
-          - 新增节点环境检测、端口预检和部署进度查看，支持回滚至 GOST。
-          - 修复节点重建后计量异常导致续租中断的问题，面板和拓扑图会提示租约异常。
+          - 检查新连接的首个非空 TCP 数据段，不检查 UDP、QUIC 或探测端口。特征跨段时可能漏判。
+          - 修复流量上报、租约续期、端口回收和节点重启恢复中的问题。
+          - 完善协议设置核对和部署异常提示，便于确认节点实际生效状态。
 
-          **升级提示**　请先备份数据库并更新面板，再升级需要启用 nftables 的节点。全链路模式要求入口和所有候选节点均通过预检。
+          **升级提示**　请先备份数据库和节点状态，使用本版安装脚本更新面板，再逐台升级 nftables 节点。请同步面板与节点时间，升级后复检节点并用新连接验证。
           EOF
           )
           release_notes+=$'\n\n'"[安装与更新说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md)"

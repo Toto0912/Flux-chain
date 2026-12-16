@@ -43,27 +43,29 @@ type TokenSNATSwap struct {
 }
 
 type PublishGroup struct {
-	GroupKey     string
-	IngressIPDel [][]byte
-	IngressIPAdd []SetElemKV
+	GroupKey      string
+	IngressIPDel  [][]byte
+	IngressIPAdd  []SetElemKV
 	IngressAnyDel [][]byte
 	IngressAnyAdd []SetElemKV
-	MarkIPDel    [][]byte
-	MarkIPAdd    []VerdictElemKV
-	MarkAnyDel   [][]byte
-	MarkAnyAdd   []VerdictElemKV
+	MarkIPDel     [][]byte
+	MarkIPAdd     []VerdictElemKV
+	MarkAnyDel    [][]byte
+	MarkAnyAdd    []VerdictElemKV
 }
 
 // FamilyDiff is the ordered, bounded-batchable set of changes to transition live -> compiled.
 type FamilyDiff struct {
-	Family             int
-	BootstrapV2        bool
-	UpgradeFromV1      bool
-	CreateCounters     []string
-	CreateMarkChains   []uint16
-	CreatePools        []compiledPool
+	Family           int
+	BootstrapV2      bool
+	UpgradeFromV1    bool
+	CreateCounters   []string
+	CreateMarkChains []uint16
+	CreatePools      []compiledPool
 
 	AcctAdd            []ObjMapElem
+	AcctReplace        []ObjMapElem
+	OwnedAdd, OwnedDel [][]byte
 	PeerEnforcedAdd    [][]byte
 	PeerAllowAdd       [][]byte
 	SNATSwaps          []TokenSNATSwap
@@ -80,18 +82,18 @@ type FamilyDiff struct {
 	ManagedIPAdd       [][]byte
 	ManagedAnyAdd      [][]byte
 
-	PublishGroups      []PublishGroup
+	PublishGroups []PublishGroup
 
-	ManagedIPDel       [][]byte
-	ManagedAnyDel      [][]byte
-	PeerEnforcedDel    [][]byte
-	PeerAllowDel       [][]byte
-	SNATIPDel          [][]byte
-	MasqDel            [][]byte
-	DNATIPDel          [][]byte
-	DNATPortDel        [][]byte
-	PoolVmapDel        [][]byte
-	AcctDel            []ObjMapElem
+	ManagedIPDel    [][]byte
+	ManagedAnyDel   [][]byte
+	PeerEnforcedDel [][]byte
+	PeerAllowDel    [][]byte
+	SNATIPDel       [][]byte
+	MasqDel         [][]byte
+	DNATIPDel       [][]byte
+	DNATPortDel     [][]byte
+	PoolVmapDel     [][]byte
+	AcctDel         []ObjMapElem
 
 	DeletePoolChains   []string
 	DeletePoolMaps     []string
@@ -103,7 +105,7 @@ type FamilyDiff struct {
 func (d *FamilyDiff) IsEmpty() bool {
 	return !d.BootstrapV2 && !d.UpgradeFromV1 &&
 		len(d.CreateCounters) == 0 && len(d.CreateMarkChains) == 0 && len(d.CreatePools) == 0 &&
-		len(d.AcctAdd) == 0 && len(d.PeerEnforcedAdd) == 0 && len(d.PeerAllowAdd) == 0 &&
+		len(d.OwnedAdd) == 0 && len(d.OwnedDel) == 0 && len(d.AcctAdd) == 0 && len(d.AcctReplace) == 0 && len(d.PeerEnforcedAdd) == 0 && len(d.PeerAllowAdd) == 0 &&
 		len(d.SNATSwaps) == 0 && len(d.SNATIPAdd) == 0 && len(d.MasqAdd) == 0 &&
 		len(d.DNATSwaps) == 0 && len(d.DNATIPAdd) == 0 && len(d.DNATPortAdd) == 0 && len(d.PoolVmapAdd) == 0 &&
 		len(d.LeaseDel) == 0 && len(d.LeaseAdd) == 0 && len(d.DropDel) == 0 && len(d.DropAdd) == 0 &&
@@ -193,16 +195,28 @@ func diffFamily(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
 
 	// acct_map
 	for k, obj := range cf.Acct {
-		if live.Acct[k] != obj {
+		if old, exists := live.Acct[k]; !exists {
 			d.AcctAdd = append(d.AcctAdd, ObjMapElem{Key: []byte(k), ObjName: obj})
+		} else if old != obj {
+			d.AcctReplace = append(d.AcctReplace, ObjMapElem{Key: []byte(k), ObjName: obj})
 		}
 	}
 	for k, obj := range live.Acct {
-		if want, ok := cf.Acct[k]; !ok || want != obj {
+		if _, ok := cf.Acct[k]; !ok {
 			d.AcctDel = append(d.AcctDel, ObjMapElem{Key: []byte(k), ObjName: obj})
 		}
 	}
 
+	for tok := range cf.Tokens {
+		if !live.Owned[tok] {
+			d.OwnedAdd = append(d.OwnedAdd, encodeMarkBytes(tok))
+		}
+	}
+	for tok := range live.Owned {
+		if !cf.Tokens[tok] {
+			d.OwnedDel = append(d.OwnedDel, encodeMarkBytes(tok))
+		}
+	}
 	// Peer sets
 	for tok := range cf.PeerEnforced {
 		if !live.PeerEnforced[tok] {
@@ -282,6 +296,9 @@ func diffFamily(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
 	for tok := range cf.PoolVmap {
 		allDNATToks[tok] = true
 	}
+	for tok := range live.DNATPort {
+		allDNATToks[tok] = true
+	}
 	for tok := range live.DNATIP {
 		allDNATToks[tok] = true
 	}
@@ -298,7 +315,7 @@ func diffFamily(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
 		if hasWIP == hasLIP && bytes.Equal(wIP, lIP) && bytes.Equal(wPort, lPort) && hasWPool == hasLPool && wPool == lPool {
 			continue
 		}
-		if !hasLIP && !hasLPool {
+		if !hasLIP && !hasLPool && len(lPort) == 0 {
 			if hasWIP {
 				d.DNATIPAdd = append(d.DNATIPAdd, SetElemKV{Key: encodeMarkBytes(tok), Val: wIP})
 				d.DNATPortAdd = append(d.DNATPortAdd, SetElemKV{Key: encodeMarkBytes(tok), Val: wPort})
@@ -311,9 +328,9 @@ func diffFamily(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
 		if !hasWIP && !hasWPool {
 			if hasLIP {
 				d.DNATIPDel = append(d.DNATIPDel, encodeMarkBytes(tok))
-				if len(live.DNATPort[tok]) > 0 {
-					d.DNATPortDel = append(d.DNATPortDel, encodeMarkBytes(tok))
-				}
+			}
+			if len(lPort) > 0 {
+				d.DNATPortDel = append(d.DNATPortDel, encodeMarkBytes(tok))
 			}
 			if hasLPool {
 				d.PoolVmapDel = append(d.PoolVmapDel, encodeMarkBytes(tok))
@@ -321,13 +338,28 @@ func diffFamily(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
 			continue
 		}
 		d.DNATSwaps = append(d.DNATSwaps, TokenDNATSwap{
-			Token:       tok,
-			DelDNATIP:   hasLIP && (!hasWIP || !bytes.Equal(wIP, lIP)),
-			AddDNATIP:   func() []byte { if hasWIP && (!hasLIP || !bytes.Equal(wIP, lIP)) { return wIP }; return nil }(),
+			Token:     tok,
+			DelDNATIP: hasLIP && (!hasWIP || !bytes.Equal(wIP, lIP)),
+			AddDNATIP: func() []byte {
+				if hasWIP && (!hasLIP || !bytes.Equal(wIP, lIP)) {
+					return wIP
+				}
+				return nil
+			}(),
 			DelDNATPort: len(lPort) > 0 && (!hasWIP || !bytes.Equal(wPort, lPort)),
-			AddDNATPort: func() []byte { if hasWIP && (len(lPort) == 0 || !bytes.Equal(wPort, lPort)) { return wPort }; return nil }(),
+			AddDNATPort: func() []byte {
+				if hasWIP && (len(lPort) == 0 || !bytes.Equal(wPort, lPort)) {
+					return wPort
+				}
+				return nil
+			}(),
 			DelPoolVmap: hasLPool && (!hasWPool || wPool != lPool),
-			AddPoolVmap: func() string { if hasWPool && (!hasLPool || wPool != lPool) { return wPool }; return "" }(),
+			AddPoolVmap: func() string {
+				if hasWPool && (!hasLPool || wPool != lPool) {
+					return wPool
+				}
+				return ""
+			}(),
 		})
 	}
 

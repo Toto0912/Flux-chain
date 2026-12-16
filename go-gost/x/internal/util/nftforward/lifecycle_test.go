@@ -157,6 +157,7 @@ func TestBatchCleanupPreservesUnrelatedFlowsAndFailsClosed(t *testing.T) {
 	for _, pi := range c.state.Items {
 		b.flows[pi.Token] = []ConntrackFlow{{Token: pi.Token}}
 	}
+	c.SetNodeIdentity(1, "")
 	b.lists, b.deletes, b.failRead = 0, 0, true
 	retire := PlanRequest{OperationID: "retire", ResourceIDs: []string{"a", "b"}, DeleteConntrack: true}
 	r := c.RetirePlan(ctx, retire)

@@ -56,4 +56,7 @@ public class Node extends BaseEntity {
     @com.baomidou.mybatisplus.annotation.TableField(exist = false)
     private Integer nftActiveCount;
 
+    @com.baomidou.mybatisplus.annotation.TableField(exist = false)
+    private Boolean protocolPending;
+
 }

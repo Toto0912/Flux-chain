@@ -18,6 +18,8 @@ import java.util.*;
 @Service
 public class EngineEligibilityService {
 
+    // Budget for the encrypted, Base64 encoded receipt and per-resource metadata.
+    public static final int MAX_NODE_RECEIPT_ROWS = 256;
     public static final int MAX_NFT_CHAIN_PATHS = 256;
     public static final int MAX_NFT_CHAIN_SUFFIXES = 1024;
     public static final String BILLING_BASIS_NFT = "入口 IP 报文字节（含协议头）";
@@ -62,6 +64,8 @@ public class EngineEligibilityService {
     @Autowired(required = false)
     private NodeMapper nodeMapper;
 
+    @Autowired private LeaseEligibility leaseEligibility;
+
     @Autowired(required = false)
     private TunnelMapper tunnelMapper;
 
@@ -96,6 +100,31 @@ public class EngineEligibilityService {
             res.reject("INVALID_PLAN", "请先选择转发隧道");
             return res;
         }
+        if (roleId == null || userId == null || (roleId != 0 && userTunnelMapper == null)) {
+            res.reject("POLICY_CONFLICT", "无法核实所属账号的隧道授权");
+            return res;
+        }
+        if (userTunnelMapper!=null) {
+            var grantQuery = new QueryWrapper<UserTunnel>().eq("user_id",userId).eq("tunnel_id",dto.getTunnelId());
+            if (userTunnelMapper.selectCount(grantQuery)>1) {
+                res.reject("POLICY_CONFLICT","该隧道存在重复授权，请管理员核实");
+                return res;
+            }
+            UserTunnel ut = userTunnelMapper.selectOne(grantQuery);
+            if (ut!=null || roleId!=0) {
+                if (ut == null || !Objects.equals(ut.getStatus(), 1)) {
+                    res.reject("POLICY_CONFLICT", "当前用户缺少该隧道的有效授权");
+                    return res;
+                }
+                if (ut.getSpeedId() != null) {
+                    res.reject("POLICY_CONFLICT", "当前授权绑定了限速规则（speedId），暂不支持 nftables，需使用 GOST");
+                }
+                if (!Boolean.TRUE.equals(ut.getAllowNftNetworkAccounting())) {
+                    res.reject("POLICY_CONFLICT", "当前授权尚未允许「" + BILLING_BASIS_NFT + "」计量口径，请联系管理员在用户授权中开启");
+                }
+            }
+        }
+        if (!res.isEligible()) return res;
         Tunnel tunnel = tunnelMapper != null ? tunnelMapper.selectById(dto.getTunnelId()) : null;
         if (tunnel == null || !Objects.equals(tunnel.getStatus(), 1)) {
             res.reject("INVALID_PLAN", "所选隧道不存在或已停用");
@@ -110,32 +139,39 @@ public class EngineEligibilityService {
             return res;
         }
 
-        if (roleId == null || userId == null || (roleId != 0 && userTunnelMapper == null)) {
-            res.reject("POLICY_CONFLICT", "无法核实所属账号的隧道授权");
+        if (leaseEligibility != null && leaseEligibility.deadline(userId, dto.getTunnelId(), Long.MAX_VALUE)
+                < System.currentTimeMillis() + 1000L) {
+            res.reject("POLICY_CONFLICT", "所属账号或授权已停用、过期、超额或不允许网络层计量");
             return res;
         }
-        if (roleId != 0) {
-            UserTunnel ut = userTunnelMapper.selectOne(new QueryWrapper<UserTunnel>()
-                    .eq("user_id", userId)
-                    .eq("tunnel_id", tunnel.getId()));
-            if (ut == null || !Objects.equals(ut.getStatus(), 1)) {
-                res.reject("POLICY_CONFLICT", "当前用户缺少该隧道的有效授权");
-                return res;
-            }
-            if (ut.getSpeedId() != null) {
-                res.reject("POLICY_CONFLICT", "当前授权绑定了限速规则（speedId），暂不支持 nftables，需使用 GOST");
-            }
-            if (!Boolean.TRUE.equals(ut.getAllowNftNetworkAccounting())) {
-                res.reject("POLICY_CONFLICT", "当前授权尚未允许「" + BILLING_BASIS_NFT + "」计量口径，请联系管理员在用户授权中开启");
-            }
+        if (dto.getRemoteAddr()!=null && (dto.getRemoteAddr().length()>65535 ||
+                dto.getRemoteAddr().split("[,\\r\\n]+").length>256)) {
+            res.reject("INVALID_PLAN","目标过多或地址列表过长");
+            return res;
         }
-        if (!res.isEligible()) return res;
         if (!ChainPlanCompiler.supportsStrategy(dto.getStrategy())) {
             res.reject("INVALID_PLAN","nftables 不支持该负载策略");
             return res;
         }
 
         int family = inferTargetFamily(dto.getRemoteAddr(), res, 0, true);
+        var health = dto.getTargetHealth();
+        if (res.isEligible() && health != null && Boolean.TRUE.equals(health.getEnabled())
+                && "echo".equals(health.getUdpMode()) && health.getUdpTargets() != null) {
+            // Only the selected targets are forwarded. Custom echo endpoints may
+            // use a separate port or server, but must be a permitted IP literal.
+            for (String target : com.admin.common.dto.ForwardTargetHealthConfig.targetList(dto.getRemoteAddr())) {
+                String address = health.getUdpTargets().get(target);
+                if (!hasText(address)) continue;
+                try {
+                    if (ChainPlanCompiler.parseAndValidateTargets(address.trim(), 0).size() != 1)
+                        throw new IllegalArgumentException();
+                } catch (IllegalArgumentException invalid) {
+                    res.reject("INVALID_PLAN", "UDP 回显地址须为允许的单个 IP 和端口");
+                    return res;
+                }
+            }
+        }
         if (res.isEligible()) {
             try {
                 ChainPlanCompiler.normalizeAndValidateListenIp(tunnel.getTcpListenAddr(), family, "tcpListenAddr");
@@ -147,7 +183,13 @@ public class EngineEligibilityService {
             }
         }
         Node inNode = nodeMapper != null && tunnel.getInNodeId() != null ? nodeMapper.selectById(tunnel.getInNodeId()) : null;
-        NodeCheckDetail detail = checkNodeForNft(inNode, "forward", family, dto.getStrategy(), 1, 0, usedPorts(excludeForwardId, null));
+        Map<Long,Set<Integer>> occupied = usedPorts(excludeForwardId, null);
+        checkRequestedPort(inNode, dto.getInPort(), occupied, res);
+        NodeCheckDetail detail = checkNodeForNft(inNode, "forward", family, dto.getStrategy(), 1, 0, occupied);
+        if (roleId!=0) {
+            detail.setListenIp(null);
+            detail.setNodeId(null);
+        }
         res.getAffectedNodes().add(detail);
         if (!detail.isReady()) {
             res.reject("NODE_NOT_READY", detail.getReason());
@@ -164,6 +206,11 @@ public class EngineEligibilityService {
 
         if (dto == null) {
             res.reject("INVALID_PLAN", "转发链参数不能为空");
+            return res;
+        }
+        if (dto.getRemoteAddr()!=null && (dto.getRemoteAddr().length()>65535 ||
+                dto.getRemoteAddr().split("[,\\r\\n]+").length>256)) {
+            res.reject("INVALID_PLAN","目标过多或地址列表过长");
             return res;
         }
         if (!ChainPlanCompiler.supportsStrategy(dto.getStrategy())) {
@@ -229,10 +276,13 @@ public class EngineEligibilityService {
         if (entryNode != null && entryFamily == 0) res.reject("INVALID_PLAN", "入口节点缺少有效的转发 IP");
         int family = inferTargetFamily(remote, res, entryFamily, false);
         Map<Long,Set<Integer>> occupied = usedPorts(null, excludeChainId);
+        checkRequestedPort(entryNode, dto.getInPort(), occupied, res);
         int totalPorts = 1;
         int totalProbes = (int) totalSuffixes;
 
         NodeCheckDetail entryDetail = checkNodeForNft(entryNode, "entry", family, dto.getStrategy(), 1, 0, occupied);
+        boolean tcpProbe = !hasText(dto.getProbeMode()) || "tcp".equals(dto.getProbeMode());
+        if (tcpProbe) requireNftProbe(entryDetail, entryNode);
         res.getAffectedNodes().add(entryDetail);
         if (!entryDetail.isReady()) {
             res.reject("NODE_NOT_READY", entryDetail.getReason());
@@ -242,6 +292,10 @@ public class EngineEligibilityService {
         seen.add(dto.getInNodeId());
         for (int i = 0; i < hopCount; i++) {
             int bizPorts = suffixesPerNode[i] * destinations;
+            if (bizPorts > MAX_NODE_RECEIPT_ROWS/2) {
+                res.reject("INSUFFICIENT_PORTS","单节点双协议回执过大，请减少候选或目标数量");
+                return res;
+            }
             int prbPorts = suffixesPerNode[i];
             totalPorts += dto.getHops().get(i).getNodeIds().size() * bizPorts;
             String role = (i == hopCount - 1) ? "exit" : "relay";
@@ -255,6 +309,7 @@ public class EngineEligibilityService {
                     res.reject("FAMILY_MISMATCH", "节点 #" + nid + " 需要同地址族的转发 IP");
                 }
                 NodeCheckDetail nd = checkNodeForNft(n, role, family, dto.getStrategy(), bizPorts, prbPorts, occupied);
+                if (tcpProbe) requireNftProbe(nd, n);
                 res.getAffectedNodes().add(nd);
                 if (!nd.isReady()) {
                     res.reject("NODE_NOT_READY", nd.getReason());
@@ -267,21 +322,78 @@ public class EngineEligibilityService {
         return res;
     }
 
-    public String checkNodeMutationConflicts(Long nodeId, Integer newHttp, Integer newTls, Integer newSocks) {
-        if (nodeId == null) {
+    @Autowired private EngineResourceMapper resourceMapper;
+
+    public List<Integer> managedTcpFamilies(Long id) {
+        return resourceMapper.managedTcpFamilies(id);
+    }
+
+    public String checkNodeMutationConflicts(Long id, int desired, List<Integer> families) {
+        if (families.isEmpty()) {
+            if (desired != 0 && countActiveNftBindingsOnNode(id) > 0)
+                return "节点存在待核对的 nftables 业务，暂不能确认 TCP 地址族，请复检";
             return null;
         }
-        boolean blockingEnabled = Integer.valueOf(1).equals(newHttp)
-                || Integer.valueOf(1).equals(newTls)
-                || Integer.valueOf(1).equals(newSocks);
-        if (!blockingEnabled) {
-            return null;
-        }
-        int activeNft = countActiveNftBindingsOnNode(nodeId);
-        if (activeNft > 0) {
-            return "该节点当前承载 " + activeNft + " 项 nftables 转发或链路，请先将其迁回 GOST 或关闭节点 nftables 授权后再启用协议屏蔽";
+        if (!WebSocketServer.supportsProbe(id, "protocolStateV1"))
+            return "该节点有受管 TCP 转发，请先升级节点并复检协议屏蔽能力";
+        if (desired == 0) return null;
+        var live = capabilityRegistry.getFreshLive(id, WebSocketServer.activeSessionId(id));
+        for (int family : families) {
+            if (live == null || !live.supportsProtocol(family)) return unavailable(family);
         }
         return null;
+    }
+
+    private static String unavailable(int family) {
+        return "IPv" + family + " 协议屏蔽能力未就绪，请升级节点并复检，或迁回 GOST";
+    }
+
+    /** Check the observed policy as well as support for a prospective family. */
+    public String chainProtocolConflict(Set<String> candidateIds, int family) {
+        List<Long> ids = candidateIds.stream().map(Long::valueOf).toList();
+        List<Node> nodes = nodeMapper.selectBatchIds(ids);
+        if (nodes.size() != ids.size()) return "链路候选节点不完整，请复检";
+        for (Node node : nodes) {
+            String conflict = protocolConflict(node, family);
+            if (conflict != null) return "节点「" + node.getName() + "」" + conflict;
+        }
+        return null;
+    }
+
+    public String protocolConflict(Node node, int family) {
+        Long id = node.getId();
+        var live = capabilityRegistry == null ? null
+                : capabilityRegistry.getFreshLive(id, WebSocketServer.activeSessionId(id));
+        return protocolConflict(node, family, live);
+    }
+
+    private String protocolConflict(Node node, int family, NodeNftCapabilityRegistry.CapabilitySnapshot live) {
+        int expected = ProtocolState.mask(node);
+        boolean modern = WebSocketServer.supportsProbe(node.getId(), "protocolStateV1");
+        var state = live == null ? null : live.getProtocolState();
+        if (WebSocketServer.protocolPending(node.getId())
+                || ((modern || state != null) && (state == null || !state.confirms(expected, List.of()))))
+            return "协议设置与节点实际状态待核对，请复检并重新保存";
+        if (expected == 0) return null;
+        if (!modern || live == null || !live.supportsProtocol(family)) return unavailable(family);
+        return null;
+    }
+
+    public boolean tunnelReady(Node node, Tunnel tunnel) {
+        if ("DRAINING".equalsIgnoreCase(node.getNftAdminState())) return false;
+        var cap = capabilityRegistry.getFreshLive(node.getId(), WebSocketServer.activeSessionId(node.getId()));
+        if (cap == null) return false;
+        for (int family : List.of(4, 6)) {
+            if (!cap.supportsFamily(family, null) || protocolConflict(node, family, cap) != null) continue;
+            try {
+                ChainPlanCompiler.normalizeAndValidateListenIp(tunnel.getTcpListenAddr(), family, "tcpListenAddr");
+                ChainPlanCompiler.normalizeAndValidateListenIp(tunnel.getUdpListenAddr(), family, "udpListenAddr");
+                return true;
+            } catch (IllegalArgumentException ignored) {
+                // Target family is not known on the tunnel listing yet.
+            }
+        }
+        return false;
     }
 
     public String checkUserTunnelMutationConflicts(UserTunnel existing, UserTunnelUpdateDto dto) {
@@ -382,6 +494,24 @@ public class EngineEligibilityService {
         return count;
     }
 
+    private static void requireNftProbe(NodeCheckDetail detail, Node node) {
+        if (detail.isReady() && node != null && !WebSocketServer.supportsNftProbeV1(node.getId())) {
+            detail.setReady(false);
+            detail.setReason("节点「" + node.getName() + "」缺少 nftables TCP 分段探测能力，请先升级节点");
+        }
+    }
+
+    private static void checkRequestedPort(Node node, Integer port, Map<Long,Set<Integer>> occupied,
+                                           PreflightResult result) {
+        if (port == null || node == null || node.getId() == null) return;
+        if (port < 1 || port > 65535 || (node.getPortSta() != null && port < node.getPortSta())
+                || (node.getPortEnd() != null && port > node.getPortEnd())) {
+            result.reject("INVALID_PLAN", "入口监听端口不在节点可用端口范围内");
+        } else if (occupied.getOrDefault(node.getId(), Collections.emptySet()).contains(port)) {
+            result.reject("PORT_CONFLICT", "入口监听端口已被占用");
+        }
+    }
+
     private Map<Long, Set<Integer>> usedPorts(Long forwardId, Long chainId) {
         // NodePortUsageService already includes pending reservations and rollback ports.
         if (nodePortUsageService != null) return nodePortUsageService.collectUsedPorts(forwardId, chainId);
@@ -415,13 +545,6 @@ public class EngineEligibilityService {
             d.setReason("节点「" + node.getName() + "」正在关闭迁回中（DRAINING），暂停新部署");
             return d;
         }
-        if (Integer.valueOf(1).equals(node.getHttp())
-                || Integer.valueOf(1).equals(node.getTls())
-                || Integer.valueOf(1).equals(node.getSocks())) {
-            d.setReady(false);
-            d.setReason("节点「" + node.getName() + "」已开启 HTTP/TLS/SOCKS 协议屏蔽，与 nftables 不兼容");
-            return d;
-        }
         if (!WebSocketServer.online(node.getId())) {
             d.setReady(false);
             d.setReason("节点「" + node.getName() + "」当前离线");
@@ -447,6 +570,13 @@ public class EngineEligibilityService {
                     : ("IPv" + family + " 内核转发/NAT/策略能力不足（当前状态：" + cap.getState() + "）");
             d.setReady(false);
             d.setReason("节点「" + node.getName() + "」" + hint);
+            return d;
+        }
+
+        String conflict = protocolConflict(node, family, cap);
+        if (conflict != null) {
+            d.setReady(false);
+            d.setReason("节点「" + node.getName() + "」" + conflict);
             return d;
         }
 

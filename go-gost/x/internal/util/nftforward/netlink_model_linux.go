@@ -33,6 +33,7 @@ const (
 	setMasq           = "masq_set"
 	setPeerEnforced   = "peer_enforced_set"
 	setPeerAllow      = "peer_allow_set"
+	setOwned          = "owned_tokens"
 	setLease          = "lease_set"
 	setDrop           = "drop_set"
 	mapAcct           = "acct_map"
@@ -424,6 +425,30 @@ func ComputeSnapshotDigest(snap InspectSnapshot) string {
 	sort.Strings(ing)
 	parts = append(parts, "ing="+strings.Join(ing, ","))
 
+	var protection []string
+	for tok, enabled := range snap.PeerEnforced {
+		if enabled {
+			protection = append(protection, fmt.Sprintf("peer:%d", tok))
+		}
+	}
+	for tok, peers := range snap.PeerAllow {
+		for addr, allowed := range peers {
+			if allowed {
+				protection = append(protection, fmt.Sprintf("allow:%d:%s", tok, addr))
+			}
+		}
+	}
+	for tok, bits := range snap.AcctMapped {
+		protection = append(protection, fmt.Sprintf("acct:%d:%d", tok, bits))
+	}
+	for key, target := range snap.MarkIP {
+		protection = append(protection, fmt.Sprintf("mark:%v:%s", key, target))
+	}
+	for key, target := range snap.MarkAny {
+		protection = append(protection, fmt.Sprintf("any:%v:%s", key, target))
+	}
+	sort.Strings(protection)
+	parts = append(parts, "protection="+strings.Join(protection, ","))
 	var dnat []string
 	for tok, ep := range snap.DNATSingle {
 		dnat = append(dnat, fmt.Sprintf("%d=%s:%d", tok, ep.IP, ep.Port))
@@ -473,6 +498,21 @@ func markMaskExprs() []expr.Any {
 			Mask:           binaryutil.NativeEndian.PutUint32(DefaultMarkMask),
 			Xor:            binaryutil.NativeEndian.PutUint32(0),
 		},
+	}
+}
+
+// The ct direction/mark expressions break on packets without conntrack.
+// Limit that separate guard to local, non-loopback managed destinations.
+func untrackedLocal() []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyIIFTYPE, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint16(unix.ARPHRD_LOOPBACK)},
+		&expr.Fib{Register: 1, ResultADDRTYPE: true, FlagDADDR: true},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL)},
+		&expr.Ct{Key: expr.CtKeySTATE, Register: 1},
+		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4,
+			Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitINVALID | expr.CtStateBitUNTRACKED), Xor: binaryutil.NativeEndian.PutUint32(0)},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
 	}
 }
 

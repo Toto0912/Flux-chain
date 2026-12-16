@@ -50,6 +50,8 @@ type options struct {
 
 var protocolFlags atomic.Uint32
 
+func ProtocolMask() int { return int(protocolFlags.Load()) }
+
 func ValidateProtocolFlags(h, t, s int) error {
 	for i, v := range []int{h, t, s} {
 		if v != 0 && v != 1 {

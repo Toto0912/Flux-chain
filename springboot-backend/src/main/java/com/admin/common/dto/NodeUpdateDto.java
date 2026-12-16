@@ -32,8 +32,14 @@ public class NodeUpdateDto {
     @Max(value = 65535, message = "结束端口不能超过65535")
     private Integer portEnd;
 
+    @com.fasterxml.jackson.annotation.JsonSetter(nulls = com.fasterxml.jackson.annotation.Nulls.FAIL)
+    @Min(0) @Max(1)
     private Integer http;
+    @com.fasterxml.jackson.annotation.JsonSetter(nulls = com.fasterxml.jackson.annotation.Nulls.FAIL)
+    @Min(0) @Max(1)
     private Integer tls;
+    @com.fasterxml.jackson.annotation.JsonSetter(nulls = com.fasterxml.jackson.annotation.Nulls.FAIL)
+    @Min(0) @Max(1)
     private Integer socks;
     private Boolean nftEnabled;
 } 

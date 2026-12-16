@@ -116,7 +116,7 @@ public class NodePortReservationService {
         if (reservationMapper == null || reservationId == null || reservationId.isBlank()) {
             return;
         }
-        if ("ACTIVE".equals(phase)) {
+        if ("ACTIVE".equals(phase) && !reservationId.startsWith("op-chain-")) {
             reservationMapper.update(null, new UpdateWrapper<NodePortReservation>()
                     .eq("resource_ref", reservationId).eq("phase", "ACTIVE")
                     .set("resource_ref", null).set("reservation_id", reservationId)
@@ -137,7 +137,7 @@ public class NodePortReservationService {
         if (reservationMapper == null || reservationId == null || reservationId.isBlank()) {
             return;
         }
-        reservationMapper.update(null, new UpdateWrapper<NodePortReservation>()
+        if (!reservationId.startsWith("op-chain-")) reservationMapper.update(null, new UpdateWrapper<NodePortReservation>()
                 .eq("resource_ref", reservationId).set("resource_ref", null));
         reservationMapper.delete(new QueryWrapper<NodePortReservation>()
                 .eq("reservation_id", reservationId));

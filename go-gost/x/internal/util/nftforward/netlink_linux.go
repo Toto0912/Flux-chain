@@ -21,9 +21,10 @@ var tableFamilies = [...]struct {
 // LinuxNetlinkBackend implements kernel-level nftables table/chain/set/counter management
 // via Go Netlink (github.com/google/nftables + mdlayher/netlink) without shelling out to the nft CLI.
 type LinuxNetlinkBackend struct {
-	mu        sync.Mutex
-	budget    BatchBudget
-	lastStats ApplyStats
+	mu           sync.Mutex
+	budget       BatchBudget
+	lastStats    ApplyStats
+	protocolMask int
 }
 
 func NewLinuxNetlinkBackend() (*LinuxNetlinkBackend, error) {
@@ -37,6 +38,9 @@ func (b *LinuxNetlinkBackend) LastApplyStats() ApplyStats {
 }
 
 func (b *LinuxNetlinkBackend) ProbeCapabilities(ctx context.Context, instanceID string, activeVerify bool) (CapabilityReport, error) {
+	// A concurrent capability probe has temporary label writers of its own.
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return probeSystemCapabilities(ctx, instanceID, activeVerify)
 }
 
@@ -63,8 +67,9 @@ func (b *LinuxNetlinkBackend) Apply(
 
 	// Validate both families before publishing either one.
 	type familyPlan struct {
-		live *LiveFamilyState
-		diff *FamilyDiff
+		live         *LiveFamilyState
+		diff         *FamilyDiff
+		tcp, cleanup bool
 	}
 	var plans []familyPlan
 	for _, fam := range tableFamilies {
@@ -80,12 +85,45 @@ func (b *LinuxNetlinkBackend) Apply(
 			return err
 		}
 		if !compiled.Empty || live.Table != nil {
-			plans = append(plans, familyPlan{live, diffFamily(live, compiled)})
+			hasTCP := false
+			for _, a := range active {
+				if a.Item.Family == fam.id && a.Item.Transport == "tcp" && !a.Item.Paused {
+					hasTCP = true
+					break
+				}
+			}
+			plans = append(plans, familyPlan{live, diffFamily(live, compiled), hasTCP, compiled.Empty})
+		}
+	}
+	// A new token must not share the reserved mark bits with an external
+	// writer. Keep fencing, retirement and expiry available on conflict.
+	for _, p := range plans {
+		if !p.cleanup && len(p.diff.OwnedAdd) > 0 {
+			if err := checkReservedWrites(conn, instanceID, false); err != nil {
+				return fmt.Errorf("cannot verify reserved conntrack marks: %w", err)
+			}
+			break
 		}
 	}
 	b.lastStats = ApplyStats{NoOp: true}
 	for _, p := range plans {
-		st, err := applyFamilyDiff(conn, nl, p.live, p.diff, b.budget)
+		guard := func() error {
+			if !p.tcp || p.cleanup {
+				return nil
+			}
+			if b.protocolMask == 0 && !p.live.ProtocolPresent {
+				return nil
+			}
+			if e := syncProtocol(ctx, conn, nl, []*nftables.Table{p.live.Table}, b.protocolMask, false); e != nil {
+				return &protocolGuardError{family: p.live.Family, err: e}
+			}
+			return nil
+		}
+		st, err := applyFamilyDiff(conn, nl, p.live, p.diff, b.budget, guard)
+		// Withdraw the last ingress mapping before removing its guard.
+		if err == nil && p.cleanup && p.live.ProtocolPresent {
+			err = syncProtocol(ctx, conn, nl, []*nftables.Table{p.live.Table}, 0, true)
+		}
 		b.lastStats.Batches += st.Batches
 		b.lastStats.Ops += st.Ops
 		b.lastStats.NoOp = b.lastStats.NoOp && st.NoOp
@@ -97,6 +135,20 @@ func (b *LinuxNetlinkBackend) Apply(
 		}
 	}
 	return nil
+}
+
+func snapshotHasTCP(s InspectSnapshot, family int) bool {
+	for k := range s.ManagedAny {
+		if k.Family == family && k.Proto == 6 {
+			return true
+		}
+	}
+	for k := range s.ManagedIP {
+		if k.Family == family && k.Proto == 6 {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *LinuxNetlinkBackend) Inspect(ctx context.Context, instanceID string) (InspectSnapshot, error) {
@@ -145,7 +197,20 @@ func (b *LinuxNetlinkBackend) Inspect(ctx context.Context, instanceID string) (I
 			return snap, err
 		}
 		mergeLiveIntoSnapshot(live, &snap)
+		if live.Table != nil && (live.ProtocolPresent || b.protocolMask != 0 && snapshotHasTCP(snap, fam.id)) {
+			if err := checkProtocolHook(conn, nl, &pbFamily{table: live.Table}, protocolRules(b.protocolMask)); err != nil {
+				if snap.ProtocolMismatch == nil {
+					snap.ProtocolMismatch = map[int]bool{}
+				}
+				snap.ProtocolMismatch[fam.id] = true
+			}
+		}
 		baseOK = baseOK && (live.Table == nil || live.BaseChainsOK)
+		for token := range live.TokensPresent {
+			if !live.Owned[token] {
+				baseOK = false
+			}
+		}
 	}
 	snap.BaseChainsOK = snap.BaseChainsOK && baseOK
 	snap.Digest = ComputeSnapshotDigest(snap)
@@ -236,7 +301,7 @@ func (b *LinuxNetlinkBackend) RenewLease(ctx context.Context, instanceID string,
 		var delElems []nftables.SetElement
 		var addElems []nftables.SetElement
 		for tok, sec := range tokens {
-			if !live.TokensPresent[tok] || sec <= 0 || live.Drops[tok] {
+			if !live.BaseChainsOK || !live.TokensPresent[tok] || !live.Owned[tok] || sec <= 0 || live.Drops[tok] {
 				continue
 			}
 			k := encodeMarkBytes(tok)

@@ -22,6 +22,7 @@ interface EngineOperationModalProps {
 }
 
 const OPERATION_KIND_DESC: Record<string, string> = {
+  restore: '恢复先前保存的转发配置',
   create: '新建规则并首次下发到节点内核',
   deploy: '部署或重新下发转发链规则到各节点内核',
   update: '更新已有规则配置并重新下发',
@@ -35,7 +36,7 @@ const PHASE_LABEL: Record<string, string> = {
   PLANNED: '已规划', PREPARED: '已准备', DOWNSTREAM_READY: '下游已就绪',
   ENTRY_COMMITTED: '入口已应用', APPLY_UNCONFIRMED: '待核实', CONFIRMED: '已确认',
   DRAINING: '旧连接排空中', FAILED: '下发失败', BLOCKED: '已阻断',
-  ROLLED_BACK: '已迁回 GOST', DONE: '已完成',
+  ROLLED_BACK: '已回滚', DONE: '已完成',
 };
 
 export function leaseWarning(issue?: string) {
@@ -43,6 +44,10 @@ export function leaseWarning(issue?: string) {
   return issue === "EXPIRED"
     ? { label: "租约已过期", hint: "部分或全部转发已中断。检查节点和计量上报，恢复后暂停再启用。" }
     : { label: "租约待核实", hint: "未确认全部转发资源。请检查节点连接和引擎进度。" };
+}
+
+export function pendingEngine(phase?: string) {
+  return !!phase && ['PLANNED', 'PREPARED', 'DOWNSTREAM_READY', 'ENTRY_COMMITTED', 'APPLY_UNCONFIRMED'].includes(phase);
 }
 
 export function engineProgress(phase?: string) {
@@ -58,6 +63,9 @@ const PHASE_COLOR: Record<string, 'success' | 'warning' | 'danger' | 'primary' |
   DRAINING: 'warning',
   PREPARED: 'primary',
   PLANNED: 'primary',
+  BLOCKED: 'danger',
+  DOWNSTREAM_READY: 'primary',
+  ENTRY_COMMITTED: 'primary',
   FAILED: 'danger',
   ROLLED_BACK: 'default',
 };
@@ -155,7 +163,7 @@ export function EngineOperationModal({
       const action = rollback ? rollbackEngineOperation : retryEngineOperation;
       const res = await action(operationId, opData.rev);
       if (id !== actionVersion.current) return;
-      if (res.transportError) {
+      if (res.transportError || res.code >= 500) {
         toast.error('未收到操作回执，请核实最新状态');
         onCompleted?.();
         await load();
@@ -181,6 +189,7 @@ export function EngineOperationModal({
         else await load();
       } else {
         toast.error(res.msg || (rollback ? '回滚失败' : '重试失败'));
+        if (res.code === 409) { onCompleted?.(); await load(); }
       }
     } catch {
       if (id === actionVersion.current) {
@@ -252,6 +261,13 @@ export function EngineOperationModal({
                     aria-describedby={kindTipPos ? 'engine-op-kind-tooltip' : undefined}
                     onMouseEnter={openKindTip}
                     onFocus={openKindTip}
+                    onClick={openKindTip}
+                    onKeyDown={event => {
+                      if (event.key === 'Escape' && kindTipPos) {
+                        event.stopPropagation();
+                        setKindTipPos(null);
+                      }
+                    }}
                     onMouseLeave={() => setKindTipPos(null)}
                     onBlur={() => setKindTipPos(null)}
                     className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full border border-default-300 text-[10px] font-bold leading-none text-default-500 hover:border-primary hover:text-primary focus-visible:outline focus-visible:outline-primary cursor-help"
@@ -301,7 +317,7 @@ export function EngineOperationModal({
                       </span>
                       <div className="flex items-center gap-2">
                         <Chip size="sm" variant="flat" color={n.ack ? 'success' : 'warning'}>
-                          {n.phase}
+                          {PHASE_LABEL[n.phase] ?? n.phase}
                         </Chip>
                       </div>
                     </div>

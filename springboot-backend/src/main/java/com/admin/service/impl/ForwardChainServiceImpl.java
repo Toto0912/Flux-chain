@@ -100,7 +100,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             for (ForwardChain chain : chains) {
                 chain.setNftLeaseIssue(issues.get(chain.getId()));
                 var op = ops.get(chain.getId());
-                if (op != null) {
+                if (op != null && !("FAILED".equals(op.getPhase())
+                        && "gost".equals(chain.getEffectiveEngine()) && !"nftables".equals(chain.getChainEngine())
+                        && (Objects.equals(chain.getStatus(),1) || Objects.equals(chain.getStatus(),0)))) {
                     chain.setEngineOperationId(op.getOpId());
                     chain.setEngineOperationPhase(op.getPhase());
                 }
@@ -283,7 +285,8 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         if (chain == null) return R.err("转发链不存在");
         if (!hasJournal(id)) beginJournal(chain,"delete",null);
         else if (!"delete".equals(kind(id))) return pending(chain,"请等待原操作完成");
-        if ("nftables".equals(chain.getEffectiveEngine()) && engineDeploymentService != null) {
+        if (engineDeploymentService != null) {
+            if (engineDeploymentService.awaitingConfirmation("chain",id)) return pending(chain,"请等待发布结果核实");
             R retireRes = engineDeploymentService.retireForwardChain(id, true);
             if (retireRes.getCode() != 0) return pending(chain, "删除已受理，等待 nftables 节点回收");
         }
@@ -318,6 +321,8 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                     checkDto.setProbeMode(chain.getProbeMode());
                     checkDto.setUdpEchoPort(chain.getUdpEchoPort());
                     checkDto.setRemoteAddr(chain.getRemoteAddr());
+                    checkDto.setTargetHost(chain.getTargetHost());
+                    checkDto.setTargetPort(chain.getTargetPort());
                     checkDto.setStrategy(chain.getStrategy());
                     checkDto.setChainEngine("nftables");
                     checkDto.setHops(JSON.parseArray(chain.getHopsJson(), ForwardChainDto.Hop.class));
@@ -599,19 +604,28 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
     @SerializeNodePorts
     public synchronized R restoreGost(Long id, Long expectedRev) {
         ForwardChain chain = getById(id);
-        if (chain == null || !Objects.equals(chain.getDesiredRev(), expectedRev) || hasJournal(id)
-                || !"nftables".equals(chain.getEffectiveEngine())) return R.err(409, "转发链状态已变更");
+        if (chain == null || !Objects.equals(chain.getDesiredRev(), expectedRev) || hasJournal(id))
+            return R.err(409, "转发链状态已变更");
         if (engineDeploymentService.awaitingConfirmation("chain", id)) return R.err(202, "原部署尚待核实");
+        if ("gost".equals(chain.getEffectiveEngine()) && "nftables".equals(chain.getChainEngine())) {
+            R cleanup = engineDeploymentService.retireForwardChain(id, true);
+            if (cleanup.getCode() != 0) return cleanup;
+            return update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ForwardChain>()
+                    .eq("id", id).eq("desired_rev", expectedRev).eq("effective_engine", "gost")
+                    .set("chain_engine", "gost").set("updated_time", System.currentTimeMillis()))
+                    ? R.ok(getById(id)) : R.err(409, "转发链状态已变更");
+        }
+        if (!"nftables".equals(chain.getEffectiveEngine())) return R.err(409, "转发链状态已变更");
         if (!canDeployIngress(chain, chain.getInNodeId())) return R.err("节点无法确认暂停创建");
+        ForwardChain recovery = JSON.parseObject(JSON.toJSONString(chain), ForwardChain.class);
+        recovery.setChainEngine("gost");
+        recovery.setEffectiveEngine(null);
+        beginJournal(chain, "restore", recovery);
         R fence = engineDeploymentService.fenceForwardChain(chain, true);
         if (fence.getCode() != 0) return fence;
         R retired = engineDeploymentService.retireForwardChain(id, true);
         if (retired.getCode() != 0) return retired;
         chain = getById(id);
-        ForwardChain recovery = JSON.parseObject(JSON.toJSONString(chain), ForwardChain.class);
-        recovery.setChainEngine("gost");
-        recovery.setEffectiveEngine(null);
-        beginJournal(chain, "edit", recovery);
         if (!drain(id)) return pending(chain, "等待原探测服务清理");
         chain.setChainEngine("gost");
         chain.setEffectiveEngine(null);
@@ -1405,13 +1419,21 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         return null;
     }
 
-    public synchronized void finishRecoveredChain(long id, long revision) {
-        ForwardChain current = getById(id);
-        if (current != null && Objects.equals(current.getConfirmedRev(), revision)
-                && hasJournal(id) && Set.of("create","edit").contains(kind(id))) {
-            segments.invalidate(id);
-            clearJournal(id);
-        }
+    // Called from the publishing transaction. Never wait for the chain monitor
+    // while holding SQL row locks (normal chain edits take those in reverse).
+    public void finishRecoveredChain(long id, long revision) {
+        int cleared = journal.update("""
+                DELETE cc FROM chain_cleanup cc JOIN forward_chain f ON f.id=cc.chain_id
+                WHERE cc.chain_id=? AND cc.kind IN ('create','edit')
+                AND f.confirmed_rev=? AND f.desired_rev=?
+                """, id, revision, revision);
+        if (cleared == 0) return;
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                new org.springframework.transaction.support.TransactionSynchronization() {
+                    @Override public void afterCommit() { segments.invalidate(id); }
+                });
+        } else segments.invalidate(id);
     }
 
     private boolean hasJournal(long id) {
@@ -1508,19 +1530,38 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                     }
                     // A failed resume must return to a known paused state.
                     if (engineDeploymentService==null || engineDeploymentService.fenceForwardChain(current,true).getCode()!=0) continue;
+                    if (resume) {
+                        // A paused chain may intentionally keep its confirmed UDP probes.
+                        var known = new HashSet<>(resources(current));
+                        var candidates = JSON.parseArray(journal.queryForObject(
+                                "SELECT resources FROM chain_cleanup WHERE chain_id=?",String.class,id),ResourceRef.class);
+                        candidates.removeAll(known);
+                        journal.update("UPDATE chain_cleanup SET resources=? WHERE chain_id=?",JSON.toJSONString(candidates),id);
+                        if (!drain(id)) continue;
+                    }
                     if (update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ForwardChain>()
                             .eq("id",id).set("status",0))) clearJournal(id);
                     continue;
                 }
-                if ("delete".equals(kind(id)) && engineDeploymentService != null
+                boolean restoring = "restore".equals(kind(id));
+                if (restoring && engineDeploymentService!=null) {
+                    ForwardChain current=getById(id);
+                    if (current==null || engineDeploymentService.fenceForwardChain(current,true).getCode()!=0) continue;
+                }
+                if ((restoring || "delete".equals(kind(id))) && engineDeploymentService != null
                         && engineDeploymentService.retireForwardChain(id, true).getCode() != 0) continue;
                 if (!drain(id)) continue;
-                if (!"edit".equals(kind(id))) { finishRemoval(id); continue; }
+                if (!restoring && !"edit".equals(kind(id))) { finishRemoval(id); continue; }
                 ForwardChain old=JSON.parseObject(journal.queryForObject("SELECT previous_config FROM chain_cleanup WHERE chain_id=?",String.class,id),ForwardChain.class);
                 var dto = new ForwardChainDto();
                 dto.setInNodeId(old.getInNodeId());
                 dto.setHops(JSON.parseArray(old.getHopsJson(),ForwardChainDto.Hop.class));
                 if (deploymentBlock(dto)!=null || !canDeployIngress(old, old.getInNodeId())) continue;
+                if (restoring) {
+                    old.setPolicyEpoch(getById(id).getPolicyEpoch());
+                    old.setEffectiveEngine("gost");
+                    journal.update("UPDATE chain_cleanup SET kind='edit',previous_config=? WHERE chain_id=?",JSON.toJSONString(old),id);
+                }
                 old.setUpdatedTime(System.currentTimeMillis());
                 updateById(old);
                 JSONArray previous = JSON.parseArray(old.getPathsJson());

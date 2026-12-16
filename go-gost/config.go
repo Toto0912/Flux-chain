@@ -37,10 +37,22 @@ func LoadConfig(configPath string) (*Config, error) {
 	}
 
 	// 验证必要的配置项
+	if config.Secret == "" {
+		return nil, fmt.Errorf("配置缺少节点凭据")
+	}
 	if config.Addr == "" {
 		return nil, fmt.Errorf("服务器地址不能为空")
 	}
 
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	for _, key := range []string{"http", "tls", "socks"} {
+		if string(raw[key]) == "null" {
+			return nil, fmt.Errorf("invalid protocol %s", key)
+		}
+	}
 	if err := service.ValidateProtocolFlags(config.Http, config.Tls, config.Socks); err != nil {
 		return nil, err
 	}

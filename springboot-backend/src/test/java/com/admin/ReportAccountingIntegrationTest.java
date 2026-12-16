@@ -1500,7 +1500,67 @@ class ReportAccountingIntegrationTest {
         assertNull(intents.operation(7840));
         assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM engine_resource WHERE owner_id=7840",Integer.class));
         assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM node_port_reservation WHERE owner_id=7840",Integer.class));
-        assertEquals("FROZEN",db.queryForObject("SELECT settlement_status FROM engine_usage_binding WHERE binding_id='test-meter'",String.class));
+        assertEquals("SETTLED",db.queryForObject("SELECT settlement_status FROM engine_usage_binding WHERE binding_id='test-meter'",String.class));
+    }
+
+    @Test void drainCommitsOnlyAfterGostAcknowledges() throws Exception {
+        seedNftListener();
+        var commands = new ArrayList<JSONObject>();
+        var ws = modernPeer(7801, commands);
+        ws.getAttributes().put("nftPlanV1", true);
+        var result = nftDeploy.drainNodeToGost(7801);
+        assertEquals(0, result.getCode(), result.getMsg());
+        var types = commands.stream().map(c -> c.getString("type")).toList();
+        assertTrue(types.containsAll(List.of("NftFenceService", "NftRetirePlan", "AddService")), types.toString());
+        assertTrue(types.indexOf("NftRetirePlan") < types.indexOf("AddService"));
+        assertEquals("gost",db.queryForObject("SELECT effective_engine FROM forward WHERE id=7840",String.class));
+        assertEquals(1,db.queryForObject("SELECT status FROM forward WHERE id=7840",Integer.class));
+        assertNull(intents.operation(7840));
+        for (JSONObject command : commands) if (command.getString("type").startsWith("Nft")) {
+            assertEquals(ws.getId(), command.getString("controlSession"));
+            assertTrue(command.getLongValue("issuedAt") > 0);
+        }
+    }
+
+    @Test void drainRevokedDuringAddKeepsBothCleanupEndpoints() throws Exception {
+        seedNftListener();
+        var commands = new ArrayList<JSONObject>();
+        modernPeer(7801, commands).getAttributes().put("nftPlanV1", true);
+        onCommand = cmd -> {
+            if ("AddService".equals(cmd.getString("type"))) db.update("UPDATE user_tunnel SET exp_time=1 WHERE id=7830");
+        };
+        assertNotEquals(0, nftDeploy.drainNodeToGost(7801).getCode());
+        assertEquals("DRAINING", db.queryForObject("SELECT nft_admin_state FROM node WHERE id=7801",String.class));
+        assertNotNull(intents.operation(7840));
+        assertTrue(commands.stream().anyMatch(c -> "DeleteService".equals(c.getString("type"))));
+        pauses.pausePending(7840);
+        assertNull(intents.operation(7840));
+        assertEquals(0,db.queryForObject("SELECT status FROM forward WHERE id=7840",Integer.class));
+    }
+
+    @Test void staleHandshakeCannotOverwriteCurrentCapability() throws Exception {
+        var old = peer(7801, new ArrayList<>());
+        var current = peer(7801, new ArrayList<>());
+        var report = JSONObject.of("nodeId",7801,"state","LIMITED","activeVerified",true,"capabilityRevision",5);
+        assertNotNull(WebSocketServer.recordCapability(7801L, current.getId(), report, nodes, capabilities, true));
+        report.put("state","READY");
+        assertNull(WebSocketServer.recordCapability(7801L, old.getId(), report, nodes, capabilities, true));
+        assertEquals("LIMITED", JSONObject.parseObject(db.queryForObject(
+                "SELECT nft_capability_json FROM node WHERE id=7801",String.class)).getString("state"));
+    }
+
+    @Resource com.admin.service.nft.EngineEligibilityService nftEligibility;
+
+    @Test void expiredGrantFailsBeforeNodeDetailsAreReturned() {
+        seedNftListener();
+        db.update("UPDATE user_tunnel SET exp_time=1 WHERE id=7830");
+        var dto = new com.admin.common.dto.ForwardDto();
+        dto.setTunnelId(7820);
+        dto.setRemoteAddr("192.0.2.1:80");
+        var check = nftEligibility.preflightForward(dto, 7810, 1, 7840L);
+        assertFalse(check.isEligible());
+        assertTrue(check.getReasons().stream().anyMatch(r -> r.contains("过期")), check.getReasons().toString());
+        assertTrue(check.getAffectedNodes().isEmpty());
     }
 
     @Test void renewalCannotOutliveGrant() throws Exception {
@@ -1514,6 +1574,38 @@ class ReportAccountingIntegrationTest {
         assertFalse(commands.isEmpty());
         assertEquals("NftRenewLease",commands.get(0).getString("type"));
         assertEquals(expiry,commands.get(0).getJSONObject("data").getLongValue("leaseUntil"));
+    }
+
+    @Test void bindingRemainsBillableUntilLastResourceIsRetired() {
+        seedNftListener();
+        nftAccounting.freezeBinding("test-meter");
+        String query = "SELECT settlement_status FROM engine_usage_binding WHERE binding_id='test-meter'";
+        nftAccounting.settleRetiredBindings(List.of("test-meter"));
+        assertEquals("FROZEN", db.queryForObject(query, String.class));
+        db.update("DELETE FROM engine_resource WHERE binding_id='test-meter'");
+        nftAccounting.settleRetiredBindings(List.of("test-meter"));
+        assertEquals("SETTLED", db.queryForObject(query, String.class));
+    }
+
+    @Test void firstRecoveredGapMustMatchZeroAndNextIncrementIsCountedOnce() {
+        seedNftListener();
+        var sample = JSONObject.of("nodeId",7801,"resourceId","test-tcp","bindingId","test-meter","instanceId","instance-1");
+        sample.putAll(Map.of("meterEpoch",1,"policyEpoch",1,"seq",1,"rawD","999","rawU","0",
+                "sampledAt",System.currentTimeMillis(),"meterBasis","nft_ip_bytes","counterGap",true,"counterRecovered",true));
+        sample.put("digest", org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.admin.service.nft.EngineAccountingService.class, "usageDigest", sample));
+        assertNotEquals(0, nftAccounting.processUsageV2(7801, sample).getCode());
+        for (int seq=1; seq<=2; seq++) {
+            sample.put("seq",seq);
+            sample.put("rawD",seq==1 ? "0" : "41");
+            sample.put("counterGap",seq==1);
+            sample.put("digest", org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    com.admin.service.nft.EngineAccountingService.class, "usageDigest", sample));
+            assertEquals(0, nftAccounting.processUsageV2(7801, sample).getCode());
+            assertEquals(0, nftAccounting.processUsageV2(7801, sample).getCode());
+        }
+        assertEquals(41L, db.queryForObject("SELECT charged_d FROM engine_usage_cursor WHERE binding_id='test-meter'", Long.class));
+        assertEquals(0, db.queryForObject("SELECT meter_blocked FROM engine_resource WHERE binding_id='test-meter'", Integer.class));
     }
 
     @Test void meterCannotAdvanceFromAnotherInstance() {

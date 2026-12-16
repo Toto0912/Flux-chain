@@ -15,7 +15,7 @@ import { CSS } from "@dnd-kit/utilities";
 import toast from "react-hot-toast";
 
 import { createForwardChain, deleteForwardChain, getForwardChainList, getNodeList, preflightChainEngine, requestForwardChainProbe, setForwardChainStatus, updateForwardChain, updateForwardChainOrder, type EngineType as ForwardEngine, type ForwardChainProbeStatus } from "@/api";
-import { EngineOperationModal, engineProgress, leaseWarning } from "@/components/engine-operation-modal";
+import { EngineOperationModal, engineProgress, pendingEngine, leaseWarning } from "@/components/engine-operation-modal";
 import { UDP_ECHO_PORT, UdpEchoInstall, parseUdpEchoPort } from "@/components/udp-echo-install";
 import { writeClipboard } from "@/utils/clipboard";
 import { targetKey, normalizeTarget, validTarget } from "@/utils/fields";
@@ -275,7 +275,7 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
             </button>
             <Switch size="sm" isDisabled={!!chain.pendingOperation} isSelected={running} aria-label={`${running ? "暂停" : "启用"} ${chain.name}`} onValueChange={onToggle} />
             <Chip size="sm" color={chain.effectiveEngine === "nftables" ? "secondary" : "default"} variant="flat">
-              {chain.effectiveEngine === "nftables" ? "全链路 nftables" : !chain.effectiveEngine && chain.chainEngine === "nftables" ? "引擎待确认" : "GOST"}
+              {pendingEngine(chain.engineOperationPhase) ? "引擎待确认" : chain.effectiveEngine === "nftables" ? "全链路 nftables" : "GOST"}
             </Chip>
             <Chip size="sm" color={warning ? "danger" : progress ? "warning" : running ? "success" : "danger"} variant="flat">{(warning && warning.label) || progress || (running ? "运行中" : "已暂停")}</Chip>
           </div>
@@ -430,12 +430,12 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
         !lines.length || !lines.every(a => validTarget(a)) || form.hops.some(h => !h.nodeIds.length)) return null;
     const targets = lines.map(normalizeTarget);
     const first = splitTargetHostPort(targets[0]);
-    return () => preflightChainEngine({
+    return (signal: AbortSignal) => preflightChainEngine({
       inNodeId: form.inNodeId, inPort: form.inPort ? Number(form.inPort) : null,
       targetHost: first.host, targetPort: first.port, remoteAddr: targets.join(","),
-      strategy: form.strategy, protocol: "udp", chainEngine: "nftables", probeMode: form.probeMode,
+      strategy: targets.length <= 1 || (form.probeMode === "udp_stun" && form.strategy === "latency") ? "fifo" : form.strategy, protocol: "udp", chainEngine: "nftables", probeMode: form.probeMode,
       udpEchoPort: parseUdpEchoPort(form.udpEchoPort).port, hops: form.hops,
-    }, form.id);
+    }, form.id, signal);
   }, [open, form.id, form.inNodeId, form.inPort, form.protocol, form.chainEngine, form.remoteAddr,
       form.strategy, form.probeMode, form.udpEchoPort, form.hops]);
 
@@ -733,8 +733,9 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
             {entryOptions.map(n => <SelectItem key={String(n.id)} textValue={nodeLabel(n)}>{nodeLabel(n)}</SelectItem>)}
           </Select>
           <Input type="number" label="入口监听端口" placeholder="留空自动分配" description={form.inNodeId ? `允许范围：${nodes.find(n => n.id === form.inNodeId)?.portSta}–${nodes.find(n => n.id === form.inNodeId)?.portEnd}；留空自动分配，编辑时保留原入口端口` : "留空自动分配"} min={1} max={65535} value={form.inPort} onChange={e => setForm(f => ({ ...f, inPort: e.target.value }))} />
-          <Select label="节点间链路协议" selectedKeys={[form.protocol]} onSelectionChange={keys => {
-            const protocol = String(Array.from(keys)[0] || "tls");
+          <Select label="节点间链路协议" disallowEmptySelection selectedKeys={[form.protocol]} onSelectionChange={keys => {
+            const protocol = String(Array.from(keys)[0] || "");
+                    if (!protocol) return;
             const nextProbeMode: ProbeMode = supportsUdpProbe(protocol) ? form.probeMode : "tcp";
             const nextEngine: ForwardEngine = protocol === "udp" ? form.chainEngine : "gost";
             setForm(f => ({
@@ -750,10 +751,11 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
         {form.protocol === "udp" && (
           <div className="space-y-2">
             <Select
-              label="转发引擎"
+              label="转发引擎" disallowEmptySelection
               selectedKeys={[form.chainEngine || "gost"]}
               onSelectionChange={keys => {
-                const engine = (Array.from(keys)[0] as ForwardEngine) || "gost";
+                const engine = Array.from(keys)[0] as ForwardEngine;
+                if (!engine) return;
                 setForm(f => ({ ...f, chainEngine: engine }));
               }}
             >

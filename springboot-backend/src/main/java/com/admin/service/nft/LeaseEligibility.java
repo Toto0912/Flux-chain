@@ -16,7 +16,9 @@ final class LeaseEligibility {
         JOIN tunnel t ON t.id=f.tunnel_id AND t.status=1
         LEFT JOIN user_tunnel g ON g.user_id=u.id AND g.tunnel_id=f.tunnel_id
         WHERE u.status=1 AND (u.role_id=0 OR CAST(u.in_flow AS DECIMAL(32))+u.out_flow < CAST(u.flow AS DECIMAL(32))*1073741824)
-          AND ((g.id IS NULL AND u.role_id=0) OR (g.status=1 AND g.speed_id IS NULL AND g.allow_nft_network_accounting=1
+          AND NOT EXISTS (SELECT 1 FROM user_tunnel other_grant
+                    WHERE other_grant.user_id=f.user_id AND other_grant.tunnel_id=f.tunnel_id AND other_grant.id<>g.id)
+            AND ((g.id IS NULL AND u.role_id=0) OR (g.status=1 AND g.speed_id IS NULL AND g.allow_nft_network_accounting=1
           AND CAST(g.in_flow AS DECIMAL(32))+g.out_flow < CAST(g.flow AS DECIMAL(32))*1073741824))
         """;
 

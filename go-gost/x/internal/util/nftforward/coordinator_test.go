@@ -130,8 +130,11 @@ func (m *mockBackend) Inspect(_ context.Context, _ string) (InspectSnapshot, err
 		}
 		snap.Masq[tok] = it.SNAT == ""
 		snap.SNAT[tok] = NormalizeAddr(it.SNAT)
-		snap.DNATSingle[tok] = EndpointAddr{IP: targets[0].IP, Port: targets[0].Port}
-		snap.PoolTargetChain[tok] = expectedPoolChainName(tok, it.Strategy, targets)
+		if len(targets) > 1 && (it.Strategy == "round" || it.Strategy == "rand") {
+			snap.PoolTargetChain[tok] = expectedPoolChainName(tok, it.Strategy, targets)
+		} else {
+			snap.DNATSingle[tok] = EndpointAddr{IP: targets[0].IP, Port: targets[0].Port}
+		}
 	}
 	return snap, nil
 }
@@ -310,8 +313,8 @@ func TestCoordinatorLifecycleAccountingAndTcpProbe(t *testing.T) {
 	if len(sentBatches) != 3 {
 		t.Fatalf("expected 3 cumulative batches, got %d", len(sentBatches))
 	}
-	if sentBatches[2].RawD != "130" || sentBatches[2].RawU != "65" || !sentBatches[2].CounterGap {
-		t.Fatalf("expected cumulative 130/65 with CounterGap=true, got %+v", sentBatches[2])
+	if sentBatches[2].RawD != "120" || sentBatches[2].RawU != "60" || !sentBatches[2].CounterGap {
+		t.Fatalf("expected zero-delta gap marker 120/60 with CounterGap=true, got %+v", sentBatches[2])
 	}
 
 	// Fence immediately drops active flows

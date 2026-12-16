@@ -104,7 +104,11 @@ class NftablesForwardSuiteTest {
         ForwardDto dto = new ForwardDto();
         dto.setTunnelId(10);
         dto.setRemoteAddr("198.51.100.10:8080");
-        var resType2 = eligibilityService.preflightForward(dto, 2, 1, null);
+        var denied = eligibilityService.preflightForward(dto, 2, 1, null);
+        assertFalse(denied.isEligible());
+        assertTrue(denied.getAffectedNodes().isEmpty());
+        verify(tunnelMapper,org.mockito.Mockito.never()).selectById(10);
+        var resType2 = eligibilityService.preflightForward(dto, 1, 0, null);
         assertFalse(resType2.isEligible());
         assertTrue(resType2.getReasons().get(0).contains("type=1"));
 
@@ -139,6 +143,21 @@ class NftablesForwardSuiteTest {
         assertFalse(resGrant.isEligible());
         assertTrue(resGrant.getReasons().stream().anyMatch(r -> r.contains("speedId")));
         assertTrue(resGrant.getReasons().stream().anyMatch(r -> r.contains("入口 IP 报文字节")));
+
+        when(userTunnelMapper.selectOne(any())).thenReturn(null);
+        dto.setRemoteAddr("198.51.100.10:8080,198.51.100.11:8081");
+        var health = new com.admin.common.dto.ForwardTargetHealthConfig();
+        health.setEnabled(true);
+        health.setUdpMode("echo");
+        health.setUdpTargets(Map.of("198.51.100.10:8080", "127.0.0.1:12345"));
+        dto.setTargetHealth(health);
+        var blocked = eligibilityService.preflightForward(dto, 1, 0, null);
+        assertTrue(blocked.getReasons().stream().anyMatch(r -> r.contains("UDP 回显地址")));
+        health.setUdpTargets(Map.of("198.51.100.10:8080", "198.51.100.10:12345"));
+        dto.setInPort(70000);
+        var checked = eligibilityService.preflightForward(dto, 1, 0, null);
+        assertFalse(checked.getReasons().stream().anyMatch(r -> r.contains("UDP 回显地址")));
+        assertTrue(checked.getReasons().stream().anyMatch(r -> r.contains("入口监听端口")));
 
         // Reverse-conflict guard blocks adding speedId or disabling accounting when nft forwards exist
         when(forwardMapper.selectCount(any())).thenReturn(2);
@@ -211,6 +230,7 @@ class NftablesForwardSuiteTest {
         User u = new User();
         u.setId(2L);
         u.setStatus(1);
+        u.setExpTime(Long.MAX_VALUE);
         u.setFlow(1L);
         u.setInFlow(2_000_000_000L);
         u.setOutFlow(0L);
@@ -219,6 +239,7 @@ class NftablesForwardSuiteTest {
         UserTunnel ut = new UserTunnel();
         ut.setId(3);
         ut.setStatus(1);
+        ut.setExpTime(Long.MAX_VALUE);
         ut.setFlow(10L);
         when(userTunnelMapper.selectById(3L)).thenReturn(ut);
 
@@ -410,6 +431,17 @@ class NftablesForwardSuiteTest {
         assertEquals("ch-77-entry-tcp-g" + entryItem.get("generation"), entryItem.get("resourceId"));
         assertNotNull(entryItem.get("bindingId"));
         assertNotNull(entryItem.get("meterEpoch"));
+    }
+
+    @Test
+    void longSuffixUsesSameStableKeyForDeploymentAndSwitches() {
+        String suffix = "1234567890_".repeat(12);
+        var rule = new ChainPlanCompiler.ChainRule(suffix, new java.util.HashMap<>(Map.of("transport", "tcp")));
+        var id = ChainPlanCompiler.resourceId(Long.MAX_VALUE, Long.MAX_VALUE, suffix, "tcp");
+        assertTrue(id.length() <= 128);
+        assertEquals(id, rule.stamp(Long.MAX_VALUE, Long.MAX_VALUE).get("resourceId"));
+        assertNotEquals(id, ChainPlanCompiler.resourceId(Long.MAX_VALUE, Long.MAX_VALUE, suffix, "udp"));
+        assertEquals("ch-7-entry-tcp-g5", ChainPlanCompiler.resourceId(7, 5, "entry", "tcp"));
     }
 
     @Test

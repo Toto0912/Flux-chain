@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 )
 
@@ -22,13 +23,52 @@ func stateCipher(path string, create bool) (cipher.AEAD, error) {
 	stateKeyMu.Lock()
 	defer stateKeyMu.Unlock()
 	file := filepath.Join(filepath.Dir(path), ".nft-state.key")
-	key, err := os.ReadFile(file)
+	info, err := os.Lstat(file)
+	var key []byte
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("invalid state key path")
+		}
+		f, openErr := os.Open(file)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer f.Close()
+		actual, statErr := f.Stat()
+		if statErr != nil || !actual.Mode().IsRegular() || !os.SameFile(info, actual) {
+			return nil, errors.New("state key file changed during open")
+		}
+		if runtime.GOOS != "windows" && actual.Mode().Perm()&0077 != 0 {
+			return nil, errors.New("state key must be readable only by its owner (chmod 600 .nft-state.key)")
+		}
+		if actual.Size() != 32 {
+			return nil, errors.New("invalid state key length")
+		}
+		key = make([]byte, 32)
+		if _, err = io.ReadFull(f, key); err != nil {
+			return nil, err
+		}
+	}
 	if errors.Is(err, os.ErrNotExist) && create {
 		key = make([]byte, 32)
 		if _, err = rand.Read(key); err != nil {
 			return nil, err
 		}
-		if err = writeFileAtomicSync(file, key); err != nil {
+		f, createErr := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if createErr != nil {
+			return nil, createErr
+		}
+		if _, err = f.Write(key); err == nil {
+			err = f.Sync()
+		}
+		closeErr := f.Close()
+		if err != nil {
+			return nil, err
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		if err = syncStateDir(filepath.Dir(file)); err != nil {
 			return nil, err
 		}
 	}
@@ -65,6 +105,16 @@ func protectRecord(path string, raw []byte) ([]byte, error) {
 func openRecord(path string, raw []byte) ([]byte, error) {
 	if !bytes.Contains(raw, []byte(`"sealedNftV1"`)) {
 		return raw, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	if _, ok := fields["sealedNftV1"]; !ok {
+		return raw, nil
+	}
+	if len(fields) != 1 {
+		return nil, errors.New("ambiguous protected record")
 	}
 	var record protectedRecord
 	if err := json.Unmarshal(raw, &record); err != nil {

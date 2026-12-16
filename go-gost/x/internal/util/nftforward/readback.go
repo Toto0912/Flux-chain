@@ -6,6 +6,9 @@ import "fmt"
 // cannot establish the destination selected for new traffic.
 func (s InspectSnapshot) verify(pi PersistedItem, requireLease bool) (target, reason string) {
 	it, tok := pi.Item, pi.Token
+	if it.Transport == "tcp" && !it.Paused && s.ProtocolMismatch[it.Family] {
+		return "", "PROTOCOL_GUARD_UNCONFIRMED"
+	}
 	if !s.TokensPresent[tok] {
 		return "", "COUNTER_OR_TOKEN_ABSENT"
 	}
@@ -90,12 +93,12 @@ func (s InspectSnapshot) verify(pi PersistedItem, requireLease bool) (target, re
 	}
 	if len(targets) > 1 && (it.Strategy == "round" || it.Strategy == "rand") {
 		target = expectedPoolChainName(tok, it.Strategy, targets)
-		if s.PoolTargetChain[tok] != target {
+		if _, single := s.DNATSingle[tok]; single || s.PoolTargetChain[tok] != target {
 			return "", "POOL_TARGET_MISMATCH"
 		}
 	} else {
 		dst, ok := s.DNATSingle[tok]
-		if !ok || NormalizeAddr(dst.IP) != NormalizeAddr(targets[0].IP) || dst.Port != targets[0].Port {
+		if !ok || s.PoolTargetChain[tok] != "" || NormalizeAddr(dst.IP) != NormalizeAddr(targets[0].IP) || dst.Port != targets[0].Port {
 			return "", "DNAT_TARGET_MISMATCH"
 		}
 		target = fmt.Sprintf("%s:%d", dst.IP, dst.Port)

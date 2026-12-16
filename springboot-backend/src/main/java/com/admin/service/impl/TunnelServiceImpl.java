@@ -672,9 +672,8 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
                 boolean nftOk = Objects.equals(tunnel.getType(), 1)
                         && Boolean.TRUE.equals(inNode.getNftEnabled())
                         && (tunnel.getInterfaceName() == null || tunnel.getInterfaceName().isBlank())
-                        && !Integer.valueOf(1).equals(inNode.getHttp())
-                        && !Integer.valueOf(1).equals(inNode.getTls())
-                        && !Integer.valueOf(1).equals(inNode.getSocks())
+                        && engineEligibilityService != null
+                        && engineEligibilityService.tunnelReady(inNode, tunnel)
                         && com.admin.common.utils.WebSocketServer.supportsNftPlanV1(inNode.getId());
                 dto.setNftEligible(nftOk);
                 if (!nftOk) {
@@ -685,7 +684,7 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
                     } else if (tunnel.getInterfaceName() != null && !tunnel.getInterfaceName().isBlank()) {
                         dto.setNftIneligibleReason("已指定出站网卡，需使用 GOST");
                     } else {
-                        dto.setNftIneligibleReason("入口节点协议屏蔽或能力未就绪");
+                        dto.setNftIneligibleReason("入口节点可用地址族、协议设置或转发能力待复检");
                     }
                 }
             }

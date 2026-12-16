@@ -44,6 +44,14 @@ public class NodeNftCapabilityRegistry {
         private boolean ipv6Forwarding;
         private boolean flowtableRisk;
         private boolean markConflict;
+        private boolean protocolBlockIPv4;
+        private boolean protocolBlockIPv6;
+        private String protocolReason;
+        private volatile ProtocolState protocolState;
+
+        public boolean supportsProtocol(int family) {
+            return supportsFamily(family, null) && (family == 4 ? protocolBlockIPv4 : protocolBlockIPv6);
+        }
         private List<String> localAddresses = Collections.emptyList();
         private long conntrackUsed;
         private long conntrackMax;
@@ -100,6 +108,10 @@ public class NodeNftCapabilityRegistry {
                     Map.entry("conntrackUsed", conntrackUsed),
                     Map.entry("conntrackMax", conntrackMax),
                     Map.entry("flowtableRisk", flowtableRisk),
+                    Map.entry("protocolBlockIPv4", supportsProtocol(4)),
+                    Map.entry("protocolBlockIPv6", supportsProtocol(6)),
+                    Map.entry("protocolReason", protocolReason == null ? "" : protocolReason),
+                    Map.entry("protocolState", protocolState == null ? Map.of() : protocolState),
                     Map.entry("checkedAt", checkedAt),
                     Map.entry("verifiedAt", verifiedAt),
                     Map.entry("reasons", reasons == null ? Collections.emptyList() : reasons)
@@ -129,6 +141,11 @@ public class NodeNftCapabilityRegistry {
         snap.setMarkMask(raw.getString("markMask"));
         snap.setReceivedAtMillis(System.currentTimeMillis());
         snap.setRawJson(raw.toJSONString());
+        String reason = raw.getString("protocolReason");
+        if (raw.get("protocolState") instanceof JSONObject state && state.get("notice") instanceof String notice)
+            reason = (notice + " " + (reason == null ? "" : reason)).trim();
+        snap.setProtocolReason(reason);
+        snap.setProtocolState(ProtocolState.read(raw));
 
         JSONObject f = raw.getJSONObject("features");
         if (f != null) {
@@ -150,6 +167,8 @@ public class NodeNftCapabilityRegistry {
             snap.setIpv6Forwarding(f.getBooleanValue("ipv6Forwarding"));
             snap.setFlowtableRisk(f.getBooleanValue("flowtableRisk"));
             snap.setMarkConflict(f.getBooleanValue("markConflict"));
+            snap.setProtocolBlockIPv4(Boolean.TRUE.equals(f.get("protocolBlockIPv4")));
+            snap.setProtocolBlockIPv6(Boolean.TRUE.equals(f.get("protocolBlockIPv6")));
         }
         if (raw.getJSONArray("localAddresses") != null) {
             snap.setLocalAddresses(raw.getJSONArray("localAddresses").toJavaList(String.class));
@@ -160,6 +179,10 @@ public class NodeNftCapabilityRegistry {
         return liveCapabilities.compute(nodeId, (key, old) -> {
             if (old != null && sessionId.equals(old.getSessionId()) && old.getCapabilityRevision() > 0
                     && snap.getCapabilityRevision() <= old.getCapabilityRevision()) return old;
+            if (old != null && sessionId.equals(old.getSessionId()) && old.protocolState != null
+                    && (snap.protocolState == null || snap.protocolState.revision() < old.protocolState.revision())) {
+                snap.protocolState = old.protocolState;
+            }
             if (old!=null && old.isActiveVerified() && !snap.isActiveVerified() && old.isFresh(System.currentTimeMillis())
                     && sessionId.equals(old.getSessionId()) && java.util.Objects.equals(old.getBootId(),snap.getBootId())
                     && java.util.Objects.equals(old.getNetns(),snap.getNetns()) && java.util.Objects.equals(old.getInstanceId(),snap.getInstanceId())
@@ -168,8 +191,22 @@ public class NodeNftCapabilityRegistry {
                     && ("READY".equals(snap.getState()) || "LIMITED".equals(snap.getState()))) {
                 snap.setActiveVerified(true);
                 snap.setVerifiedAt(old.getVerifiedAt());
+                snap.setProtocolBlockIPv4(old.isProtocolBlockIPv4() && snap.isProtocolBlockIPv4());
+                snap.setProtocolBlockIPv6(old.isProtocolBlockIPv6() && snap.isProtocolBlockIPv6());
             }
             return snap;
+        });
+    }
+
+    // An ACK is evidence of an applied setting, never a new environment check.
+    public void recordProtocol(long nodeId, String sessionId, ProtocolState observed) {
+        liveCapabilities.computeIfPresent(nodeId, (key, live) -> {
+            if (live.sessionId.equals(sessionId)) {
+                long rev = live.protocolState == null ? 0 : live.protocolState.revision();
+                if (observed == null) live.protocolState = ProtocolState.pending(rev);
+                else if (observed.revision() >= rev) live.protocolState = observed;
+            }
+            return live;
         });
     }
 

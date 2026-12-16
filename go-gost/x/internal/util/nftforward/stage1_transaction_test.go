@@ -103,6 +103,7 @@ func TestStage1CommandIdempotencyConflictAndPrepareActivateSeparation(t *testing
 		t.Fatalf("expected POLICY_CONFLICT on digest mismatch, got %+v", conflict)
 	}
 
+	c.SetNodeIdentity(1, "")
 	// After retirement, replaying the old command must fail with STALE_REVISION
 	ret := c.RetirePlan(ctx, PlanRequest{OperationID: "op-ret", Owner: OwnerRef{"forward", 1}, ResourceIDs: []string{it.ResourceID}})
 	if !ret.Success {

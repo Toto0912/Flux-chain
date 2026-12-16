@@ -137,15 +137,15 @@ export interface EnginePreflightResult {
   billingBasis?: string;
   reconnectRisk?: string;
 }
-export const preflightForwardEngine = (data: any, excludeId?: number) =>
+export const preflightForwardEngine = (data: any, excludeId?: number, signal?: AbortSignal) =>
   Network.post<EnginePreflightResult>(
     excludeId ? `/forward/preflight?excludeId=${excludeId}` : "/forward/preflight",
-    data
+    data, signal
   );
-export const preflightChainEngine = (data: any, excludeId?: number) =>
+export const preflightChainEngine = (data: any, excludeId?: number, signal?: AbortSignal) =>
   Network.post<EnginePreflightResult>(
     excludeId ? `/forward-chain/preflight?excludeId=${excludeId}` : "/forward-chain/preflight",
-    data
+    data, signal
   );
 export const getEngineOperationStatus = (operationId: string) =>
   Network.get(`/engine-operation/status?operationId=${encodeURIComponent(operationId)}`);

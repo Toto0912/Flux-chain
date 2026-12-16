@@ -14,6 +14,7 @@ import (
 
 // IntentRecord represents one append-only WAL entry written before side-effecting kernel/probe operations.
 type IntentRecord struct {
+	InstanceID      string                   `json:"instanceId,omitempty"`
 	CommandID       string                   `json:"commandId"`
 	Action          string                   `json:"action"`
 	OperationID     string                   `json:"operationId,omitempty"`
@@ -64,8 +65,15 @@ func (w *WALStore) Append(rec IntentRecord) error {
 	if err != nil {
 		return err
 	}
+	if st, err := os.Lstat(w.path); err == nil && !st.Mode().IsRegular() {
+		return errors.New("unsafe WAL path")
+	}
 	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
 		return err
 	}
 	_, wErr := f.Write(append(raw, '\n'))
@@ -80,7 +88,10 @@ func (w *WALStore) Append(rec IntentRecord) error {
 	if sErr != nil {
 		return sErr
 	}
-	return cErr
+	if cErr != nil {
+		return cErr
+	}
+	return syncStateDir(filepath.Dir(w.path))
 }
 
 // Replay reads all WAL entries, verifies each checksum, and returns unresolved PENDING intents.
@@ -143,7 +154,7 @@ func (w *WALStore) Truncate() error {
 	if err := os.Remove(w.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return nil
+	return syncStateDir(filepath.Dir(w.path))
 }
 
 func computeIntentChecksum(rec IntentRecord) string {

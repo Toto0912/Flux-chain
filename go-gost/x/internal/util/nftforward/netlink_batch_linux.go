@@ -194,6 +194,14 @@ func (r *batchRunner) writeChunks(s *nftables.Set, elems []nftables.SetElement, 
 	return nil
 }
 
+// A replacement must never be split across transactions at the budget boundary.
+func (r *batchRunner) replaceRaw(del, add netlink.Message) error {
+	if r.budget.MaxMsgs < 2 || 64+len(del.Data)+len(add.Data) > r.budget.MaxBytes {
+		return fmt.Errorf("%s: replacement exceeds atomic batch budget", ErrCodeInvalidPlan)
+	}
+	return r.execRawMsgs([]netlink.Message{del, add})
+}
+
 func (r *batchRunner) execRawMsgs(msgs []netlink.Message) error {
 	if len(msgs) == 0 {
 		return nil
@@ -225,12 +233,15 @@ func (r *batchRunner) execRawMsgs(msgs []netlink.Message) error {
 	return nil
 }
 
-func applyFamilyDiff(conn *nftables.Conn, nl *netlink.Conn, live *LiveFamilyState, diff *FamilyDiff, budget BatchBudget) (ApplyStats, error) {
+func applyFamilyDiff(conn *nftables.Conn, nl *netlink.Conn, live *LiveFamilyState, diff *FamilyDiff, budget BatchBudget, guard func() error) (ApplyStats, error) {
 	if diff.IsEmpty() {
-		return ApplyStats{NoOp: true}, nil
+		return ApplyStats{NoOp: true}, guard()
 	}
 	r := newBatchRunner(conn, nl, budget)
 	if err := r.initializeFamily(live, diff); err != nil {
+		return r.stats, err
+	}
+	if err := guard(); err != nil {
 		return r.stats, err
 	}
 	if err := r.createObjects(live, diff); err != nil {
@@ -448,6 +459,19 @@ func (r *batchRunner) createObjects(live *LiveFamilyState, diff *FamilyDiff) err
 
 func (r *batchRunner) prepareMappings(live *LiveFamilyState, diff *FamilyDiff) error {
 	sets := live.Sets
+	for _, elem := range diff.AcctReplace {
+		del, err := buildRawObjMapElemMsgs(live.NftFamily, live.Table.Name, mapAcct, false, []ObjMapElem{elem}, 1)
+		if err != nil {
+			return err
+		}
+		add, err := buildRawObjMapElemMsgs(live.NftFamily, live.Table.Name, mapAcct, true, []ObjMapElem{elem}, 1)
+		if err != nil {
+			return err
+		}
+		if err := r.replaceRaw(del[0], add[0]); err != nil {
+			return err
+		}
+	}
 	if len(diff.AcctAdd) > 0 {
 		msgs, err := buildRawObjMapElemMsgs(live.NftFamily, live.Table.Name, mapAcct, true, diff.AcctAdd, r.budget.MaxElemsPerMsg)
 		if err != nil {
@@ -456,6 +480,9 @@ func (r *batchRunner) prepareMappings(live *LiveFamilyState, diff *FamilyDiff) e
 		if err := r.execRawMsgs(msgs); err != nil {
 			return err
 		}
+	}
+	if err := r.addSetElems(sets[setOwned], keysToSetElems(diff.OwnedAdd)); err != nil {
+		return err
 	}
 	if err := r.addSetElems(sets[setPeerEnforced], keysToSetElems(diff.PeerEnforcedAdd)); err != nil {
 		return err
@@ -623,6 +650,9 @@ func (r *batchRunner) collect(live *LiveFamilyState, diff *FamilyDiff) error {
 	if err := r.delSetElems(sets[setManagedAny], keysToSetElems(diff.ManagedAnyDel)); err != nil {
 		return err
 	}
+	if err := r.delSetElems(sets[setOwned], keysToSetElems(diff.OwnedDel)); err != nil {
+		return err
+	}
 	if err := r.delSetElems(sets[setPeerEnforced], keysToSetElems(diff.PeerEnforcedDel)); err != nil {
 		return err
 	}
@@ -731,6 +761,7 @@ func bootstrapV2Family(
 		{Table: tbl, Name: setMasq, KeyType: nftables.TypeMark},
 		{Table: tbl, Name: setPeerEnforced, KeyType: nftables.TypeMark},
 		{Table: tbl, Name: setPeerAllow, Concatenation: true, KeyType: keyMarkIP},
+		{Table: tbl, Name: setOwned, KeyType: nftables.TypeMark},
 		{Table: tbl, Name: setLease, KeyType: nftables.TypeMark, HasTimeout: true},
 		{Table: tbl, Name: setDrop, KeyType: nftables.TypeMark},
 	}
@@ -811,7 +842,7 @@ func bootstrapV2Family(
 			if err := r.flush(); err != nil {
 				return err
 			}
-		} else if needInstall {
+		} else if needInstall && hd.name != "post_acct" {
 			if err := r.ensureRoom(1+len(buildBaseChainRules(family, hd.name, sets)), 128+512*len(buildBaseChainRules(family, hd.name, sets))); err != nil {
 				return err
 			}
@@ -828,7 +859,18 @@ func bootstrapV2Family(
 			if err != nil {
 				return err
 			}
-			if err := r.execRawMsgs([]netlink.Message{ruleMsg}); err != nil {
+			attrs, err := netlink.MarshalAttributes([]netlink.Attribute{
+				{Type: unix.NFTA_RULE_TABLE, Data: []byte(tbl.Name + "\x00")},
+				{Type: unix.NFTA_RULE_CHAIN, Data: []byte(hd.name + "\x00")},
+			})
+			if err != nil {
+				return err
+			}
+			flush := netlink.Message{
+				Header: netlink.Header{Type: netlink.HeaderType((unix.NFNL_SUBSYS_NFTABLES << 8) | unix.NFT_MSG_DELRULE), Flags: netlink.Request | netlink.Acknowledge},
+				Data:   append(nlExtraHeader(uint8(nftFam), 0), attrs...),
+			}
+			if err := r.replaceRaw(flush, ruleMsg); err != nil {
 				return err
 			}
 			continue
@@ -866,6 +908,10 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 	snatIP := sets[mapSNATIP]
 	masqSet := sets[setMasq]
 
+	owned := sets[setOwned]
+	ownedMark := func() []expr.Any {
+		return append(markMaskExprs(), &expr.Lookup{SourceRegister: 1, SetName: owned.Name, SetID: owned.ID})
+	}
 	switch chainName {
 	case "pre_filter":
 		notInIngressIP := append(loadIPProtoPortExprs(family),
@@ -878,6 +924,10 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 			&expr.Lookup{SourceRegister: 1, DestRegister: 1, IsDestRegSet: true, SetName: ingressAny.Name, SetID: ingressAny.ID},
 		)
 		return [][]expr.Any{
+			append(append(untrackedLocal(), loadIPProtoPortExprs(family)...),
+				&expr.Lookup{SourceRegister: 1, SetName: managedIP.Name, SetID: managedIP.ID}, &expr.Verdict{Kind: expr.VerdictDrop}),
+			append(append(untrackedLocal(), loadProtoPortExprs()...),
+				&expr.Lookup{SourceRegister: 1, SetName: managedAny.Name, SetID: managedAny.ID}, &expr.Verdict{Kind: expr.VerdictDrop}),
 			// 1. Fenced/paused established flows in both directions
 			append(markMaskExprs(),
 				&expr.Lookup{SourceRegister: 1, SetName: dropSet.Name, SetID: dropSet.ID},
@@ -887,7 +937,7 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 			append(append([]expr.Any{
 				&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
 				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
-			}, markMaskExprs()...),
+			}, ownedMark()...),
 				&expr.Lookup{SourceRegister: 1, SetName: peerEnf.Name, SetID: peerEnf.ID},
 				loadSrcAddrIntoReg9Expr(family),
 				&expr.Lookup{SourceRegister: 1, SetName: peerAllow.Name, SetID: peerAllow.ID, Invert: true},
@@ -950,7 +1000,7 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 			return append([]expr.Any{
 				&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
 				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{l4}},
-			}, append(markMaskExprs(),
+			}, append(ownedMark(),
 				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
 				&expr.Lookup{SourceRegister: 1, DestRegister: 2, IsDestRegSet: true, SetName: dnatPort.Name, SetID: dnatPort.ID},
 				&expr.Lookup{SourceRegister: 1, DestRegister: 1, IsDestRegSet: true, SetName: dnatIP.Name, SetID: dnatIP.ID},
@@ -966,7 +1016,7 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 			),
 			dnatProtoRule(byte(unix.IPPROTO_TCP)),
 			dnatProtoRule(byte(unix.IPPROTO_UDP)),
-			append(markMaskExprs(),
+			append(ownedMark(),
 				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
 				&expr.Lookup{SourceRegister: 1, DestRegister: 0, IsDestRegSet: true, SetName: poolVmap.Name, SetID: poolVmap.ID},
 			),
@@ -974,7 +1024,7 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 
 	case "input_guard":
 		return [][]expr.Any{
-			append(markMaskExprs(),
+			append(ownedMark(),
 				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
 				&expr.Verdict{Kind: expr.VerdictDrop},
 			),
@@ -994,7 +1044,7 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 				&expr.Lookup{SourceRegister: 1, SetName: dropSet.Name, SetID: dropSet.ID},
 				&expr.Verdict{Kind: expr.VerdictDrop},
 			),
-			append(markMaskExprs(),
+			append(ownedMark(),
 				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
 				&expr.Lookup{SourceRegister: 1, SetName: leaseSet.Name, SetID: leaseSet.ID, Invert: true},
 				&expr.Verdict{Kind: expr.VerdictDrop},
@@ -1002,7 +1052,7 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 			append(append([]expr.Any{
 				&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
 				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
-			}, markMaskExprs()...),
+			}, ownedMark()...),
 				&expr.Lookup{SourceRegister: 1, SetName: peerEnf.Name, SetID: peerEnf.ID},
 				loadSrcAddrIntoReg9Expr(family),
 				&expr.Lookup{SourceRegister: 1, SetName: peerAllow.Name, SetID: peerAllow.ID, Invert: true},

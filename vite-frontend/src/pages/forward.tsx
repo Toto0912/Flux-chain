@@ -53,12 +53,13 @@ import {
   updateForwardOrder
 } from "@/api";
 import { EnginePreflight } from "@/components/engine-preflight";
-import { EngineOperationModal, engineProgress, leaseWarning } from "@/components/engine-operation-modal";
+import { EngineOperationModal, engineProgress, pendingEngine, leaseWarning } from "@/components/engine-operation-modal";
 import { JwtUtil } from "@/utils/jwt";
 import { defaultTargetHealth, TargetHealthDialog, TargetHealthFields, type TargetHealthSettings } from "@/components/forward-target-health";
 import { parseUdpEchoPort, UDP_ECHO_PORT, UdpEchoInstall } from "@/components/udp-echo-install";
 
 interface Forward {
+  tunnelType?: number;
   id: number;
   name: string;
   tunnelId: number;
@@ -275,16 +276,18 @@ export default function ForwardPage() {
   const [errors, setErrors] = useState<{[key: string]: string}>({});
   const [selectedTunnel, setSelectedTunnel] = useState<Tunnel | null>(null);
 
+  const currentTunnelType = selectedTunnel?.type ?? (isEdit ? forwards.find(f => f.id === form.id && f.tunnelId === form.tunnelId)?.tunnelType : undefined);
   const preflight = useMemo(() => {
     const addresses = form.remoteAddr.split(/\r?\n/).map(a => a.trim()).filter(Boolean);
-    if (!modalOpen || form.forwardEngine !== 'nftables' || !form.tunnelId || selectedTunnel?.type === 2 ||
+    if (!modalOpen || form.forwardEngine !== 'nftables' || !form.tunnelId || currentTunnelType !== 1 ||
         !addresses.length || !addresses.every(a => validTarget(a))) return null;
-    return () => preflightForwardEngine({
+    return (signal: AbortSignal) => preflightForwardEngine({
       tunnelId: form.tunnelId, inPort: form.inPort, remoteAddr: addresses.map(normalizeTarget).join(','),
-      interfaceName: form.interfaceName, strategy: form.strategy, forwardEngine: 'nftables',
-    }, isEdit ? form.id : undefined);
-  }, [modalOpen, selectedTunnel?.type, isEdit, form.id, form.forwardEngine, form.tunnelId, form.inPort,
-      form.remoteAddr, form.interfaceName, form.strategy]);
+      interfaceName: form.interfaceName, strategy: addresses.length > 1 ? form.strategy : "fifo", forwardEngine: 'nftables',
+      targetHealth: addresses.length > 1 && form.targetHealth?.enabled ? form.targetHealth : { enabled: false },
+    }, isEdit ? form.id : undefined, signal);
+  }, [modalOpen, currentTunnelType, isEdit, form.id, form.forwardEngine, form.tunnelId, form.inPort,
+      form.remoteAddr, form.interfaceName, form.strategy, form.targetHealth]);
 
   useEffect(() => {
     loadData();
@@ -605,7 +608,9 @@ export default function ForwardPage() {
       if (!stopped) timer = setTimeout(poll, delay);
     };
     timer = setTimeout(poll, delay);
-    return () => { stopped = true; clearTimeout(timer); };
+    const visible = () => { if (!document.hidden) void loadData(false, true); };
+    document.addEventListener("visibilitychange", visible);
+    return () => { stopped = true; clearTimeout(timer); document.removeEventListener("visibilitychange", visible); };
   }, [pendingDeletes.length, pendingDeployment, watchLeases, loading, viewMode]);
 
   // 确认删除转发
@@ -655,12 +660,17 @@ export default function ForwardPage() {
   const handleTunnelChange = (tunnelId: string) => {
     const tunnel = tunnels.find(t => t.id === parseInt(tunnelId));
     setSelectedTunnel(tunnel || null);
-    setForm(prev => ({ ...prev, tunnelId: parseInt(tunnelId) }));
+    if (!tunnel) return;
+    setForm(prev => ({ ...prev, tunnelId: tunnel.id, forwardEngine: tunnel.type === 1 ? prev.forwardEngine : 'gost' }));
   };
 
   // 提交表单
   const handleSubmit = async () => {
     if (!validateForm()) return;
+    if (form.forwardEngine === 'nftables' && currentTunnelType !== 1) {
+      toast.error('请先确认当前隧道类型与转发引擎');
+      return;
+    }
     
     setSubmitLoading(true);
     try {
@@ -690,7 +700,7 @@ export default function ForwardPage() {
           targetHealth,
           probeMode: form.probeMode ?? "tcp",
           udpEchoPort: parsedEchoPort,
-          forwardEngine: selectedTunnel?.type === 2 ? 'gost' : form.forwardEngine || 'gost',
+          forwardEngine: currentTunnelType === 2 ? 'gost' : form.forwardEngine || 'gost',
         };
         res = await updateForward(updateData);
       } else {
@@ -705,7 +715,7 @@ export default function ForwardPage() {
           targetHealth,
           probeMode: form.probeMode,
           udpEchoPort: parsedEchoPort,
-          forwardEngine: selectedTunnel?.type === 2 ? 'gost' : form.forwardEngine || 'gost',
+          forwardEngine: currentTunnelType === 2 ? 'gost' : form.forwardEngine || 'gost',
         };
         res = await createForward(createData);
       }
@@ -717,6 +727,7 @@ export default function ForwardPage() {
         await loadData(false);
       } else {
         toast.error(res.msg || '操作失败');
+        if (res.transportError || res.code >= 500 || res.code === 409) await loadData(false);
       }
     } catch (error) {
       console.error('提交失败:', error);
@@ -1405,7 +1416,7 @@ export default function ForwardPage() {
                   size="sm"
                   className="text-xs"
                 >
-                  {forward.effectiveEngine === 'nftables' ? 'nftables' : !forward.effectiveEngine && forward.forwardEngine === 'nftables' ? '引擎待确认' : 'GOST'}
+                  {pendingEngine(forward.engineOperationPhase) ? "引擎待确认" : forward.effectiveEngine === "nftables" ? "nftables" : "GOST"}
                 </Chip>
                 {engineProgress(forward.engineOperationPhase) && (
                   <Chip size="sm" variant="flat" color="warning">{engineProgress(forward.engineOperationPhase)}</Chip>
@@ -1803,13 +1814,14 @@ export default function ForwardPage() {
                       ))}
                     </Select>
                     
-                    {(selectedTunnel?.type === undefined || selectedTunnel?.type === 1) && (
+                    {currentTunnelType === 1 && (
                       <div className="space-y-2">
                         <Select
-                          label="转发引擎"
+                          label="转发引擎" disallowEmptySelection
                           selectedKeys={[form.forwardEngine || 'gost']}
                           onSelectionChange={(keys) => {
-                            const engine = (Array.from(keys)[0] as ForwardEngine) || 'gost';
+                            const engine = Array.from(keys)[0] as ForwardEngine;
+                            if (!engine) return;
                             setForm(prev => ({ ...prev, forwardEngine: engine }));
                           }}
                           variant="bordered"

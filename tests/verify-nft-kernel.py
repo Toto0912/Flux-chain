@@ -5,6 +5,18 @@ import re
 from pathlib import Path
 
 REQUIRED = {
+    "TestLinuxProtocolBlockMatrix",
+    "TestLinuxProtocolBlockFlowState",
+    "TestLinuxProtocolBlockIsolation",
+    "TestLinuxProtocolBlockUpgrade",
+    "TestLinuxProtocolBlockStagingRecovery",
+    "TestLinuxProtocolBlockRestart",
+    "TestProtocolBatchBudget",
+    "TestProtocolRollbackAndRecheck",
+    "TestProtocolSlowCommitIsolation",
+    "TestProtocolRestartPreservesUDPWhenTCPGuardIsDamaged",
+    "TestProtocolPartialRenewals",
+    "TestProtocolConcurrentUpdateAndRestart",
     "TestReviewNetlinkByteBudget",
     "TestReviewUnconfirmedSwitchRestoresCheckpoint",
     "TestReviewRetireIncludesFinalPacket",

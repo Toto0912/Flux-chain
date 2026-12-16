@@ -3,16 +3,17 @@ import { useEffect, useState } from "react";
 import toast from "react-hot-toast";
 import type { EnginePreflightResult, preflightForwardEngine } from "@/api";
 
-type Request = () => ReturnType<typeof preflightForwardEngine>;
+type Request = (signal: AbortSignal) => ReturnType<typeof preflightForwardEngine>;
 
 export function EnginePreflight({ request, chain = false }: { request: Request | null; chain?: boolean }) {
   const [response, setResponse] = useState<{ request: Request; result?: EnginePreflightResult; error?: string }>();
   useEffect(() => {
     if (!request) return;
+    const controller = new AbortController();
     let current = true;
     const timer = window.setTimeout(async () => {
       try {
-        const res = await request();
+        const res = await request(controller.signal);
         if (current) setResponse({ request, result: res.code === 0 ? res.data : undefined, error: res.msg });
       } catch {
         if (current) {
@@ -21,7 +22,7 @@ export function EnginePreflight({ request, chain = false }: { request: Request |
         }
       }
     }, 300);
-    return () => { current = false; window.clearTimeout(timer); };
+    return () => { current = false; controller.abort(); window.clearTimeout(timer); };
   }, [request]);
 
   if (!request) return null;

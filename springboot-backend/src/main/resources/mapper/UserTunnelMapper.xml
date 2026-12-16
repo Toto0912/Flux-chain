@@ -18,6 +18,7 @@
             ut.allow_nft_network_accounting as allowNftNetworkAccounting,
             ut.status as status,
             t.name as tunnelName,
+            t.type as tunnelType,
             t.flow as tunnelFlow,
             t.in_ip as inIp,
             t.out_ip as outIp,

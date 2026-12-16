@@ -9,6 +9,7 @@ import com.admin.common.dto.NodeUpdateDto;
 import com.admin.common.lang.R;
 import com.admin.common.utils.WebSocketServer;
 import com.admin.entity.Node;
+import com.admin.service.nft.ProtocolState;
 import com.admin.entity.ForwardChain;
 import com.admin.entity.Tunnel;
 import com.admin.entity.ViteConfig;
@@ -123,6 +124,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
                 if (live != null) {
                     node.setNftLiveCapability(live.toViewMap(now));
                 }
+                node.setProtocolPending(node.getStatus() == 1 && needsProtocolSync(node, live));
             }
             if (engineEligibilityService != null) {
                 node.setNftActiveCount(counts.getOrDefault(node.getId(),0));
@@ -165,29 +167,31 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
                 if (!outside.isEmpty()) return R.err("新端口范围不包含已预留端口 " + outside);
             }
         }
-        //1.1 如果节点在线 且传入更新的 http/tls/socks 任意一项与数据库不一致，则通过 WS 通知节点更新设置
-        boolean online = WebSocketServer.online(node.getId());
-        Integer newHttp = nodeUpdateDto.getHttp();
-        Integer newTls = nodeUpdateDto.getTls();
-        Integer newSocks = nodeUpdateDto.getSocks();
-
-        boolean httpChanged = newHttp != null && !newHttp.equals(node.getHttp());
-        boolean tlsChanged = newTls != null && !newTls.equals(node.getTls());
-        boolean socksChanged = newSocks != null && !newSocks.equals(node.getSocks());
-
-        boolean protocolsChanged = httpChanged || tlsChanged || socksChanged;
-        if (protocolsChanged && !online) return R.err("节点未连接，协议设置未保存，请重试");
-        if (protocolsChanged && engineEligibilityService != null) {
-            String conflict = engineEligibilityService.checkNodeMutationConflicts(node.getId(), newHttp, newTls, newSocks);
+        int previous = ProtocolState.mask(node);
+        Integer http = nodeUpdateDto.getHttp(), tls = nodeUpdateDto.getTls(), socks = nodeUpdateDto.getSocks();
+        boolean supplied = http != null || tls != null || socks != null;
+        int desired = ProtocolState.mask(http == null ? node.getHttp() : http, tls == null ? node.getTls() : tls,
+                socks == null ? node.getSocks() : socks);
+        Long id = node.getId();
+        String session = WebSocketServer.activeSessionId(id);
+        var live = nftCapabilityRegistry == null ? null : nftCapabilityRegistry.getFreshLive(id, session);
+        boolean authorizationChanged = nodeUpdateDto.getNftEnabled() != null
+                && !Objects.equals(nodeUpdateDto.getNftEnabled(), Boolean.TRUE.equals(node.getNftEnabled()));
+        boolean protocolsChanged = desired != previous || (supplied && session != null && !authorizationChanged
+                && !"DRAINING".equals(node.getNftAdminState()) && needsProtocolSync(node, live));
+        java.util.List<Integer> families = java.util.List.of();
+        if (protocolsChanged) {
+            if (session == null) return R.err("节点未连接，协议设置未保存，请重试");
+            if (authorizationChanged || "DRAINING".equals(node.getNftAdminState()))
+                return R.err("请分开保存协议设置与 nftables 授权，迁回期间请等待迁回完成");
+            families = engineEligibilityService.managedTcpFamilies(id);
+            String conflict = engineEligibilityService.checkNodeMutationConflicts(id, desired, families);
             if (conflict != null) return R.err(conflict);
         }
-        if (nodeUpdateDto.getNftEnabled() != null) {
+        if (authorizationChanged) {
             boolean wantNft = Boolean.TRUE.equals(nodeUpdateDto.getNftEnabled());
             updateNode.setNftEnabled(wantNft);
             if (wantNft) {
-                var live = nftCapabilityRegistry != null
-                        ? nftCapabilityRegistry.getFreshLive(node.getId(), WebSocketServer.activeSessionId(node.getId()))
-                        : null;
                 updateNode.setNftAdminState(live!=null && ("READY".equals(live.getState()) || "LIMITED".equals(live.getState())) ? live.getState() : "CHECKING");
             } else {
                 int active = engineEligibilityService != null ? engineEligibilityService.countActiveNftBindingsOnNode(node.getId()) : 0;
@@ -196,12 +200,11 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
             updateNode.setNftPolicyEpoch((node.getNftPolicyEpoch() == null ? 0L : node.getNftPolicyEpoch()) + 1L);
         }
         if (protocolsChanged) {
-            JSONObject req = new JSONObject();
-            req.put("http", newHttp != null ? newHttp : node.getHttp());
-            req.put("tls", newTls != null ? newTls : node.getTls());
-            req.put("socks", newSocks != null ? newSocks : node.getSocks());
-
-            GostDto ack = WebSocketServer.setProtocol(node.getId(),req,protocolSnapshot(node),() -> updateById(updateNode));
+            updateNode.setHttp(desired & 1);
+            updateNode.setTls((desired >> 1) & 1);
+            updateNode.setSocks((desired >> 2) & 1);
+            GostDto ack = WebSocketServer.setProtocol(id, session, protocolSnapshot(updateNode), protocolSnapshot(node),
+                    families, () -> updateById(updateNode));
             if (!Objects.equals(ack.getCode(),0)) return R.err(ack.getMsg());
         } else {
             updateNode.setHttp(null); updateNode.setTls(null); updateNode.setSocks(null);
@@ -257,17 +260,9 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
                     || !Objects.equals(capJson.getLong("nodeId"), id)
                     || !Objects.equals(capJson.getString("sessionId"), WebSocketServer.activeNftSessionId(id)))
                 return R.err(409, "节点会话已变更，请重新检测");
-            var snap = nftCapabilityRegistry.updateFromNode(id, session, capJson);
-            if (snap != null) {
-                this.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Node>()
-                        .eq("id", id)
-                        .set("nft_capability_json", snap.getRawJson())
-                        .setSql("READY".equals(snap.getState())
-                                ? "nft_admin_state=IF(nft_enabled=1,'READY',nft_admin_state)"
-                                : "LIMITED".equals(snap.getState()) ? "nft_admin_state=IF(nft_enabled=1,'LIMITED',nft_admin_state)"
-                                : "nft_admin_state=IF(nft_enabled=1,'BLOCKED',nft_admin_state)"));
-                return R.ok(snap.toViewMap(System.currentTimeMillis()));
-            }
+            var snap = WebSocketServer.recordCapability(id, session, capJson, this, nftCapabilityRegistry, true);
+            if (snap == null) return R.err(409, "节点会话已变更，请重新检测");
+            return R.ok(snap.toViewMap(System.currentTimeMillis()));
         }
         return R.ok(ack.getData());
     }
@@ -348,6 +343,9 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         validatePortRange(node.getPortSta(), node.getPortEnd());
         
         // 设置默认属性
+        node.setHttp(0);
+        node.setTls(0);
+        node.setSocks(0);
         node.setSecret(IdUtil.simpleUUID());
         node.setStatus(NODE_STATUS_ACTIVE);
         
@@ -365,6 +363,13 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
      * @param nodeUpdateDto 节点更新DTO
      * @return 构建完成的更新对象
      */
+    private boolean needsProtocolSync(Node node, com.admin.service.nft.NodeNftCapabilityRegistry.CapabilitySnapshot live) {
+        if (WebSocketServer.protocolPending(node.getId())) return true;
+        if (!WebSocketServer.supportsProbe(node.getId(), "protocolStateV1")) return false;
+        return live == null || live.getProtocolState() == null
+                || !live.getProtocolState().confirms(ProtocolState.mask(node), java.util.List.of());
+    }
+
     private JSONObject protocolSnapshot(Node node) {
         JSONObject previous = new JSONObject();
         previous.put("http", node.getHttp());
@@ -526,7 +531,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         StringBuilder command = new StringBuilder();
         
         // 固定发布版本，自动获取 FluxChain 修改版节点；参数始终经过 shell 转义。
-        command.append("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.3/install.sh -o install.sh && bash ./install.sh");
+        command.append("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.4/install.sh -o install.sh && bash ./install.sh");
         
         // 处理服务器地址，如果是IPv6需要添加方括号
         String processedServerAddr = processServerAddress(viteConfig.getValue());

@@ -152,12 +152,19 @@ public class ChainPlanCompiler {
         return new ChainLayout(endpoints, paths, reservedPorts, peers);
     }
 
+    static String resourceId(long chainId, long rev, String key, String transport) {
+        String prefix = "ch-" + chainId + "-";
+        String tail = "-" + transport + "-g" + rev;
+        String id = prefix + key + tail;
+        return id.length() <= 128 ? id : prefix + "h1-" + sha256Hex(key) + tail;
+    }
+
     // Draft keys are local to the chain. The durable owner revision is allocated
     // by the deployment service before the final resource ID is constructed.
     public record ChainRule(String key, Map<String, Object> item) {
         Map<String, Object> stamp(long chainId, long rev) {
             item.put("generation", rev);
-            item.put("resourceId", "ch-" + chainId + "-" + key + "-" + item.get("transport") + "-g" + rev);
+            item.put("resourceId", resourceId(chainId, rev, key, String.valueOf(item.get("transport"))));
             return item;
         }
     }

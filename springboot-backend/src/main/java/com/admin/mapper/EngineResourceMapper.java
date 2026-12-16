@@ -9,6 +9,12 @@ import java.util.List;
 
 @Mapper
 public interface EngineResourceMapper extends BaseMapper<EngineResource> {
+    @org.apache.ibatis.annotations.Select("""
+        SELECT DISTINCT family FROM engine_resource
+        WHERE node_id=#{nodeId} AND engine='nftables' AND protocol='tcp' AND state<>'RETIRED'
+        """)
+    List<Integer> managedTcpFamilies(@Param("nodeId") long nodeId);
+
     @Insert("""
         <script>
         INSERT INTO engine_resource

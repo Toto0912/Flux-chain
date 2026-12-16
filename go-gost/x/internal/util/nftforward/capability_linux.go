@@ -81,6 +81,12 @@ func probeSystemCapabilities(ctx context.Context, instanceID string, activeVerif
 	}
 
 	if activeVerify {
+		if err := checkReservedWrites(conn, instanceID, false); err != nil {
+			rep.Features.MarkConflict = true
+			rep.State = CapUnavailable
+			rep.Reasons = append(rep.Reasons, "cannot reserve conntrack mark: "+err.Error())
+			return rep, nil
+		}
 		if err := runActiveNetlinkProbe(conn, &rep); err != nil {
 			rep.State = CapUnavailable
 			rep.Reasons = append(rep.Reasons, "controlled netlink verification failed: "+err.Error())
@@ -132,6 +138,9 @@ func probeSystemCapabilities(ctx context.Context, instanceID string, activeVerif
 	} else {
 		rep.State = CapReady
 	}
+	if activeVerify && rep.State != CapUnavailable {
+		probeProtocolFeatures(ctx, conn, &rep)
+	}
 	return rep, nil
 }
 
@@ -139,12 +148,6 @@ func runActiveNetlinkProbe(conn *nftables.Conn, rep *CapabilityReport) error {
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
 	suffix := hex.EncodeToString(rnd[:])
-
-	nl, nlErr := rawNetlinkConn(0)
-	if nlErr != nil {
-		return nlErr
-	}
-	defer nl.Close()
 
 	type famProbeResult struct {
 		ok        bool
@@ -161,6 +164,11 @@ func runActiveNetlinkProbe(conn *nftables.Conn, rep *CapabilityReport) error {
 
 	var cleanupErr error
 	testFamily := func(fam nftables.TableFamily, name string) (res famProbeResult, resultErr error) {
+		nl, nlErr := rawNetlinkConn(0)
+		if nlErr != nil {
+			return res, nlErr
+		}
+		defer nl.Close()
 		created := false
 		tbl := conn.AddTable(&nftables.Table{Family: fam, Name: name})
 		defer func() {
@@ -357,17 +365,21 @@ func runActiveNetlinkProbe(conn *nftables.Conn, rep *CapabilityReport) error {
 
 	// Probe numgen inc & random
 	var err error
-	rep.Features.NumgenInc, err = probeNumgenExpr(conn, suffix, unix.NFT_NG_INCREMENTAL)
+	family := nftables.TableFamilyIPv4
+	if !v4Res.ok {
+		family = nftables.TableFamilyIPv6
+	}
+	rep.Features.NumgenInc, err = probeNumgenExpr(conn, family, suffix, unix.NFT_NG_INCREMENTAL)
 	if err != nil {
 		return err
 	}
-	rep.Features.NumgenRandom, err = probeNumgenExpr(conn, suffix, unix.NFT_NG_RANDOM)
+	rep.Features.NumgenRandom, err = probeNumgenExpr(conn, family, suffix, unix.NFT_NG_RANDOM)
 	return err
 }
 
-func probeNumgenExpr(conn *nftables.Conn, suffix string, mode uint32) (bool, error) {
+func probeNumgenExpr(conn *nftables.Conn, family nftables.TableFamily, suffix string, mode uint32) (bool, error) {
 	name := fmt.Sprintf("fc_ng_%d_%s", mode, suffix)
-	tbl := conn.AddTable(&nftables.Table{Family: nftables.TableFamilyIPv4, Name: name})
+	tbl := conn.AddTable(&nftables.Table{Family: family, Name: name})
 	policyAccept := nftables.ChainPolicyAccept
 	ch := conn.AddChain(&nftables.Chain{
 		Table:    tbl,

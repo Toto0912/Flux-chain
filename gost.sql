@@ -581,6 +581,7 @@ CREATE TABLE IF NOT EXISTS `node_port_reservation` (
   `updated_at` bigint NOT NULL DEFAULT 0,
   PRIMARY KEY (`node_id`, `port`),
   KEY `idx_port_reservation_id` (`reservation_id`),
+  KEY `idx_port_resource_ref` (`resource_ref`, `phase`),
   KEY `idx_port_res_owner` (`owner_kind`, `owner_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
