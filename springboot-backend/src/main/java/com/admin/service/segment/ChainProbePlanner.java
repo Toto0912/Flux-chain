@@ -59,7 +59,7 @@ public final class ChainProbePlanner {
         "nodeId", "nodeName", "host", "port", "stunPort", "endpointName", "suffixKey"
     );
     private static final Set<String> ENDPOINT_FIELDS = Set.of(
-        "nodeId", "name", "port", "stunPort", "suffixKey", "suffixNodeIds", "udpServiceName", "chainName", "echoHosts", "probe"
+        "nodeId", "name", "port", "stunPort", "suffixKey", "suffixNodeIds", "udpServiceName", "chainName", "echoHosts", "probe", "targetPorts"
     );
 
     boolean isolated(String id) {

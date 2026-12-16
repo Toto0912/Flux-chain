@@ -160,6 +160,15 @@ public class NodeNftCapabilityRegistry {
         return liveCapabilities.compute(nodeId, (key, old) -> {
             if (old != null && sessionId.equals(old.getSessionId()) && old.getCapabilityRevision() > 0
                     && snap.getCapabilityRevision() <= old.getCapabilityRevision()) return old;
+            if (old!=null && old.isActiveVerified() && !snap.isActiveVerified() && old.isFresh(System.currentTimeMillis())
+                    && sessionId.equals(old.getSessionId()) && java.util.Objects.equals(old.getBootId(),snap.getBootId())
+                    && java.util.Objects.equals(old.getNetns(),snap.getNetns()) && java.util.Objects.equals(old.getInstanceId(),snap.getInstanceId())
+                    && old.getVerifiedAt()>0 && System.currentTimeMillis()-old.getVerifiedAt()<CAPABILITY_TTL_MS
+                    && !snap.isFlowtableRisk() && !snap.isMarkConflict()
+                    && ("READY".equals(snap.getState()) || "LIMITED".equals(snap.getState()))) {
+                snap.setActiveVerified(true);
+                snap.setVerifiedAt(old.getVerifiedAt());
+            }
             return snap;
         });
     }

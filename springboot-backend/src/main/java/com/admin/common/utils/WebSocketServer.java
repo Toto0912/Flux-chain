@@ -682,7 +682,6 @@ public class WebSocketServer extends TextWebSocketHandler {
             return result;
             
         } catch (InterruptedException interrupted) {
-            pendingRequests.remove(pendingKey,future);
             Thread.currentThread().interrupt();
             GostDto result=new GostDto();
             result.setMsg("调用已取消");
@@ -691,8 +690,6 @@ public class WebSocketServer extends TextWebSocketHandler {
             result.setSessionId(nodeSession.getId());
             return result;
         } catch (Exception e) {
-            // 清理请求和映射关系
-            pendingRequests.remove(pendingKey, future);
 
             GostDto result = new GostDto();
             result.setSessionId(nodeSession.getId());
@@ -709,6 +706,8 @@ public class WebSocketServer extends TextWebSocketHandler {
                 close(nodeSession);
             }
             return result;
+        } finally {
+            pendingRequests.remove(pendingKey, future);
         }
     }
 

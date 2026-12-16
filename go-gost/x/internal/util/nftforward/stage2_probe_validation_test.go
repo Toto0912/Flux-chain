@@ -177,22 +177,22 @@ func TestStage2ScopedTcpProbeAuthMatrix(t *testing.T) {
 	}
 
 	// 4. Relay mismatched NextPort rejected
-	tBadNext, _ := srvA.IssueGrant(TcpProbeGrant{Scope: scope, NextHost: "127.0.0.1", NextPort: portB + 1})
+	tBadNext, _ := srvA.registerGrant(TcpProbeGrant{Scope: scope, NextHost: "127.0.0.1", NextPort: portB + 1})
 	if _, _, err := srvA.ProbeChainDuration(context.Background(), net.JoinHostPort("127.0.0.1", itoa(portA)),
 		[]EndpointAddr{{IP: "127.0.0.1", Port: portB}}, scope, tBadNext, []string{"dummy"}, 1000); err == nil {
 		t.Fatal("expected mismatched NextPort rejection")
 	}
 
 	// 5. Missing HopTickets rejected (no silent reuse of req.Ticket)
-	tHopA, _ := srvA.IssueGrant(TcpProbeGrant{Scope: scope, NextHost: "127.0.0.1", NextPort: portB})
+	tHopA, _ := srvA.registerGrant(TcpProbeGrant{Scope: scope, NextHost: "127.0.0.1", NextPort: portB})
 	if _, _, err := srvA.ProbeChainDuration(context.Background(), net.JoinHostPort("127.0.0.1", itoa(portA)),
 		[]EndpointAddr{{IP: "127.0.0.1", Port: portB}}, scope, tHopA, nil, 1000); err == nil {
 		t.Fatal("expected missing HopTickets rejection")
 	}
 
 	// 6. Valid 2-hop TCP_CHAIN succeeds
-	tHopA2, _ := srvA.IssueGrant(TcpProbeGrant{Scope: scope, NextHost: "127.0.0.1", NextPort: portB})
-	tHopB2, _ := srvB.IssueGrant(TcpProbeGrant{Scope: scope, TargetHost: "127.0.0.1", TargetPort: targetPort})
+	tHopA2, _ := srvA.registerGrant(TcpProbeGrant{Scope: scope, NextHost: "127.0.0.1", NextPort: portB})
+	tHopB2, _ := srvB.registerGrant(TcpProbeGrant{Scope: scope, TargetHost: "127.0.0.1", TargetPort: targetPort})
 	if _, phase, err := srvA.ProbeChainDuration(context.Background(), net.JoinHostPort("127.0.0.1", itoa(portA)),
 		[]EndpointAddr{{IP: "127.0.0.1", Port: portB}}, scope, tHopA2, []string{tHopB2}, 1500); err != nil || phase != "TARGET" {
 		t.Fatalf("valid 2-hop chain failed: phase=%s err=%v", phase, err)

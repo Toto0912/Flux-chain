@@ -159,12 +159,20 @@ func runActiveNetlinkProbe(conn *nftables.Conn, rep *CapabilityReport) error {
 		objRefMap bool
 	}
 
-	testFamily := func(fam nftables.TableFamily, name string) (famProbeResult, error) {
-		var res famProbeResult
+	var cleanupErr error
+	testFamily := func(fam nftables.TableFamily, name string) (res famProbeResult, resultErr error) {
+		created := false
 		tbl := conn.AddTable(&nftables.Table{Family: fam, Name: name})
 		defer func() {
+			if !created {
+				return
+			}
 			conn.DelTable(tbl)
-			_ = conn.Flush()
+			if err := conn.Flush(); err != nil {
+				cleanupErr = fmt.Errorf("remove probe table %s: %w", name, err)
+				resultErr = cleanupErr
+				res.ok = false
+			}
 		}()
 
 		counter := &nftables.CounterObj{Table: tbl, Name: "c_vfy"}
@@ -244,9 +252,30 @@ func runActiveNetlinkProbe(conn *nftables.Conn, rep *CapabilityReport) error {
 				&expr.Lookup{SourceRegister: 1, DestRegister: 0, IsDestRegSet: true, SetName: vMap.Name, SetID: vMap.ID},
 			},
 		})
+		ipType, family, addr := nftables.TypeIPAddr, 4, []byte{192, 0, 2, 1}
+		if fam == nftables.TableFamilyIPv6 {
+			ipType, family, addr = nftables.TypeIP6Addr, 6, net.ParseIP("2001:db8::1").To16()
+		}
+		key, err := nftables.ConcatSetType(ipType, nftables.TypeInetProto, nftables.TypeInetService)
+		if err != nil {
+			return res, err
+		}
+		probeMap := &nftables.Set{Table: tbl, Name: "ip_port_vfy", IsMap: true, Concatenation: true, KeyType: key, DataType: nftables.TypeMark}
+		if err := conn.AddSet(probeMap, nil); err != nil {
+			return res, err
+		}
+		// An empty lookup is an unconditional guard. Probe NAT expressions without
+		// making the test address reachable or changing traffic on this host.
+		guard := func() []expr.Any {
+			return append(loadIPProtoPortExprs(family), &expr.Lookup{SourceRegister: 1, DestRegister: 1, IsDestRegSet: true, SetName: probeMap.Name, SetID: probeMap.ID})
+		}
+		conn.AddRule(&nftables.Rule{Table: tbl, Chain: natCh, Exprs: append(guard(), buildSingleDNATExprs(family, poolTargetSpec{IP: addr, Port: []byte{0, 80}})...)})
+		post := conn.AddChain(&nftables.Chain{Table: tbl, Name: "masq_vfy", Hooknum: nftables.ChainHookPostrouting, Priority: nftables.ChainPriorityRef(105), Type: nftables.ChainTypeNAT, Policy: &policyAccept})
+		conn.AddRule(&nftables.Rule{Table: tbl, Chain: post, Exprs: append(guard(), &expr.Masq{})})
 		if err := conn.Flush(); err != nil {
 			return res, err
 		}
+		created = true
 
 		// Probe ObjRefMap (acct_map) via raw netlink
 		keyMarkDir, _ := nftables.ConcatSetType(nftables.TypeMark, nftables.TypeCTDir)
@@ -306,6 +335,9 @@ func runActiveNetlinkProbe(conn *nftables.Conn, rep *CapabilityReport) error {
 		rep.Features.IPv6 = true
 	}
 
+	if cleanupErr != nil {
+		return cleanupErr
+	}
 	if !v4Res.ok && !v6Res.ok {
 		return v4Err
 	}
@@ -324,12 +356,16 @@ func runActiveNetlinkProbe(conn *nftables.Conn, rep *CapabilityReport) error {
 	rep.Features.ObjRefMap = base.objRefMap
 
 	// Probe numgen inc & random
-	rep.Features.NumgenInc = probeNumgenExpr(conn, suffix, unix.NFT_NG_INCREMENTAL)
-	rep.Features.NumgenRandom = probeNumgenExpr(conn, suffix, unix.NFT_NG_RANDOM)
-	return nil
+	var err error
+	rep.Features.NumgenInc, err = probeNumgenExpr(conn, suffix, unix.NFT_NG_INCREMENTAL)
+	if err != nil {
+		return err
+	}
+	rep.Features.NumgenRandom, err = probeNumgenExpr(conn, suffix, unix.NFT_NG_RANDOM)
+	return err
 }
 
-func probeNumgenExpr(conn *nftables.Conn, suffix string, mode uint32) bool {
+func probeNumgenExpr(conn *nftables.Conn, suffix string, mode uint32) (bool, error) {
 	name := fmt.Sprintf("fc_ng_%d_%s", mode, suffix)
 	tbl := conn.AddTable(&nftables.Table{Family: nftables.TableFamilyIPv4, Name: name})
 	policyAccept := nftables.ChainPolicyAccept
@@ -349,10 +385,14 @@ func probeNumgenExpr(conn *nftables.Conn, suffix string, mode uint32) bool {
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
 		},
 	})
-	err := conn.Flush()
+	if err := conn.Flush(); err != nil {
+		return false, nil
+	}
 	conn.DelTable(tbl)
-	_ = conn.Flush()
-	return err == nil
+	if err := conn.Flush(); err != nil {
+		return false, fmt.Errorf("remove probe table %s: %w", name, err)
+	}
+	return true, nil
 }
 
 func readProcBool(path string) bool {

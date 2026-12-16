@@ -123,10 +123,10 @@ func main() {
 	service.SetUseQuerySecret(config.LegacyQuerySecret || os.Getenv("FLUXCHAIN_LEGACY_QUERY_SECRET") == "1")
 	service.SetHTTPReportURL(config.Addr, config.Secret)
 	service.SetProtocolBlock(config.Http, config.Tls, config.Socks)
-	wsReporter := socket.StartWebSocketReporterWithConfig(config.Addr, config.Secret, config.Http, config.Tls, config.Socks, nodeAgentVersion)
-	defer wsReporter.Stop()
-
-	p := &program{}
+	p := &program{startReporter: func() func() {
+		reporter := socket.StartWebSocketReporterWithConfig(config.Addr, config.Secret, config.Http, config.Tls, config.Socks, nodeAgentVersion)
+		return func() { reporter.Stop() }
+	}}
 	if err := svc.Run(p); err != nil {
 		logger.Default().Fatal(err)
 	}

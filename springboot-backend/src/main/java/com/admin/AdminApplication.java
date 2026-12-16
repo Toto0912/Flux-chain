@@ -19,5 +19,14 @@ public class AdminApplication {
         SpringApplication.run(AdminApplication.class, args);
     }
 
+    @Bean
+    public org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler taskScheduler() {
+        var scheduler = new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(4);
+        scheduler.setThreadNamePrefix("panel-schedule-");
+        scheduler.setRemoveOnCancelPolicy(true);
+        return scheduler;
+    }
+
 
 }

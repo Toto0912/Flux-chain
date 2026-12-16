@@ -36,6 +36,7 @@ public class FlowController extends BaseController {
 
     @Resource
     private com.admin.service.nft.EngineAccountingService engineAccountingService;
+    @Resource private com.admin.service.nft.EngineDeploymentService deployments;
     private static final ConcurrentHashMap<String, AESCrypto> CRYPTO = new ConcurrentHashMap<>();
     @Resource ForwardChainService forwardChainService;
     @Resource CheckGostConfigAsync checkGostConfigAsync;
@@ -73,8 +74,10 @@ public class FlowController extends BaseController {
         Node node = authenticate(query, header);
         if (node == null) return ResponseEntity.status(401).body("unauthorized");
         GostConfigDto config;
-        try { config = decode(rawData, node).toJavaObject(GostConfigDto.class); }
+        JSONObject body;
+        try { body=decode(rawData,node); config=body.toJavaObject(GostConfigDto.class); }
         catch (RuntimeException e) { return ResponseEntity.badRequest().body("invalid configuration"); }
+        deployments.noteInventory(node.getId(),body);
         checkGostConfigAsync.cleanNodeConfigs(node.getId().toString(), config);
         return ResponseEntity.ok("ok");
     }

@@ -11,8 +11,26 @@ import (
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
+	"github.com/google/nftables/expr"
 	"github.com/mdlayher/netlink"
 )
+
+// Upgrade v2 tables in place, without discarding counters or token maps.
+func currentIngressRules(name string, rules []*nftables.Rule) bool {
+	switch name {
+	case "input_guard", "pre_filter", "pre_nat":
+	default:
+		return true
+	}
+	for _, rule := range rules {
+		for _, op := range rule.Exprs {
+			if ct, ok := op.(*expr.Ct); ok && ct.Key == expr.CtKeyDIRECTION {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // LiveFamilyState holds the actual kernel objects read back for one address family.
 type LiveFamilyState struct {
@@ -201,7 +219,7 @@ func readFamilyState(conn *nftables.Conn, nl *netlink.Conn, instanceID string, f
 				if rErr != nil {
 					return nil, fmt.Errorf("GetRules(%s/%s): %w", tName, bName, rErr)
 				}
-				if len(rules) == 0 {
+				if len(rules) == 0 || !currentIngressRules(bName, rules) {
 					baseOK = false
 					break
 				}
@@ -432,6 +450,24 @@ func mergeLiveIntoSnapshot(live *LiveFamilyState, snap *InspectSnapshot) {
 	}
 	for tok := range live.Drops {
 		snap.FencedTokens[tok] = true
+	}
+	for tok := range live.PeerEnforced {
+		snap.PeerEnforced[tok] = true
+	}
+	for k := range live.PeerAllow {
+		raw := []byte(k)
+		if len(raw) < 4 {
+			continue
+		}
+		tok := DecodeMarkValue(binaryutil.NativeEndian.Uint32(raw))
+		ip, ok := netip.AddrFromSlice(raw[4:])
+		if !ok {
+			continue
+		}
+		if snap.PeerAllow[tok] == nil {
+			snap.PeerAllow[tok] = map[string]bool{}
+		}
+		snap.PeerAllow[tok][NormalizeAddr(ip.String())] = true
 	}
 	for tok := range live.Leases {
 		snap.LeasedTokens[tok] = true

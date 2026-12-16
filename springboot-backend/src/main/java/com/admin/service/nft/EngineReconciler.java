@@ -9,6 +9,10 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import javax.annotation.PreDestroy;
 
 @Slf4j
 @Component
@@ -20,12 +24,37 @@ public class EngineReconciler {
     @Autowired(required = false)
     private EngineDeploymentService deploymentService;
 
+    private final AtomicBoolean running = new AtomicBoolean();
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "engine-reconcile"));
+
+    @PreDestroy
+    public void stop() {
+        worker.shutdownNow();
+    }
+
     @Scheduled(fixedDelay = 5_000L)
     public void reconcilePending() {
+        if (worker.isShutdown() || !running.compareAndSet(false, true)) return;
+        worker.execute(() -> {
+            try {
+                reconcileOnce();
+            } catch (RuntimeException e) {
+                log.warn("Engine reconciliation deferred", e);
+            } finally {
+                running.set(false);
+            }
+        });
+    }
+
+    private void reconcileOnce() {
         if (operationMapper == null || deploymentService == null) {
             return;
         }
         long now = System.currentTimeMillis();
+        operationMapper.update(null,new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<EngineOperation>()
+                .eq("phase",EngineDeploymentService.PHASE_BLOCKED)
+                .eq("failure_category",EngineDeploymentService.CAT_CLEANUP_PENDING)
+                .set("phase",EngineDeploymentService.PHASE_APPLY_UNCONFIRMED).set("retry_at",now));
         // A panel shutdown can occur between persisting a phase and sending the next command.
         // Claim only stale, unchanged rows. Normal publication updates updated_at on every phase.
         operationMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<EngineOperation>()
@@ -53,6 +82,11 @@ public class EngineReconciler {
             deploymentService.reconcileDraining();
         } catch (Exception e) {
             log.debug("reconcile draining deferred: {}", e.getMessage());
+        }
+        try {
+            deploymentService.reconcileInventory();
+        } catch (RuntimeException e) {
+            log.warn("Inventory inspection deferred", e);
         }
     }
 }

@@ -109,10 +109,42 @@ func (r *batchRunner) updateLeases(s *nftables.Set, del, add []nftables.SetEleme
 		return err
 	}
 	apply := func() error {
-		if err := r.delSetElems(s, del); err != nil {
-			return err
+		// Pair replacements by key. Each pair must fit in one Netlink transaction.
+		old := map[string]nftables.SetElement{}
+		for _, el := range del {
+			old[string(el.Key)] = el
 		}
-		if err := r.addSetElems(s, add); err != nil {
+		limit := min(r.budget.MaxElemsPerMsg*(r.budget.MaxMsgs/2), r.budget.MaxBytes/112)
+		for limit > 0 && 112*limit+256*((limit+r.budget.MaxElemsPerMsg-1)/r.budget.MaxElemsPerMsg) > r.budget.MaxBytes {
+			limit--
+		}
+		if limit == 0 && len(add) > 0 {
+			return fmt.Errorf("%s: no room for atomic lease replacement", ErrCodeInvalidPlan)
+		}
+		for i := 0; i < len(add); i += limit {
+			batch := add[i:min(i+limit, len(add))]
+			var remove []nftables.SetElement
+			for _, el := range batch {
+				if before, ok := old[string(el.Key)]; ok {
+					remove = append(remove, before)
+					delete(old, string(el.Key))
+				}
+			}
+			if err := r.delSetElems(s, remove); err != nil {
+				return err
+			}
+			if err := r.addSetElems(s, batch); err != nil {
+				return err
+			}
+			if err := r.flush(); err != nil {
+				return err
+			}
+		}
+		var remove []nftables.SetElement
+		for _, el := range old {
+			remove = append(remove, el)
+		}
+		if err := r.delSetElems(s, remove); err != nil {
 			return err
 		}
 		return r.flush()
@@ -236,6 +268,12 @@ func (r *batchRunner) initializeFamily(live *LiveFamilyState, diff *FamilyDiff) 
 	if live.Table == nil {
 		live.Table = conn.AddTable(&nftables.Table{Family: nftFam, Name: live.TableName})
 		r.addOp(128)
+		meta := &nftables.Set{Table: live.Table, Name: v2MetaSetName, KeyType: nftables.TypeInteger}
+		if err := conn.AddSet(meta, nil); err != nil {
+			return err
+		}
+		live.Sets[v2MetaSetName] = meta
+		r.addOp(256)
 		if err := r.flush(); err != nil {
 			return err
 		}
@@ -332,7 +370,12 @@ func (r *batchRunner) createObjects(live *LiveFamilyState, diff *FamilyDiff) err
 			if err := r.ensureRoom(2, 384); err != nil {
 				return err
 			}
-			tc := conn.AddChain(&nftables.Chain{Table: tbl, Name: tcName})
+			tc := live.TargetChains[tcName]
+			if tc == nil {
+				tc = conn.AddChain(&nftables.Chain{Table: tbl, Name: tcName})
+			} else {
+				conn.FlushChain(tc)
+			}
 			r.addOp(128)
 			conn.AddRule(&nftables.Rule{
 				Table: tbl,
@@ -359,7 +402,10 @@ func (r *batchRunner) createObjects(live *LiveFamilyState, diff *FamilyDiff) err
 		if err := r.ensureRoom(1, 256); err != nil {
 			return err
 		}
-		if err := conn.AddSet(vm, nil); err != nil {
+		if old := live.PoolMaps[pool.MapName]; old != nil {
+			vm = old
+			conn.FlushSet(vm)
+		} else if err := conn.AddSet(vm, nil); err != nil {
 			return err
 		}
 		r.addOp(256)
@@ -377,7 +423,12 @@ func (r *batchRunner) createObjects(live *LiveFamilyState, diff *FamilyDiff) err
 		if err := r.ensureRoom(2, 384); err != nil {
 			return err
 		}
-		pc := conn.AddChain(&nftables.Chain{Table: tbl, Name: pool.Chain})
+		pc := live.PoolChains[pool.Chain]
+		if pc == nil {
+			pc = conn.AddChain(&nftables.Chain{Table: tbl, Name: pool.Chain})
+		} else {
+			conn.FlushChain(pc)
+		}
 		r.addOp(128)
 		conn.AddRule(&nftables.Rule{
 			Table: tbl,
@@ -506,31 +557,35 @@ func addKey(s *nftables.Set, key, value []byte, enabled bool) setEdit {
 
 // Reserve the whole group before queuing any messages. A single owner/port
 // must never publish TCP and UDP in separate commits.
-func (r *batchRunner) queueGroup(bytesPerMsg int, edits ...setEdit) error {
-	n := 0
-	for _, e := range edits {
-		if len(e.del) > 0 {
-			n++
+func (r *batchRunner) queueGroup(_ int, edits ...setEdit) error {
+	// Reserve the entire logical change before queuing any chunk.
+	msgs, size := 0, 0
+	count := func(n, unit int) {
+		limit := min(r.budget.MaxElemsPerMsg, (r.budget.MaxBytes-128)/unit)
+		if n == 0 {
+			return
 		}
-		if len(e.add) > 0 {
-			n++
+		if limit < 1 {
+			msgs = r.budget.MaxMsgs + 1
+			return
 		}
+		m := (n + limit - 1) / limit
+		msgs += m
+		size += 128*m + unit*n
 	}
-	if err := r.ensureRoom(n, n*bytesPerMsg); err != nil {
+	for _, e := range edits {
+		count(len(e.del), 48)
+		count(len(e.add), 64)
+	}
+	if err := r.ensureRoom(msgs, size); err != nil {
 		return err
 	}
 	for _, e := range edits {
-		if len(e.del) > 0 {
-			if err := r.conn.SetDeleteElements(e.set, e.del); err != nil {
-				return err
-			}
-			r.addOp(bytesPerMsg)
+		if err := r.delSetElems(e.set, e.del); err != nil {
+			return err
 		}
-		if len(e.add) > 0 {
-			if err := r.conn.SetAddElements(e.set, e.add); err != nil {
-				return err
-			}
-			r.addOp(bytesPerMsg)
+		if err := r.addSetElems(e.set, e.add); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -713,7 +768,7 @@ func bootstrapV2Family(
 		acctID = sets[mapAcct].ID
 	}
 
-	if metaWasMissing || forceRebuild {
+	if metaWasMissing || forceRebuild || len(baseChains) == 0 {
 		if err := r.addSetElems(sets[v2MetaSetName], []nftables.SetElement{{Key: binaryutil.BigEndian.PutUint32(v2TemplateVersion)}}); err != nil {
 			return err
 		}
@@ -738,7 +793,9 @@ func bootstrapV2Family(
 		ch := baseChains[hd.name]
 		needInstall := ch == nil || forceRebuild
 		if ch != nil && !needInstall {
-			if rules, rErr := conn.GetRules(tbl, ch); rErr != nil || len(rules) == 0 {
+			if rules, rErr := conn.GetRules(tbl, ch); rErr != nil {
+				return rErr
+			} else if len(rules) == 0 || !currentIngressRules(hd.name, rules) {
 				needInstall = true
 			}
 		}
@@ -755,14 +812,12 @@ func bootstrapV2Family(
 				return err
 			}
 		} else if needInstall {
-			if err := r.ensureRoom(1, 128); err != nil {
+			if err := r.ensureRoom(1+len(buildBaseChainRules(family, hd.name, sets)), 128+512*len(buildBaseChainRules(family, hd.name, sets))); err != nil {
 				return err
 			}
 			conn.FlushChain(ch)
 			r.addOp(128)
-			if err := r.flush(); err != nil {
-				return err
-			}
+			// Flush and replace in the same transaction.
 		}
 		if !needInstall {
 			continue
@@ -923,21 +978,11 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
 				&expr.Verdict{Kind: expr.VerdictDrop},
 			),
-			append(append([]expr.Any{
-				&expr.Meta{Key: expr.MetaKeyIIFTYPE, Register: 1},
-				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint16(unix.ARPHRD_LOOPBACK)},
-				&expr.Fib{Register: 1, ResultADDRTYPE: true, FlagDADDR: true},
-				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL)},
-			}, loadIPProtoPortExprs(family)...),
+			append(append(matchLocalNewExprs(), loadIPProtoPortExprs(family)...),
 				&expr.Lookup{SourceRegister: 1, SetName: managedIP.Name, SetID: managedIP.ID},
 				&expr.Verdict{Kind: expr.VerdictDrop},
 			),
-			append(append([]expr.Any{
-				&expr.Meta{Key: expr.MetaKeyIIFTYPE, Register: 1},
-				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.NativeEndian.PutUint16(unix.ARPHRD_LOOPBACK)},
-				&expr.Fib{Register: 1, ResultADDRTYPE: true, FlagDADDR: true},
-				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL)},
-			}, loadProtoPortExprs()...),
+			append(append(matchLocalNewExprs(), loadProtoPortExprs()...),
 				&expr.Lookup{SourceRegister: 1, SetName: managedAny.Name, SetID: managedAny.ID},
 				&expr.Verdict{Kind: expr.VerdictDrop},
 			),

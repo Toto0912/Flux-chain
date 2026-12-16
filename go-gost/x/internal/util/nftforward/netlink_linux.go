@@ -90,6 +90,9 @@ func (b *LinuxNetlinkBackend) Apply(
 		b.lastStats.Ops += st.Ops
 		b.lastStats.NoOp = b.lastStats.NoOp && st.NoOp
 		if err != nil {
+			if b.lastStats.Batches > 0 {
+				return fmt.Errorf("%s: partial apply: %w", ErrCodeApplyUnconfirmed, err)
+			}
 			return err
 		}
 	}
@@ -128,6 +131,7 @@ func (b *LinuxNetlinkBackend) Inspect(ctx context.Context, instanceID string) (I
 		SNAT:               make(map[uint16]string),
 		Masq:               make(map[uint16]bool),
 		AcctMapped:         make(map[uint16]uint8),
+		PeerEnforced:       map[uint16]bool{}, PeerAllow: map[uint16]map[string]bool{},
 	}
 
 	baseOK := true

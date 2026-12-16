@@ -214,6 +214,9 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
         boolean changed = up != 0;
         boolean saved = Boolean.TRUE.equals(transactions.execute(tx -> {
             if (!updateById(existingTunnel)) return false;
+            intentDb.update("UPDATE engine_usage_binding SET traffic_ratio=?,flow_mode=?,updated_at=? "+
+                    "WHERE tunnel_id=? AND owner_kind='forward' AND settlement_status='ACTIVE'",
+                    existingTunnel.getTrafficRatio(),existingTunnel.getFlow(),System.currentTimeMillis(),existingTunnel.getId());
             if (changed) {
                 intentDb.update("DELETE FROM tunnel_sync WHERE tunnel_id=?", existingTunnel.getId());
                 intentDb.update("INSERT INTO tunnel_sync(tunnel_id,forward_id,generation) SELECT tunnel_id,id,? FROM forward WHERE tunnel_id=?",

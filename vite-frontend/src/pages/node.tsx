@@ -594,7 +594,7 @@ export default function NodePage() {
         void loadNodes();
       } else {
         toast.error(res.msg || (isEdit ? '更新失败' : '创建失败'));
-        if (editingNode?.nftEnabled && !form.nftEnabled) void loadNodes();
+        if ((editingNode?.nftEnabled || editingNode?.nftAdminState === 'DRAINING') && !form.nftEnabled) void loadNodes();
       }
     } catch {
       if (version === editorVersion.current) toast.error('网络错误，请重试');
@@ -719,7 +719,7 @@ export default function NodePage() {
                       <p className="text-xs text-default-500 truncate">{node.serverIp}</p>
                     </div>
                     <div className="flex items-center gap-1.5 ml-2 flex-wrap justify-end">
-                      {node.nftEnabled && (
+                {(node.nftEnabled || node.nftAdminState === 'DRAINING') && (
                         <Chip
                           color={
                             node.nftAdminState === 'READY'
@@ -1093,6 +1093,9 @@ export default function NodePage() {
                         }}
                       />
                     </div>
+                    {editingNode?.nftAdminState === 'DRAINING' && !form.nftEnabled && (
+                      <p role="status" className="text-xs text-warning">节点正在排空，仍有规则等待迁回。可重新提交以继续迁回。</p>
+                    )}
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Chip size="sm" variant="flat" color={editingNode?.nftLiveCapability?.fresh ? 'success' : 'default'}>
@@ -1156,7 +1159,7 @@ export default function NodePage() {
                 isLoading={submitLoading}
                 isDisabled={previewing}
               >
-                {submitLoading ? '提交中...' : '确定'}
+                {submitLoading ? '提交中...' : editingNode?.nftAdminState === 'DRAINING' && !form.nftEnabled ? '重试迁回' : '确定'}
               </Button>
             </ModalFooter>
           </ModalContent>

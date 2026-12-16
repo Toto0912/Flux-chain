@@ -26,9 +26,11 @@ import (
 )
 
 type program struct {
-	srvApi       service.Service
-	srvMetrics   service.Service
-	srvProfiling *http.Server
+	startReporter func() func()
+	stopReporter  func()
+	srvApi        service.Service
+	srvMetrics    service.Service
+	srvProfiling  *http.Server
 
 	cancel context.CancelFunc
 }
@@ -75,6 +77,9 @@ func (p *program) Start() error {
 	go p.reload(ctx)
 
 	xservice.StartNftCoordinator(ctx)
+	if p.startReporter != nil {
+		p.stopReporter = p.startReporter()
+	}
 
 	go func() {
 		select {
@@ -177,6 +182,9 @@ func (p *program) run(cfg *config.Config, services map[string]service.Service) e
 }
 
 func (p *program) Stop() error {
+	if p.stopReporter != nil {
+		p.stopReporter()
+	}
 	if p.cancel != nil {
 		p.cancel()
 	}

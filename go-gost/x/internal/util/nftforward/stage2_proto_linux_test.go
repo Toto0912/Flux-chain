@@ -557,6 +557,9 @@ func TestStage2ProtoBudgetSweep(t *testing.T) {
 			_ = conn.Flush()
 			conn.CloseLasting()
 			nl.Close()
+			if failErr != nil {
+				return fmt.Errorf("kernel sweep failed at %+v: %w", c, failErr)
+			}
 		}
 		return nil
 	})

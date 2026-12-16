@@ -293,16 +293,20 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
     }
 
     @Override
+    @SerializeNodePorts(boundedWait = true)
     public synchronized R setStatus(Long id, Integer status) {
         if (status == null || (status != 0 && status != 1)) return R.err("状态值无效");
         ForwardChain chain = getById(id);
         if (chain == null) return R.err("转发链不存在");
         if (hasJournal(id)) return pending(chain,"正在协调节点资源");
+        if (engineDeploymentService!=null && engineDeploymentService.awaitingConfirmation("chain",id))
+            return R.err(202,"前次部署尚未确认");
         if (Objects.equals(status, chain.getStatus())) return R.ok(chain);
         Node entry = nodeService.getById(chain.getInNodeId());
         if (entry == null) return R.err("入口节点不存在");
         if ("nftables".equals(chain.getEffectiveEngine()) && engineDeploymentService != null) {
             if (status == 0) {
+                beginJournal(chain,"pause",chain);
                 R fenceRes = engineDeploymentService.fenceForwardChain(chain, true);
                 if (fenceRes.getCode() != 0) return fenceRes;
             } else {
@@ -322,6 +326,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                         return R.err(pf.getReasons().isEmpty() ? "当前转发链不满足全链路 nftables 准入条件" : String.join("；", pf.getReasons()));
                     }
                 }
+                beginJournal(chain,"resume",chain);
                 // A paused generation cannot accept further packets. Remove only its owned conntrack entries before reusing listeners.
                 R retireRes = engineDeploymentService.retireForwardChain(id, true);
                 if (retireRes.getCode() != 0) return retireRes;
@@ -334,6 +339,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             chain.setUpdatedTime(System.currentTimeMillis());
             update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ForwardChain>().eq("id", id)
                     .set("status", status).set(status == 1, "last_probe_time", 0L).set("updated_time", chain.getUpdatedTime()));
+            clearJournal(id);
             if (status == 0) probeExecutor.cancelQueued(id);
             return R.ok(getById(id));
         }
@@ -958,8 +964,20 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         if (!Objects.equals(old.getInNodeId(),current.getInNodeId())) return 0;
         if (sameTopology(old,current)) return Objects.requireNonNullElse(old.getSelectedPathIndex(),0);
         JSONArray oldPaths = JSON.parseArray(old.getPathsJson());
-        if (oldPaths == null || oldPaths.isEmpty()) return 0;
-        List<Long> previous = pathNodes(oldPaths.getJSONObject(validPathIndex(old,oldPaths)));
+        List<Long> previous;
+        if (oldPaths==null || oldPaths.isEmpty()) {
+            List<ForwardChainDto.Hop> before=JSON.parseArray(old.getHopsJson(),ForwardChainDto.Hop.class);
+            previous=new ArrayList<>();
+            int selected=Objects.requireNonNullElse(old.getSelectedPathIndex(),0);
+            if (selected<0 || before==null) return 0;
+            for (int i=before.size()-1;i>=0;i--) {
+                List<Long> ids=before.get(i).getNodeIds();
+                if (ids==null || ids.isEmpty()) return 0;
+                previous.add(0,ids.get(selected%ids.size()));
+                selected/=ids.size();
+            }
+            if (selected!=0) return 0;
+        } else previous=pathNodes(oldPaths.getJSONObject(validPathIndex(old,oldPaths)));
         List<ForwardChainDto.Hop> groups = JSON.parseArray(current.getHopsJson(),ForwardChainDto.Hop.class);
         if (groups.size()!=previous.size()) return 0;
         int index = 0;
@@ -1471,10 +1489,29 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
     @SerializeNodePorts
     public synchronized void reconcileChains() {
         var batch = journal.queryForList("SELECT chain_id FROM chain_cleanup WHERE chain_id>? ORDER BY chain_id LIMIT 1",Long.class,cleanupCursor);
-        cleanupCursor = batch.isEmpty() ? 0 : batch.get(0);
+        // Wrap at the last visible row. An empty snapshot (e.g. before another
+        // transaction commits) must not reset a different caller's progress.
+        if (batch.isEmpty() && cleanupCursor != 0) {
+            batch = journal.queryForList("SELECT chain_id FROM chain_cleanup ORDER BY chain_id LIMIT 1", Long.class);
+        }
+        if (!batch.isEmpty()) cleanupCursor = batch.get(0);
         for (long id : batch) {
             try {
                 if (engineDeploymentService != null && engineDeploymentService.awaitingConfirmation("chain", id)) continue;
+                if (Set.of("pause","resume").contains(kind(id))) {
+                    ForwardChain current=getById(id);
+                    if (current==null) { clearJournal(id); continue; }
+                    boolean resume="resume".equals(kind(id));
+                    if (resume && Objects.equals(current.getStatus(),1) && Objects.equals(current.getDesiredRev(),current.getConfirmedRev())) {
+                        clearJournal(id);
+                        continue;
+                    }
+                    // A failed resume must return to a known paused state.
+                    if (engineDeploymentService==null || engineDeploymentService.fenceForwardChain(current,true).getCode()!=0) continue;
+                    if (update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ForwardChain>()
+                            .eq("id",id).set("status",0))) clearJournal(id);
+                    continue;
+                }
                 if ("delete".equals(kind(id)) && engineDeploymentService != null
                         && engineDeploymentService.retireForwardChain(id, true).getCode() != 0) continue;
                 if (!drain(id)) continue;
@@ -2274,7 +2311,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         scope.put("deploymentId", "op-chain-" + chain.getId() + "-" + rev);
         scope.put("revision", rev);
         scope.put("roundId", roundId);
-        scope.put("session", "");
+        scope.put("session", WebSocketServer.activeNftSessionId(entryId));
         scope.put("source", entryId);
         scope.put("destination", 0L);
         scope.put("suffix", suffixKey == null ? "" : suffixKey);

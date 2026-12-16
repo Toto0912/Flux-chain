@@ -103,29 +103,18 @@ public class QuotaPauseService {
         java.util.Set<String> issues=new java.util.LinkedHashSet<>();
         Result result;
         if(op!=null){
-            if ("nftables".equals(rule != null ? rule.getEffectiveEngine() : null)
-                    || "nftables".equals(rule != null ? rule.getForwardEngine() : null)) {
-                Tunnel tunnel = rule != null ? tunnels.getById(rule.getTunnelId()) : null;
-                if (engineDeploymentService != null && tunnel != null && tunnel.getInNodeId() != null) {
-                    com.admin.common.lang.R retireRes = engineDeploymentService.retireForward(
-                            rule.getId(), tunnel.getInNodeId(), "remove".equals(op.type()));
-                    if (retireRes.getCode() == 0) {
-                        for (var resource : intents.resources(op)) {
-                            intents.confirmed(id, op.token(), resource.bit());
-                        }
-                        result = Result.CONFIRMED;
-                    } else {
-                        issues.add(retireRes.getMsg());
-                        result = Result.FAILED;
-                    }
-                } else {
+            // Never infer the engine from the old row. It may already be gone, or
+            // the candidate listener may have been created before cancellation.
+            if (rule == null) intents.normalizeDetached(id,op);
+            result = Result.CONFIRMED;
+            if (engineDeploymentService != null) {
+                var retired = engineDeploymentService.retireAllForwards(id);
+                if (retired.getCode() != 0) {
+                    issues.add(retired.getMsg());
                     result = Result.FAILED;
-                    issues.add("nftables 规则待核实或缺少隧道信息");
                 }
-            } else {
-                if(rule==null)intents.normalizeDetached(id,op);
-                result=clean(id,op,issues);
             }
+            result = result.merge(clean(id,op,issues));
         }else{
             if(rule==null)return;
             Tunnel tunnel=tunnels.getById(rule.getTunnelId());

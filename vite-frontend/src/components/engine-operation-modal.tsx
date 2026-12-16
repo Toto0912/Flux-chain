@@ -63,13 +63,15 @@ const PHASE_COLOR: Record<string, 'success' | 'warning' | 'danger' | 'primary' |
 };
 
 export function EngineOperationModal({
-  operationId,
+  operationId: initialId,
   desiredEngine,
   effectiveEngine,
   nodeNames,
   onClose,
   onCompleted,
 }: EngineOperationModalProps) {
+  const [follow, setFollow] = useState<{ from: string; to: string }>();
+  const operationId = initialId && follow?.from === initialId ? follow.to : initialId;
   const [loading, setLoading] = useState(false);
   const [acting, setActing] = useState(false);
   const [opData, setOpData] = useState<any>(null);
@@ -153,6 +155,21 @@ export function EngineOperationModal({
       const action = rollback ? rollbackEngineOperation : retryEngineOperation;
       const res = await action(operationId, opData.rev);
       if (id !== actionVersion.current) return;
+      if (res.transportError) {
+        toast.error('未收到操作回执，请核实最新状态');
+        onCompleted?.();
+        await load();
+        return;
+      }
+      const nextId = res.data?.opId;
+      if (!rollback && initialId && typeof nextId === 'string' && nextId && nextId !== operationId) {
+        setFollow({ from: initialId, to: nextId });
+        onCompleted?.();
+        if (res.code === 0) toast.success('已重新提交操作');
+        else if (res.code === 202) toast(res.msg || '正在核实节点状态');
+        else toast.error(res.msg || '重试失败');
+        return;
+      }
       if (res.code === 202) {
         toast(res.msg || '正在核实节点状态');
         onCompleted?.();
@@ -167,6 +184,7 @@ export function EngineOperationModal({
       }
     } catch {
       if (id === actionVersion.current) {
+        onCompleted?.();
         toast.error('未收到操作回执，请核实最新状态');
         await load();
       }

@@ -109,10 +109,6 @@ CREATE TABLE `speed_limit` (
   `telegram_notify_expire_days` int(10) NOT NULL DEFAULT 3,
   `telegram_notify_remain_flow_gb` int(10) NOT NULL DEFAULT 5,
   UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
-  `nft_enabled` tinyint(1) NOT NULL DEFAULT '0',
-  `nft_admin_state` varchar(16) NOT NULL DEFAULT 'OFF',
-  `nft_policy_epoch` bigint(20) NOT NULL DEFAULT '0',
-  `nft_capability_json` longtext NULL,
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -185,10 +181,6 @@ CREATE TABLE `user` (
   `telegram_notify_expire_days` int(10) NOT NULL DEFAULT 3,
   `telegram_notify_remain_flow_gb` int(10) NOT NULL DEFAULT 5,
   UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
-  `nft_enabled` tinyint(1) NOT NULL DEFAULT '0',
-  `nft_admin_state` varchar(16) NOT NULL DEFAULT 'OFF',
-  `nft_policy_epoch` bigint(20) NOT NULL DEFAULT '0',
-  `nft_capability_json` longtext NULL,
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -567,12 +559,14 @@ CREATE TABLE IF NOT EXISTS `engine_resource` (
   `engine` varchar(16) NOT NULL DEFAULT 'nftables',
   `state` varchar(24) NOT NULL,
   `lease_until` bigint NOT NULL DEFAULT 0,
+  `meter_blocked` tinyint(1) NOT NULL DEFAULT 0,
   `meter_epoch` bigint NOT NULL DEFAULT 0,
   `binding_id` varchar(64) NULL,
   `updated_at` bigint NOT NULL DEFAULT 0,
   PRIMARY KEY (`node_id`, `resource_id`),
   KEY `idx_engine_res_owner` (`owner_kind`, `owner_id`),
   KEY `idx_engine_res_node_port` (`node_id`, `port`),
+  KEY `idx_engine_lease` (`engine`, `state`, `lease_until`),
   KEY `idx_engine_res_state` (`state`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -586,6 +580,7 @@ CREATE TABLE IF NOT EXISTS `node_port_reservation` (
   `phase` varchar(24) NOT NULL,
   `updated_at` bigint NOT NULL DEFAULT 0,
   PRIMARY KEY (`node_id`, `port`),
+  KEY `idx_port_reservation_id` (`reservation_id`),
   KEY `idx_port_res_owner` (`owner_kind`, `owner_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

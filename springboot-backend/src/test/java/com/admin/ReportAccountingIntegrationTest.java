@@ -46,6 +46,7 @@ class ReportAccountingIntegrationTest {
     @Resource QuotaPauseService pauses;
     final List<WebSocketSession> peers = new ArrayList<>();
 
+    private String inspectTarget;
     private java.util.function.BiConsumer<JSONObject,Runnable> deliverReply = (command,reply) -> reply.run();
     private java.util.function.Consumer<JSONObject> onCommand = command -> {};
     private java.util.function.Predicate<JSONObject> rejectCommand=command->false;
@@ -74,6 +75,25 @@ class ReportAccountingIntegrationTest {
                     var receipts=new JSONObject();
                     command.getJSONObject("data").getJSONArray("services").forEach(name->receipts.put(name.toString(),"absent"));
                     reply.put("data",receipts);
+                }
+            if(java.util.Set.of("NftRetirePlan","NftFenceService").contains(command.getString("type"))){
+                var d = command.getJSONObject("data"); boolean fence="fence".equals(d.getString("action"));
+                d.put("phase",fence?"FENCED":"RETIRED");d.put("success",true);
+                d.put("revision",d.getLongValue("revision"));d.put("policyEpoch",d.getLongValue("policyEpoch"));
+                d.put("resourceResults",d.getJSONArray("resourceIds").stream().map(rid->Map.of("resourceId",rid,"activeFlows",0,"present",fence,"fenced",fence)).toList());
+                reply.put("data",d);
+            }
+                if ("NftInspectPlan".equals(command.getString("type"))) {
+                    var d = command.getJSONObject("data");
+                    d.putAll(Map.of("instanceId","lab","bootId","boot","netns","ns","phase","INSPECTED",
+                            "success",true,"complete",true,"actualDigest","sha256:"+"1".repeat(64)));
+                    d.put("resourceResults",d.getJSONArray("resourceIds").stream().map(rid -> {
+                        if (inspectTarget==null) return Map.of("resourceId",rid,"present",false);
+                        return Map.of("resourceId",rid,"present",true,"verified",true,"fenced",false,"state","active",
+                                "generation",2,"policyEpoch",1,"leaseRemaining",30,"leaseUntil",System.currentTimeMillis()+30000L,
+                                "observedTarget",rid.toString().contains("-tcp-") ? "192.0.2.7:19141" : inspectTarget);
+                    }).toList());
+                    reply.put("data",d);
                 }
                 reply.put("requestId",command.getString("requestId"));
                 JSONObject wrapped = new JSONObject();
@@ -1427,6 +1447,206 @@ class ReportAccountingIntegrationTest {
         deliverReply=(cmd,reply)->reply.run();
         for(int pass=0;pass<4;pass++) svc.reconcileChains();
         assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM forward_chain WHERE id=?",Integer.class,id));
+    }
+
+    @Resource com.admin.service.nft.NodePortReservationService portReservations;
+    @Resource com.admin.service.nft.EngineLeaseScheduler leaseScheduler;
+    @Resource com.admin.service.nft.EngineAccountingService nftAccounting;
+
+    @Test void conflictingSecondReservationRollsBackFirstInsert() {
+        var tx = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        tx.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tx.executeWithoutResult(s -> db.update("INSERT INTO node_port_reservation(node_id, port, owner_kind, owner_id, reservation_id, phase) "+
+                "VALUES(98302,39441,'forward',5841,'conflict-test','ACTIVE')"));
+        try {
+            var ports = new java.util.LinkedHashMap<Long,java.util.Collection<Integer>>();
+            ports.put(98301L,List.of(39441));
+            ports.put(98302L,List.of(39441));
+            try {
+                Boolean reserved=tx.execute(s -> portReservations.reservePorts("chain",9540,"op-chain-9540-1",ports,"PREPARING"));
+                assertFalse(Boolean.TRUE.equals(reserved));
+            } catch (org.springframework.transaction.UnexpectedRollbackException expected) {
+                // The reservation service explicitly marked the transaction rollback-only.
+            }
+            // A fresh transaction must see no committed partial reservation.
+            Integer partial = tx.execute(s -> db.queryForObject(
+                    "SELECT COUNT(*) FROM node_port_reservation WHERE node_id=98301 AND port=39441",Integer.class));
+            assertEquals(0,partial);
+        } finally {
+            tx.executeWithoutResult(s -> db.update("DELETE FROM node_port_reservation WHERE reservation_id='conflict-test' AND node_id=98302"));
+        }
+    }
+
+    private void seedNftListener() {
+        db.update("UPDATE user_tunnel SET allow_nft_network_accounting=1 WHERE id=7830");
+        db.update("UPDATE tunnel SET type=1,tcp_listen_addr='0.0.0.0',udp_listen_addr='0.0.0.0' WHERE id=7820");
+        db.update("UPDATE forward SET effective_engine='nftables',forward_engine='nftables',in_port=19117 WHERE id=7840");
+        db.update("INSERT INTO engine_usage_binding(binding_id,owner_kind,owner_id,forward_id,user_id,user_tunnel_id,tunnel_id,node_id) "+
+                "VALUES ('test-meter','forward',7840,7840,7810,7830,7820,7801)");
+        db.update("INSERT INTO engine_resource(node_id,resource_id,owner_kind,owner_id,role,protocol,port,state,meter_epoch,binding_id) "+
+                "VALUES(7801,'test-tcp','forward',7840,'forward','tcp',19117,'active',1,'test-meter')");
+        db.update("INSERT INTO node_port_reservation(node_id,port,owner_kind,owner_id,reservation_id,phase) VALUES(7801,19117,'forward',7840,'test-op','ACTIVE')");
+        sqlSession.clearCache();
+    }
+
+    @Test void detachedForwardKeepsItsCleanupUntilFencedAndRetired() throws Exception {
+        seedNftListener();
+        var commands = new ArrayList<JSONObject>();
+        peer(7801,commands).getAttributes().put("nftPlanV1",true);
+        var admin = users.getOne(new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<User>().eq("role_id",0).last("LIMIT 1"));
+        assertEquals(0,action("forward/force-delete",Map.of("id",7840),admin));
+        var types = commands.stream().map(c->c.getString("type")).toList();
+        assertTrue(types.containsAll(List.of("NftFenceService","NftRetirePlan")));
+        assertNull(intents.operation(7840));
+        assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM engine_resource WHERE owner_id=7840",Integer.class));
+        assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM node_port_reservation WHERE owner_id=7840",Integer.class));
+        assertEquals("FROZEN",db.queryForObject("SELECT settlement_status FROM engine_usage_binding WHERE binding_id='test-meter'",String.class));
+    }
+
+    @Test void renewalCannotOutliveGrant() throws Exception {
+        seedNftListener();
+        var commands = new java.util.concurrent.CopyOnWriteArrayList<JSONObject>();
+        peer(7801,commands).getAttributes().put("nftPlanV1",true);
+        long expiry = System.currentTimeMillis()+5000;
+        db.update("UPDATE user_tunnel SET exp_time=? WHERE id=7830",expiry);
+        leaseScheduler.renewActiveLeases();
+        for(int i=0; i<100 && commands.isEmpty(); i++) Thread.sleep(20);
+        assertFalse(commands.isEmpty());
+        assertEquals("NftRenewLease",commands.get(0).getString("type"));
+        assertEquals(expiry,commands.get(0).getJSONObject("data").getLongValue("leaseUntil"));
+    }
+
+    @Test void meterCannotAdvanceFromAnotherInstance() {
+        seedNftListener();
+        for (int seq=1;seq<=2;seq++) {
+            var sample=JSONObject.of("nodeId",7801,"resourceId","test-tcp","bindingId","test-meter","instanceId","instance-"+seq);
+            sample.putAll(Map.of("meterEpoch",1,"policyEpoch",1,"seq",seq,"rawD",String.valueOf(100*seq),
+                    "rawU","0","sampledAt",System.currentTimeMillis(),"meterBasis","nft_ip_bytes"));
+            sample.put("digest",org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    com.admin.service.nft.EngineAccountingService.class,"usageDigest",sample));
+            assertEquals(seq==1,nftAccounting.processUsageV2(7801,sample).getCode()==0);
+        }
+        assertEquals("instance-1",db.queryForObject("SELECT instance_id FROM engine_usage_cursor WHERE node_id=7801",String.class));
+        assertEquals(1,db.queryForObject("SELECT last_seq FROM engine_usage_cursor WHERE node_id=7801",Integer.class));
+        assertEquals(1,db.queryForObject("SELECT meter_blocked FROM engine_resource WHERE resource_id='test-tcp'",Integer.class));
+    }
+
+    @Resource com.admin.service.nft.EngineDeploymentService nftDeploy;
+
+    @Test void pairSwitchKeepsFullCommandIdentityWhenAckIsInconclusive() throws Exception {
+        var chain=new com.admin.entity.ForwardChain();
+        chain.setId(7850L);
+        chain.setStatus(1);
+        chain.setDesiredRev(2L);
+        chain.setConfirmedRev(2L);
+        chain.setPolicyEpoch(1L);
+        var node=new com.admin.entity.Node();
+        node.setId(7801L);
+        var items=new ArrayList<JSONObject>();
+        for (String proto:List.of("tcp","udp")) {
+            String rid="ch-7850-entry-"+proto+"-g2";
+            items.add(JSONObject.of("resourceId",rid));
+            db.update("INSERT INTO engine_resource(node_id,resource_id,owner_kind,owner_id,role,protocol,port,state,generation,policy_epoch,op_id) "+
+                    "VALUES (7801,?,'chain',7850,'entry',?,19139,'active',2,1,'test-switch')",rid,proto);
+        }
+        db.update("INSERT INTO engine_operation(op_id,owner_kind,owner_id,rev,operation_kind,phase,new_plan) "+
+                "VALUES('test-switch','chain',7850,2,'create','CONFIRMED',?)",JSONObject.of("nodePlanItems",Map.of("7801",items)).toJSONString());
+        var commands=new ArrayList<JSONObject>();
+        var socket=peer(7801,commands);
+        socket.getAttributes().put("nftPlanV1",true);
+        capabilities.updateFromNode(7801,socket.getId(),JSONObject.of("instanceId","lab","bootId","boot","netns","ns"));
+        inspectTarget="192.0.2.8:19141";
+        assertNotEquals(0,nftDeploy.updateChainEntryNextHop(chain,node,"192.0.2.7",19141).getCode());
+        assertEquals(2,commands.size());
+        var payload=commands.get(0).getJSONObject("data");
+        assertTrue(payload.getString("commandId").startsWith("switch-"));
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM engine_operation_command WHERE op_id='test-switch' "+
+                "AND command_id=? AND step_id=? AND phase='APPLY_UNCONFIRMED'",Integer.class,payload.getString("commandId"),payload.getString("stepId")));
+        assertEquals(2,db.queryForObject("SELECT COUNT(*) FROM engine_resource WHERE owner_id=7850 AND target_json IS NULL",Integer.class));
+        // A second request loses the same ACK, but both live kernel rows
+        // now confirm the destination and the remaining lease.
+        inspectTarget="192.0.2.7:19141";
+        assertEquals(0,nftDeploy.updateChainEntryNextHop(chain,node,"192.0.2.7",19141).getCode());
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM engine_operation_command WHERE op_id='test-switch' "+
+                "AND phase='CONFIRMED'",Integer.class));
+        assertEquals(2,db.queryForObject("SELECT COUNT(*) FROM engine_resource WHERE owner_id=7850 AND target_json LIKE '%19141%' "+
+                "AND lease_until BETWEEN ? AND ?",Integer.class,System.currentTimeMillis(),System.currentTimeMillis()+35000L));
+    }
+
+    @Test void unresolvedCounterGapBlocksRenewalWithoutCharging() {
+        seedNftListener();
+        var sample=JSONObject.of("nodeId",7801,"resourceId","test-tcp","bindingId","test-meter","instanceId","instance-1");
+        sample.putAll(Map.of("meterEpoch",1,"policyEpoch",1,"seq",1,"rawD","123","rawU","0","sampledAt",System.currentTimeMillis(),
+                "meterBasis","nft_ip_bytes","counterGap",true));
+        sample.put("digest",org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.admin.service.nft.EngineAccountingService.class,"usageDigest",sample));
+        assertNotEquals(0,nftAccounting.processUsageV2(7801,sample).getCode());
+        assertEquals(1,db.queryForObject("SELECT meter_blocked FROM engine_resource WHERE resource_id='test-tcp'",Integer.class));
+        assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM engine_usage_cursor WHERE resource_id='test-tcp'",Integer.class));
+    }
+
+    @Resource com.admin.service.nft.NodeNftCapabilityRegistry capabilities;
+    @Test void onlyCompleteInventoryFromCurrentInstanceTriggersInspection() throws Exception {
+        seedNftListener();
+        db.update("UPDATE engine_resource SET lease_until=? WHERE resource_id='test-tcp'", System.currentTimeMillis()+30000L);
+        var commands=new java.util.concurrent.CopyOnWriteArrayList<JSONObject>();
+        var session=peer(7801,commands);
+        session.getAttributes().put("nftPlanV1",true);
+        capabilities.updateFromNode(7801,session.getId(),JSONObject.of("instanceId","lab","bootId","boot","netns","ns"));
+        var body=JSONObject.of("nftResources",List.of(),"nftInventoryComplete",false,"nftInstanceId","lab");
+        nftDeploy.noteInventory(7801,body);
+        body.put("nftInventoryComplete",true);
+        body.put("nftInstanceId","other");
+        nftDeploy.noteInventory(7801,body);
+        nftDeploy.reconcileInventory();
+        assertTrue(commands.isEmpty());
+        body.put("nftInstanceId","lab");
+        nftDeploy.noteInventory(7801,body);
+        assertTrue(commands.isEmpty());
+        nftDeploy.reconcileInventory();
+        for (int i=0;i<50 && commands.isEmpty();i++) Thread.sleep(20);
+        assertEquals("NftInspectPlan",commands.get(0).getString("type"));
+        assertEquals(0L,db.queryForObject("SELECT lease_until FROM engine_resource WHERE resource_id='test-tcp'",Long.class));
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM node_port_reservation WHERE owner_id=7840",Integer.class));
+    }
+
+    @Test void preparationFailureRollsBackPortBindingAndVersionBeforeSend() {
+        var fresh = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        fresh.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        var outside = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        outside.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+        fresh.executeWithoutResult(s -> {
+            db.update("INSERT INTO tunnel(id,name,in_node_id,in_ip,out_node_id,out_ip,type,flow,created_time,updated_time,status) "+
+                    "VALUES(98720,'preparation',98701,'127.0.0.1',98701,'127.0.0.1',1,1,1,1,1)");
+            db.update("INSERT INTO forward(id,user_id,user_name,name,tunnel_id,in_port,remote_addr,created_time,updated_time,status) "+
+                    "VALUES(98740,1,'admin','preparation',98720,39010,'192.0.2.1:443',1,1,1)");
+            db.update("INSERT INTO engine_operation(op_id,owner_kind,owner_id,rev,operation_kind,phase) "+
+                    "VALUES('op-fwd-98740-1','forward',98740,1,'create','FAILED')");
+        });
+        try {
+            outside.executeWithoutResult(s -> {
+                var f=new com.admin.entity.Forward();
+                f.setId(98740L); f.setUserId(1); f.setTunnelId(98720); f.setStatus(1);
+                f.setInPort(39010); f.setRemoteAddr("192.0.2.1:443");
+                var t=new com.admin.entity.Tunnel();
+                t.setId(98720L); t.setInNodeId(98701L); t.setFlow(1);
+                t.setTcpListenAddr("[::]"); t.setUdpListenAddr("[::]");
+                var n=new com.admin.entity.Node(); n.setId(98701L);
+                assertTrue(nftDeploy.deployOrdinaryForward(f,t,n,"create").getMsg().contains("未向节点下发"));
+                assertEquals(0L,db.queryForObject("SELECT desired_rev FROM forward WHERE id=98740",Long.class));
+                assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM engine_usage_binding WHERE owner_id=98740",Integer.class));
+                assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM node_port_reservation WHERE node_id=98701",Integer.class));
+            });
+        } finally {
+            fresh.executeWithoutResult(s -> {
+                db.update("DELETE FROM engine_operation WHERE op_id='op-fwd-98740-1'");
+                db.update("DELETE FROM engine_owner_floor WHERE owner_kind='forward' AND owner_id=98740");
+                db.update("DELETE FROM node_port_reservation WHERE node_id=98701 AND owner_id=98740");
+                db.update("DELETE FROM engine_usage_binding WHERE owner_kind='forward' AND owner_id=98740");
+                db.update("DELETE FROM forward WHERE id=98740");
+                db.update("DELETE FROM tunnel WHERE id=98720");
+            });
+        }
     }
 
     @BeforeEach void fixtures() {

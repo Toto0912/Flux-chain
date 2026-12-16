@@ -24,6 +24,9 @@ func listConntrack(ctx context.Context) ([]ConntrackFlow, error) {
 			return nil, err
 		}
 		sessions, err := nfct.Dump(ct.Conntrack, fam)
+		if fam == ct.IPv6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP)) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

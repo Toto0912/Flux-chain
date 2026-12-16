@@ -110,9 +110,10 @@ type WebSocketReporter struct {
 	connected     bool
 	encryptedPeer bool
 
-	connMutex       sync.Mutex        // 新增：连接状态锁
-	aesCrypto       *crypto.AESCrypto // 新增：AES加密器
-	probeDispatcher *boundedProbeDispatcher
+	connMutex              sync.Mutex        // 新增：连接状态锁
+	aesCrypto              *crypto.AESCrypto // 新增：AES加密器
+	probeDispatcher        *boundedProbeDispatcher
+	nftControl, nftChanges *boundedProbeDispatcher
 }
 
 // NewWebSocketReporter 创建一个新的WebSocket报告器
@@ -139,6 +140,7 @@ func NewWebSocketReporter(serverURL string, secret string) *WebSocketReporter {
 
 		aesCrypto:       aesCrypto,
 		probeDispatcher: newBoundedProbeDispatcher(ctx, 16),
+		nftControl:      newBoundedProbeDispatcher(ctx, 4), nftChanges: newBoundedProbeDispatcher(ctx, 1),
 	}
 }
 
@@ -335,6 +337,9 @@ func chainTargets() (map[string]string, map[string]string) {
 			targets[k] = v
 		}
 	}
+	for k, v := range nftforward.DefaultCoordinator().FIFOTargets() {
+		fifo[k] = v
+	}
 	return targets, fifo
 }
 
@@ -466,6 +471,9 @@ func (w *WebSocketReporter) handleReceivedMessage(messageType int, message []byt
 		if (cmd.Type == "PrepareChainSegmentV1" || cmd.Type == "ProbeChainSegmentV1") && (!encryptedWrapper.Encrypted || len(message) > 8192) {
 			return
 		}
+		if strings.HasPrefix(cmd.Type, "Nft") && !encryptedWrapper.Encrypted {
+			return
+		}
 		if cmd.Type != "call" {
 			w.dispatchCommand(cmd)
 		}
@@ -478,6 +486,19 @@ func (w *WebSocketReporter) handleReceivedMessage(messageType int, message []byt
 // Keep configuration commands on the ordered reader, but run slow diagnostics
 // separately with bounded admission so pause/update/delete remain responsive.
 func (w *WebSocketReporter) dispatchCommand(cmd CommandMessage) {
+	var worker *boundedProbeDispatcher
+	switch cmd.Type {
+	case "NftRenewLease", "NftFenceService":
+		worker = w.nftControl
+	case "NftPreparePlan", "NftActivatePlan", "NftRetirePlan", "NftInspectPlan", "NftAbortPlan":
+		worker = w.nftChanges
+	}
+	if worker != nil {
+		if !worker.trySubmit(func() { w.routeCommand(cmd) }) {
+			w.sendResponse(CommandResponse{Type: cmd.Type + "Response", RequestId: cmd.RequestId, ErrorKind: "BUSY", Success: false, Message: "节点配置任务繁忙"})
+		}
+		return
+	}
 	if !isProbeCommand(cmd.Type) {
 		w.routeCommand(cmd)
 		return
@@ -1398,6 +1419,15 @@ func (w *WebSocketReporter) handleNftPlanCommand(cmdType string, data interface{
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, fmt.Errorf("invalid nft plan request: %w", err)
 	}
+	if (cmdType == "NftPreparePlan" || cmdType == "NftActivatePlan") && req.PlanDigest != "" {
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return nil, err
+		}
+		if req.PlanDigest != nftforward.WirePlanDigest(req.Action, req.Revision, req.PolicyEpoch, fields["items"]) || req.PlanDigest != req.RequestDigest {
+			return nil, errors.New("plan digest mismatch")
+		}
+	}
 	coord := nftforward.DefaultCoordinator()
 	if req.Schema < 2 && req.NodeID > 0 {
 		coord.SetNodeIdentity(req.NodeID, req.SessionID)
@@ -1421,6 +1451,9 @@ func (w *WebSocketReporter) handleNftPlanCommand(cmdType string, data interface{
 		receipt = coord.RenewLease(w.ctx, req)
 	default:
 		return nil, fmt.Errorf("unsupported nft command: %s", cmdType)
+	}
+	if receipt.Success && req.PlanDigest != "" && (cmdType == "NftPreparePlan" || cmdType == "NftActivatePlan") {
+		receipt.BindReadback()
 	}
 	if !receipt.Success {
 		msg := receipt.Message

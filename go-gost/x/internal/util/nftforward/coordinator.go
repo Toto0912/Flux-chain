@@ -92,7 +92,7 @@ func NewCoordinator(backend Backend, journal *JournalStore, probeSecret []byte) 
 	}
 	corrupt := false
 	var corruptErr error
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
 		corrupt = true
 		corruptErr = err
 		st = newEmptyLocalState()
@@ -126,6 +126,11 @@ func NewCoordinator(backend Backend, journal *JournalStore, probeSecret []byte) 
 		}
 		st.Tokens = tokens.Snapshot()
 	}
+	if !corrupt && journal != nil && journal.Path() != "" {
+		if err := sealLegacyFiles(journal.Path()); err != nil {
+			corrupt, corruptErr = true, err
+		}
+	}
 	c := &Coordinator{
 		backend:        backend,
 		journal:        journal,
@@ -137,7 +142,7 @@ func NewCoordinator(backend Backend, journal *JournalStore, probeSecret []byte) 
 		tokens:         tokens,
 		tcpProbe:       NewScopedTcpProbeServer(probeSecret),
 		capRevision:    1,
-		lastClockSec:   time.Now().Unix(),
+		lastClockSec:   max(st.LastClockSec, time.Now().Unix()),
 	}
 	return c
 }
@@ -176,6 +181,7 @@ func (c *Coordinator) ResetSession(nodeID int64, sessionID string) {
 		c.nodeID = nodeID
 	}
 	if c.sessionID != sessionID {
+		c.tcpProbe.ResetSession(sessionID)
 		c.cap = CapabilityReport{}
 		c.capRevision++
 	}
@@ -225,6 +231,7 @@ func (c *Coordinator) Start(ctx context.Context) {
 		return
 	}
 	now := time.Now().UnixMilli()
+	clockRollback := now/1000 < c.lastClockSec-5
 	var probePorts []struct {
 		ip   string
 		port int
@@ -234,6 +241,20 @@ func (c *Coordinator) Start(ctx context.Context) {
 		fencedMap[t] = true
 	}
 	expiredChanged := false
+	// A previous fence may have reached the kernel while the checkpoint disk was full.
+	if c.backend != nil && len(c.state.Items) > 0 {
+		snap, err := c.backend.Inspect(runCtx, c.state.InstanceID)
+		if err != nil {
+			c.journalCorrupt, c.journalErr = true, err
+			c.mu.Unlock()
+			return
+		}
+		for tok, blocked := range snap.FencedTokens {
+			if blocked {
+				fencedMap[tok] = true
+			}
+		}
+	}
 	for rid, pi := range c.state.Items {
 		if pi.State != "retired" && !pi.Item.Draining && pi.Item.ProbePort > 0 {
 			probePorts = append(probePorts, struct {
@@ -241,7 +262,7 @@ func (c *Coordinator) Start(ctx context.Context) {
 				port int
 			}{pi.Item.Listen.IP, pi.Item.ProbePort})
 		}
-		if (pi.State == "active" || pi.State == "draining") && !pi.Item.Paused && pi.LeaseUntil <= now {
+		if (pi.State == "active" || pi.State == "draining") && !pi.Item.Paused && (clockRollback || fencedMap[pi.Token] || pi.LeaseUntil <= now) {
 			pi.Item.Paused = true
 			pi.State = "paused"
 			c.state.Items[rid] = pi
@@ -268,8 +289,8 @@ func (c *Coordinator) Start(ctx context.Context) {
 			restoreError = err
 		}
 	}
-	if restoreError == nil && len(c.state.Items) > 0 && c.backend != nil {
-		appliedList, leaseMap := buildAppliedList(c.state.Items, time.Now().UnixMilli())
+	if restoreError == nil && (len(c.state.Items) > 0 || len(c.state.PendingIntents) > 0) && c.backend != nil {
+		appliedList, leaseMap := c.state.kernelPlan(time.Now().UnixMilli(), "")
 		if err := c.backend.Apply(runCtx, c.state.InstanceID, appliedList, fenced, leaseMap); err != nil {
 			restoreError = err
 		}
@@ -536,6 +557,9 @@ func (c *Coordinator) checkPlanRevision(ctx context.Context, req PlanRequest, re
 	if c.journalCorrupt {
 		return receipt.reject(ErrCodeJournalFailed, ErrCatDefiniteNotApplied, fmt.Sprintf("local journal/wal corrupted: %v", c.journalErr))
 	}
+	if time.Now().Unix() < c.lastClockSec-5 {
+		return receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "clock rollback detected")
+	}
 	if c.authNodeID > 0 && (req.Schema >= 2 || req.NodeID > 0) && req.NodeID != c.authNodeID {
 		return receipt.reject(ErrCodeAuthError, ErrCatAuthError, fmt.Sprintf("nodeId mismatch: authenticated=%d request=%d", c.authNodeID, req.NodeID))
 	}
@@ -647,7 +671,8 @@ func (c *Coordinator) recheckReplay(ctx context.Context, req PlanRequest, receip
 	}
 	receipt.ActualDigest = snap.Digest
 	if receipt.ActualDigest == "" {
-		receipt.ActualDigest = ComputePlanDigest(extractItems(c.state.Items))
+		receipt.reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "missing kernel digest")
+		return
 	}
 	receipt.Success, receipt.Complete = true, true
 }
@@ -763,7 +788,7 @@ func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanRec
 		allocatedTokens[it.ResourceID] = tok
 
 		leaseUntil := leaseDeadline(&it, req, receipt.ObservedAt)
-		if activate && !it.Paused && leaseUntil <= receipt.ObservedAt {
+		if activate && !it.Paused && leaseUntil < receipt.ObservedAt+1000 {
 			receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "activation deadline already expired")
 			return nil
 		}
@@ -888,7 +913,7 @@ func (c *Coordinator) applyStaged(ctx context.Context, plan *stagedPlan, receipt
 			}
 		}
 	}
-	appliedList, leaseMap := buildAppliedList(plan.state.Items, receipt.ObservedAt)
+	appliedList, leaseMap := plan.state.kernelPlan(receipt.ObservedAt, intent.CommandID)
 	if err := c.backend.Apply(ctx, c.state.InstanceID, appliedList, plan.state.FencedTokens, leaseMap); err != nil {
 		code := classifyBackendErr(err)
 		receipt.FailureCode = code
@@ -921,7 +946,7 @@ func (c *Coordinator) applyStaged(ctx context.Context, plan *stagedPlan, receipt
 
 	results, ok := snap.checkApplied(intent, leaseMap)
 	receipt.ResourceResults = results
-	if !ok {
+	if !ok || snap.Digest == "" {
 		c.keepPending(intent)
 		receipt.reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "kernel readback did not confirm all requested resources")
 		receipt.Retryable = true
@@ -953,6 +978,7 @@ func (snap InspectSnapshot) checkApplied(intent IntentRecord, leases map[uint16]
 			Fenced:         fenced,
 			Draining:       pi.Item.Draining,
 			ObservedTarget: observedTarget,
+			Verified:       reason == "",
 			Reason:         reason,
 		})
 	}
@@ -980,7 +1006,8 @@ func (c *Coordinator) commitStaged(plan *stagedPlan, receipt PlanReceipt, digest
 	if digest != "" {
 		receipt.ActualDigest = digest
 	} else {
-		receipt.ActualDigest = ComputePlanDigest(extractItems(nextState.Items))
+		receipt.reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "missing kernel digest")
+		return receipt
 	}
 	receipt.SnapshotGeneration = nextState.SnapshotGen
 	receipt.Complete = true
@@ -1189,11 +1216,11 @@ func (c *Coordinator) InspectPlan(ctx context.Context, req PlanRequest) PlanRece
 	receipt.TotalCount = totalCount
 	receipt.NextCursor = nextCursor
 	receipt.Complete = complete
-	if snap.Digest != "" {
-		receipt.ActualDigest = snap.Digest
-	} else {
-		receipt.ActualDigest = ComputePlanDigest(extractItems(c.state.Items))
+	if !snap.StructuredReadback || snap.Digest == "" {
+		receipt.reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "missing structured inspection or kernel digest")
+		return receipt
 	}
+	receipt.ActualDigest = snap.Digest
 	receipt.ResourceResults = results
 	return receipt
 }
@@ -1231,7 +1258,7 @@ func (c *Coordinator) recoverSwitches(ctx context.Context) {
 	var cancelled []IntentRecord
 	for key, intent := range next.PendingIntents {
 		if intent.Owner.Kind != "chain" || intent.Action != "activate" || !strings.HasPrefix(intent.OperationID, "switch-") {
-			return
+			continue
 		}
 		for _, candidate := range intent.NewItems {
 			id := candidate.Item.ResourceID
@@ -1247,7 +1274,10 @@ func (c *Coordinator) recoverSwitches(ctx context.Context) {
 		cancelPending(&next, key, intent, now)
 		cancelled = append(cancelled, intent)
 	}
-	active, leases := buildAppliedList(next.Items, now)
+	if len(cancelled) == 0 {
+		return
+	}
+	active, leases := next.kernelPlan(now, "")
 	if err := c.backend.Apply(ctx, next.InstanceID, active, next.FencedTokens, leases); err != nil {
 		return
 	}
@@ -1331,7 +1361,7 @@ func (c *Coordinator) AbortPlan(ctx context.Context, req PlanRequest) PlanReceip
 		results = append(results, ResourceStatus{ResourceID: rid, Token: pi.Token, Present: false})
 	}
 
-	appliedList, leaseMap := buildAppliedList(nextState.Items, now)
+	appliedList, leaseMap := nextState.kernelPlan(now, "")
 	if err := c.backend.Apply(ctx, nextState.InstanceID, appliedList, nextState.FencedTokens, leaseMap); err != nil {
 		receipt.FailureCode = classifyBackendErr(err)
 		receipt.ErrorCategory = ErrCatUnconfirmed
@@ -1501,10 +1531,25 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 		nextState.FencedTokens = append(nextState.FencedTokens, tok)
 	}
 
+	ownerKey := ownerKeyOf(req.Owner)
+	if ownerKey != "" && req.PolicyEpoch > nextState.OwnerPolicyEpochs[ownerKey] {
+		nextState.OwnerPolicyEpochs[ownerKey] = req.PolicyEpoch
+	}
+	// Never publish an older active plan after a partial fence. Keep retrying the
+	// local deny independently of acknowledgement and durable storage.
+	c.state = nextState
+	c.retryFences = append(c.retryFences, fenceTokens...)
+	var checkpointErr error
+	if c.journal != nil && c.journal.Path() != "" {
+		checkpointErr = c.journal.SaveWithBackup(nextState)
+	}
+	if checkpointErr == nil {
+		c.finishCancelled(cancelled)
+	}
 	if len(cancelled) > 0 {
 		// The apply may have stopped before creating all counters. Restore
 		// the objects without a lease so they can be settled and retired.
-		applied, leases := buildAppliedList(nextState.Items, now)
+		applied, leases := nextState.kernelPlan(now, "")
 		if err := c.backend.Apply(ctx, nextState.InstanceID, applied, nextState.FencedTokens, leases); err != nil {
 			receipt.reject(classifyBackendErr(err), ErrCatUnconfirmed, err.Error())
 			receipt.Retryable = true
@@ -1519,20 +1564,11 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 		return receipt
 	}
 
-	ownerKey := ownerKeyOf(req.Owner)
-	if ownerKey != "" && req.PolicyEpoch > nextState.OwnerPolicyEpochs[ownerKey] {
-		nextState.OwnerPolicyEpochs[ownerKey] = req.PolicyEpoch
+	if checkpointErr != nil {
+		receipt.reject(ErrCodeJournalFailed, ErrCatUnconfirmed, checkpointErr.Error())
+		receipt.Retryable = true
+		return receipt
 	}
-	if c.journal != nil && c.journal.Path() != "" {
-		if err := c.journal.SaveWithBackup(nextState); err != nil {
-			receipt.FailureCode = ErrCodeJournalFailed
-			receipt.ErrorCategory = ErrCatUnconfirmed
-			receipt.Message = err.Error()
-			return receipt
-		}
-	}
-	c.state = nextState
-	c.finishCancelled(cancelled)
 	snapshot, err := c.backend.Inspect(ctx, nextState.InstanceID)
 	if err == nil {
 		for _, tok := range fenceTokens {
@@ -1563,6 +1599,9 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 
 // Validate the entire list before the first kernel mutation.
 func (c *Coordinator) checkResourceScope(req PlanRequest, receipt *PlanReceipt) bool {
+	if c.journalCorrupt {
+		return receipt.reject(ErrCodeJournalFailed, ErrCatUnconfirmed, "local journal unavailable")
+	}
 	bad := len(req.ResourceIDs) == 0 || (req.NodeID != 0 && c.nodeID != 0 && req.NodeID != c.nodeID) ||
 		!c.sessionMatches(req) ||
 		(req.Schema >= 2 && c.authNodeID > 0 && (req.SessionID == "" || req.Owner.ID <= 0 || req.NodeID != c.authNodeID))
@@ -1580,7 +1619,7 @@ func (c *Coordinator) checkResourceScope(req PlanRequest, receipt *PlanReceipt) 
 	for _, intent := range c.state.PendingIntents {
 		for id := range intent.AllocatedTokens {
 			if seen[id] {
-				if !bad && receipt.Action == "fence" && req.DeleteConntrack && req.Owner == intent.Owner &&
+				if !bad && receipt.Action == "fence" && req.Owner == intent.Owner &&
 					req.Owner.ID > 0 && req.PolicyEpoch >= intent.PolicyEpoch {
 					for _, item := range intent.NewItems {
 						if !seen[item.Item.ResourceID] {
@@ -1648,7 +1687,7 @@ func (c *Coordinator) RetirePlan(ctx context.Context, req PlanRequest) PlanRecei
 		staged.Items[rid] = pi
 	}
 	if dirty {
-		desired, leases := buildAppliedList(staged.Items, now)
+		desired, leases := staged.kernelPlan(now, "")
 		if c.journal != nil && c.journal.Path() != "" {
 			if err := c.journal.SaveWithBackup(staged); err != nil {
 				receipt.FailureCode = ErrCodeJournalFailed
@@ -1736,7 +1775,31 @@ func (c *Coordinator) RetirePlan(ctx context.Context, req PlanRequest) PlanRecei
 		})
 	}
 
-	appliedList, leaseMap := buildAppliedList(nextState.Items, now)
+	// Commit final accounting before deleting kernel counters. A crash or
+	// failed readback can now replay removal without sampling a missing counter.
+	checkpoint := cloneLocalState(c.state)
+	finalizing := false
+	for _, st := range results {
+		pi, ok := checkpoint.Items[st.ResourceID]
+		if !ok || st.Present || pi.Finalized {
+			continue
+		}
+		pi.Finalized = true
+		pi.Item.Paused = true
+		checkpoint.Items[st.ResourceID] = pi
+		finalizing = true
+	}
+	if finalizing {
+		if c.journal != nil && c.journal.Path() != "" {
+			if err := c.journal.SaveWithBackup(checkpoint); err != nil {
+				receipt.reject(ErrCodeJournalFailed, ErrCatUnconfirmed, err.Error())
+				receipt.Retryable = true
+				return receipt
+			}
+		}
+		c.state = checkpoint
+	}
+	appliedList, leaseMap := nextState.kernelPlan(now, "")
 	if err := c.backend.Apply(ctx, nextState.InstanceID, appliedList, nextState.FencedTokens, leaseMap); err != nil {
 		receipt.FailureCode = classifyBackendErr(err)
 		receipt.ErrorCategory = ErrCatUnconfirmed
@@ -1860,7 +1923,7 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) PlanRecei
 		switch {
 		case !ok:
 			st.Reason = "NOT_FOUND"
-		case blocked[rid]:
+		case blocked[rid] || pi.Finalized:
 			st.Reason = "USAGE_PENDING"
 		case pi.Item.Paused || pi.State == "prepared" || pi.LeaseUntil <= now || remaining < 1:
 			st.Reason = "EXPIRED_OR_PAUSED"
@@ -1888,6 +1951,7 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) PlanRecei
 		return fail(err)
 	}
 	next := cloneLocalState(c.state)
+	verified := 0
 	for i := range out.ResourceResults {
 		st := &out.ResourceResults[i]
 		until, selected := deadlines[st.ResourceID]
@@ -1895,13 +1959,20 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) PlanRecei
 			continue
 		}
 		if !snap.TokensPresent[st.Token] || !snap.LeasedTokens[st.Token] || snap.FencedTokens[st.Token] {
-			return fail(errors.New("lease readback mismatch"))
+			st.Reason = "LEASE_READBACK_MISMATCH"
+			st.Fenced = snap.FencedTokens[st.Token]
+			st.Present = snap.TokensPresent[st.Token]
+			continue
 		}
+		verified++
 		pi := next.Items[st.ResourceID]
 		pi.LeaseUntil = until
 		next.Items[st.ResourceID] = pi
 		st.LeaseUntil = until
 		st.LeaseRemaining = (until - now) / 1000
+	}
+	if verified == 0 {
+		return fail(errors.New("lease readback mismatch"))
 	}
 	if c.journal != nil && c.journal.Path() != "" {
 		if err := c.journal.SaveWithBackup(next); err != nil {
@@ -1916,10 +1987,15 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) PlanRecei
 // EnforceLocalLeases checks for expired leases (or clock anomalies) and fences expired tokens locally.
 func (c *Coordinator) EnforceLocalLeases(ctx context.Context) {
 	c.mu.Lock()
+	if c.journalCorrupt {
+		c.mu.Unlock()
+		return
+	}
 	nowSec := time.Now().Unix()
 	nowMs := time.Now().UnixMilli()
 	clockBackwards := nowSec < c.lastClockSec-5
-	c.lastClockSec = nowSec
+	c.lastClockSec = max(c.lastClockSec, nowSec)
+	c.state.LastClockSec = c.lastClockSec
 	// Do not release marks from unconfirmed WAL records (no reuse deadline).
 	var due []uint16
 	for _, e := range c.state.Tokens {
@@ -2080,7 +2156,7 @@ func (c *Coordinator) sampleCountersLocked(ctx context.Context, now int64) error
 	}
 	var tokens []uint16
 	for _, pi := range c.state.Items {
-		if pi.Item.Billing == "" || pi.Item.Billing == "diagnostic" {
+		if pi.Finalized || pi.Item.Billing == "" || pi.Item.Billing == "diagnostic" {
 			continue
 		}
 		tokens = append(tokens, pi.Token)
@@ -2096,7 +2172,7 @@ func (c *Coordinator) sampleCountersLocked(ctx context.Context, now int64) error
 	changed := false
 	for _, rid := range sortedKeys(c.state.Items) {
 		pi := c.state.Items[rid]
-		if pi.Item.Billing == "" || pi.Item.Billing == "diagnostic" {
+		if pi.Finalized || pi.Item.Billing == "" || pi.Item.Billing == "diagnostic" {
 			continue
 		}
 		cr, ok := counters[pi.Token]
@@ -2163,6 +2239,10 @@ func (c *Coordinator) sampleCountersLocked(ctx context.Context, now int64) error
 
 // SnapshotResources returns all locally managed nftables objects for /flow/config inventory sync.
 func (c *Coordinator) SnapshotResources() []InventoryEntry {
+	rows, _, _ := c.Inventory()
+	return rows
+}
+func (c *Coordinator) Inventory() ([]InventoryEntry, string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]InventoryEntry, 0, len(c.state.Items))
@@ -2183,10 +2263,27 @@ func (c *Coordinator) SnapshotResources() []InventoryEntry {
 			LeaseUntil: pi.LeaseUntil,
 		})
 	}
-	return out
+	return out, c.state.InstanceID, c.started && !c.journalCorrupt && len(c.state.PendingIntents) == 0
 }
 
 // BusinessTargets observes real conntrack destinations for exit nftables items.
+func (c *Coordinator) FIFOTargets() map[string]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := map[string]string{}
+	now := time.Now().UnixMilli()
+	for _, pi := range c.state.Items {
+		it := pi.Item
+		if pi.State != "active" || pi.LeaseUntil <= now || it.Role != "exit" || it.Strategy != "fifo" || it.ServiceName == "" {
+			continue
+		}
+		if targets := activeTargets(it); len(targets) > 0 {
+			out[it.ServiceName] = net.JoinHostPort(targets[0].IP, strconv.Itoa(targets[0].Port))
+		}
+	}
+	return out
+}
+
 func (c *Coordinator) BusinessTargets(ctx context.Context) map[string]string {
 	c.mu.Lock()
 	exits := make([]PersistedItem, 0)
@@ -2226,11 +2323,38 @@ func (c *Coordinator) BusinessTargets(ctx context.Context) map[string]string {
 	return out
 }
 
+// A whole-table diff must retain counters and deny traffic for every unresolved
+// intent, including the case where only the WAL survived. Only its own replay
+// is allowed to replace that provisional view.
+func (st LocalState) kernelPlan(now int64, replay string) ([]AppliedItem, map[uint16]int) {
+	if len(st.PendingIntents) == 0 {
+		return buildAppliedList(st.Items, now)
+	}
+	view := make(map[string]PersistedItem, len(st.Items))
+	for id, p := range st.Items {
+		view[id] = p
+	}
+	for key, pending := range st.PendingIntents {
+		if key == replay {
+			continue
+		}
+		for _, pi := range pending.NewItems {
+			pi.Item.Paused = true
+			pi.State = "paused"
+			view[pi.Item.ResourceID] = pi
+		}
+	}
+	return buildAppliedList(view, now)
+}
+
 func buildAppliedList(items map[string]PersistedItem, now int64) ([]AppliedItem, map[uint16]int) {
 	applied := make([]AppliedItem, 0, len(items))
 	leaseMap := make(map[uint16]int, len(items))
 	for _, rid := range sortedKeys(items) {
 		pi := items[rid]
+		if pi.Finalized {
+			continue
+		}
 		applied = append(applied, AppliedItem{Item: pi.Item, Token: pi.Token})
 		if pi.Item.Paused || pi.State == "prepared" || pi.State == "paused" {
 			leaseMap[pi.Token] = 0
@@ -2241,18 +2365,14 @@ func buildAppliedList(items map[string]PersistedItem, now int64) ([]AppliedItem,
 			leaseMap[pi.Token] = 0
 			continue
 		}
-		remSec := int((remMs + 999) / 1000)
+		limit := defaultChainLeaseSec
+		if pi.Item.Billing == "account" {
+			limit = defaultQuotaLeaseSec
+		}
+		remSec := min(limit, int(remMs/1000))
 		leaseMap[pi.Token] = remSec
 	}
 	return applied, leaseMap
-}
-
-func extractItems(m map[string]PersistedItem) []PlanItem {
-	out := make([]PlanItem, 0, len(m))
-	for _, pi := range m {
-		out = append(out, pi.Item)
-	}
-	return out
 }
 
 func classifyBackendErr(err error) string {
@@ -2261,6 +2381,8 @@ func classifyBackendErr(err error) string {
 	}
 	msg := err.Error()
 	switch {
+	case strings.Contains(msg, ErrCodeApplyUnconfirmed):
+		return ErrCodeApplyUnconfirmed
 	case strings.Contains(msg, ErrCodeTableNotOwned):
 		return ErrCodeTableNotOwned
 	case strings.Contains(msg, ErrCodeFamilyMismatch):

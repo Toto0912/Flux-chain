@@ -1,7 +1,5 @@
 package com.admin.common.dto;
 
-import com.baomidou.mybatisplus.annotation.FieldStrategy;
-import com.baomidou.mybatisplus.annotation.TableField;
 import lombok.Data;
 import javax.validation.constraints.NotBlank;
 import javax.validation.constraints.NotNull;
@@ -45,7 +43,6 @@ public class ForwardUpdateDto {
     @Max(value = 65535, message = "端口号不能大于65535")
     private Integer inPort;
 
-    @TableField(updateStrategy = FieldStrategy.IGNORED)
     private String interfaceName;
 
     @Pattern(regexp = "gost|nftables", message = "转发引擎仅支持 gost 或 nftables")

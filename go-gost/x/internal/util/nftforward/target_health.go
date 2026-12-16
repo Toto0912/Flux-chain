@@ -13,10 +13,44 @@ import (
 type healthSettings = config.ForwardTargetHealthConfig
 
 type targetMonitor struct {
-	monitor    *forwardhealth.Monitor
-	cancel     context.CancelFunc
-	generation int64
-	last       int64
+	monitor *forwardhealth.Monitor
+	cancel  context.CancelFunc
+	last    int64
+}
+
+// An exit may use one configured probe for its TCP/UDP pair. Ordinary
+// forwards, and exits with both probes enabled, keep protocol-local results.
+func healthProtocol(it PlanItem) string {
+	h := it.TargetHealth
+	if it.Role == "exit" && h != nil && h.TCP != (h.UDPMode != "off") {
+		if h.TCP {
+			return "tcp"
+		}
+		return "udp"
+	}
+	return it.Transport
+}
+
+func healthKey(it PlanItem) string {
+	if it.Role == "exit" {
+		it.ResourceID = ""
+		it.ServiceName = ""
+		it.ProbePort = 0
+		it.Transport = healthProtocol(it)
+	}
+	return ComputePlanDigest([]PlanItem{it})
+}
+
+func healthGroups(items map[string]PersistedItem, now int64) map[string][]string {
+	groups := make(map[string][]string)
+	for rid, pi := range items {
+		if pi.State != "active" || pi.LeaseUntil <= now || pi.Item.TargetHealth == nil || len(pi.Item.Targets) < 2 {
+			continue
+		}
+		key := healthKey(pi.Item)
+		groups[key] = append(groups[key], rid)
+	}
+	return groups
 }
 
 func healthMonitor(it PlanItem) (*forwardhealth.Monitor, error) {
@@ -27,10 +61,7 @@ func healthMonitor(it PlanItem) (*forwardhealth.Monitor, error) {
 	for _, t := range it.Targets {
 		nodes = append(nodes, &config.ForwardNodeConfig{Addr: net.JoinHostPort(t.IP, strconv.Itoa(t.Port))})
 	}
-	handler := it.Transport
-	if it.Role == "exit" {
-		handler = "relay"
-	}
+	handler := healthProtocol(it)
 	return forwardhealth.New(it.TargetHealth, nodes, it.Strategy, handler, (&net.Dialer{}).DialContext)
 }
 
@@ -69,10 +100,11 @@ func applyHealth(it *PlanItem, s forwardhealth.Snapshot) bool {
 func (c *Coordinator) TargetStatus(name string) map[string]forwardhealth.Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for rid, h := range c.health {
-		pi, ok := c.state.Items[rid]
-		if ok && pi.State == "active" && pi.Item.Generation == h.generation && pi.Item.ServiceName == name && pi.LeaseUntil > time.Now().UnixMilli() {
-			return h.monitor.Status()
+	for _, pi := range c.state.Items {
+		if pi.State == "active" && pi.Item.ServiceName == name && pi.LeaseUntil > time.Now().UnixMilli() {
+			if h := c.health[healthKey(pi.Item)]; h != nil {
+				return h.monitor.Status()
+			}
 		}
 	}
 	return nil
@@ -88,37 +120,37 @@ func (c *Coordinator) refreshTargets(ctx context.Context) {
 		c.health = make(map[string]*targetMonitor)
 	}
 	now := time.Now().UnixMilli()
-	for rid, h := range c.health {
-		pi, ok := c.state.Items[rid]
-		if !ok || pi.State != "active" || pi.Item.Generation != h.generation || pi.LeaseUntil <= now || len(pi.Item.Targets) < 2 || pi.Item.TargetHealth == nil {
+	groups := healthGroups(c.state.Items, now)
+	for key, h := range c.health {
+		if len(groups[key]) == 0 {
 			h.cancel()
-			delete(c.health, rid)
+			delete(c.health, key)
 		}
 	}
 	var next *LocalState
-	updates := make(map[string]int64)
-	for rid, pi := range c.state.Items {
-		if pi.State != "active" || pi.LeaseUntil <= now || pi.Item.TargetHealth == nil || len(pi.Item.Targets) < 2 {
-			continue
-		}
-		h := c.health[rid]
+	versions := make(map[string]int64)
+	var updates []string
+	for key, ids := range groups {
+		item := c.state.Items[ids[0]].Item
+		h := c.health[key]
 		if h == nil {
-			monitor, err := healthMonitor(pi.Item)
+			monitor, err := healthMonitor(item)
 			if err != nil || monitor == nil {
 				continue
 			}
 			run, cancel := context.WithCancel(ctx)
-			h = &targetMonitor{monitor: monitor, cancel: cancel, generation: pi.Item.Generation}
-			c.health[rid] = h
+			c.health[key] = &targetMonitor{monitor: monitor, cancel: cancel}
 			go monitor.Run(run)
 			continue
 		}
-		for _, s := range h.monitor.Status() {
-			if s.LastProbeAt <= h.last || s.Egress != nil {
-				continue
-			}
+		s, ok := h.monitor.Status()[healthProtocol(item)]
+		if !ok || s.LastProbeAt <= h.last || s.Egress != nil {
+			continue
+		}
+		versions[key] = s.LastProbeAt
+		for _, rid := range ids {
+			pi := c.state.Items[rid]
 			if !applyHealth(&pi.Item, s) {
-				h.last = s.LastProbeAt
 				continue
 			}
 			if next == nil {
@@ -126,32 +158,31 @@ func (c *Coordinator) refreshTargets(ctx context.Context) {
 				next = &copyState
 			}
 			next.Items[rid] = pi
-			updates[rid] = s.LastProbeAt
+			updates = append(updates, rid)
 		}
 	}
-	if next == nil {
-		return
-	}
-	active, leases := buildAppliedList(next.Items, now)
-	if err := c.backend.Apply(ctx, next.InstanceID, active, next.FencedTokens, leases); err != nil {
-		return
-	}
-	snap, err := c.backend.Inspect(ctx, next.InstanceID)
-	if err != nil {
-		return
-	}
-	for rid := range updates {
-		if _, reason := snap.verify(next.Items[rid], true); reason != "" {
+	if next != nil {
+		active, leases := next.kernelPlan(now, "")
+		if err := c.backend.Apply(ctx, next.InstanceID, active, next.FencedTokens, leases); err != nil {
 			return
 		}
-	}
-	if c.journal != nil && c.journal.Path() != "" {
-		if err := c.journal.SaveWithBackup(*next); err != nil {
+		snap, err := c.backend.Inspect(ctx, next.InstanceID)
+		if err != nil {
 			return
 		}
+		for _, rid := range updates {
+			if _, reason := snap.verify(next.Items[rid], true); reason != "" {
+				return
+			}
+		}
+		if c.journal != nil && c.journal.Path() != "" {
+			if err := c.journal.SaveWithBackup(*next); err != nil {
+				return
+			}
+		}
+		c.state = *next
 	}
-	c.state = *next
-	for rid, version := range updates {
-		c.health[rid].last = version
+	for key, version := range versions {
+		c.health[key].last = version
 	}
 }

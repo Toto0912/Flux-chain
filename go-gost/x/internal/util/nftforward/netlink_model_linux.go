@@ -217,7 +217,10 @@ func compileFamily(
 			}
 		}
 
-		if (it.Role == "relay" || it.Role == "exit") && len(it.AllowedPeers) > 0 {
+		if it.Role == "relay" || it.Role == "exit" {
+			if len(it.AllowedPeers) == 0 {
+				return nil, fmt.Errorf("%s: missing allowed peers", ErrCodeInvalidPlan)
+			}
 			cf.PeerEnforced[tok] = true
 			for _, p := range it.AllowedPeers {
 				pBytes, err := parseFamilyIPBytes(family, p)
@@ -475,6 +478,9 @@ func markMaskExprs() []expr.Any {
 
 func matchLocalNewExprs() []expr.Any {
 	return []expr.Any{
+		// Locally initiated connections may use a managed port as their source.
+		&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
 		&expr.Ct{Key: expr.CtKeyMARK, Register: 1},
 		&expr.Bitwise{
 			SourceRegister: 1,

@@ -106,7 +106,8 @@ public class ForwardIntentService {
         return true;
     }
     public void forgetDetached(long id,String token){
-        db.update("DELETE FROM forward_operation WHERE forward_id=? AND token=? AND remaining=0 AND NOT EXISTS (SELECT 1 FROM forward WHERE id=?)",id,token,id);
+        db.update("DELETE FROM forward_operation WHERE forward_id=? AND token=? AND remaining=0 AND NOT EXISTS (SELECT 1 FROM forward WHERE id=?) "+
+            "AND NOT EXISTS (SELECT 1 FROM engine_resource WHERE owner_kind='forward' AND owner_id=?)",id,token,id,id);
     }
     private boolean lockRule(Forward rule){
         return !db.queryForList("SELECT id FROM forward WHERE id=? AND user_id=? FOR UPDATE",rule.getId(),rule.getUserId()).isEmpty();
@@ -215,6 +216,11 @@ public class ForwardIntentService {
         });
     }
     @Transactional
+    public boolean canRestore(Forward rule,Tunnel dest,UserTunnel grant,String token) {
+        lockOwner(rule.getUserId());
+        return lockRule(rule) && Objects.equals(token,currentToken(rule.getId())) && eligible(rule,dest,grant);
+    }
+    @Transactional
     public boolean finish(Forward rule,Tunnel dest,UserTunnel grant,String token,BooleanSupplier persist){
         lockOwner(rule.getUserId());
         if(!lockRule(rule) || !Objects.equals(token,currentToken(rule.getId())))return false;
@@ -253,6 +259,8 @@ public class ForwardIntentService {
         }
         boolean removed = current != null && "remove".equals(current.type())
                 && db.update("DELETE FROM forward WHERE id=? AND status=-3", id) == 1;
+        if (removed) db.update("DELETE FROM node_port_reservation WHERE owner_kind='forward' AND owner_id=? "+
+            "AND phase='ACTIVE' AND resource_ref IS NULL AND reservation_id IN (?,?)",id,"mig-f-in-"+id,"mig-f-out-"+id);
         // Quota cancellation keeps the counters. Historical deployments remain repairable.
         int changed = removed ? 1 : db.update("UPDATE forward SET status=IF(status=-2,0,-1) WHERE id=? AND status IN (-3,-2)", id);
         if (changed == 1 && current != null) {

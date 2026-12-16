@@ -2,6 +2,7 @@ package nftforward
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -71,6 +72,11 @@ func (m *mockBackend) Apply(_ context.Context, _ string, active []AppliedItem, f
 
 func (m *mockBackend) Inspect(_ context.Context, _ string) (InspectSnapshot, error) {
 	snap := InspectSnapshot{
+		StructuredReadback: true, BaseChainsOK: true, Digest: "mock-kernel",
+		AcctMapped: map[uint16]uint8{}, ManagedAny: map[IngressAnyKey]bool{}, ManagedIP: map[IngressKey]bool{},
+		IngressAny: map[IngressAnyKey]uint16{}, IngressIP: map[IngressKey]uint16{}, MarkIP: map[IngressKey]string{}, MarkAny: map[IngressAnyKey]string{},
+		DNATSingle: map[uint16]EndpointAddr{}, Masq: map[uint16]bool{}, SNAT: map[uint16]string{}, PoolTargetChain: map[uint16]string{},
+		PeerEnforced: map[uint16]bool{}, PeerAllow: map[uint16]map[string]bool{},
 		IPv4TableOwned: true,
 		TokensPresent:  make(map[uint16]bool),
 		FencedTokens:   make(map[uint16]bool),
@@ -86,6 +92,46 @@ func (m *mockBackend) Inspect(_ context.Context, _ string) (InspectSnapshot, err
 			snap.LeasedTokens[ai.Token] = true
 		}
 		snap.Counters[ai.Token] = m.counters[ai.Token]
+		it, tok := ai.Item, ai.Token
+		snap.AcctMapped[tok] = 3
+		proto := byte(17)
+		if it.Transport == "tcp" {
+			proto = 6
+		}
+		a := IngressAnyKey{Family: it.Family, Proto: proto, Port: uint16(it.Listen.Port)}
+		ip := IngressKey{Family: it.Family, IP: NormalizeAddr(it.Listen.IP), Proto: proto, Port: uint16(it.Listen.Port)}
+		wild := ip.IP == "" || ip.IP == "0.0.0.0" || ip.IP == "::"
+		if wild {
+			snap.ManagedAny[a] = true
+		} else {
+			snap.ManagedIP[ip] = true
+		}
+		if it.Role == "relay" || it.Role == "exit" {
+			snap.PeerEnforced[tok] = true
+			snap.PeerAllow[tok] = map[string]bool{}
+			for _, p := range it.AllowedPeers {
+				snap.PeerAllow[tok][NormalizeAddr(p)] = true
+			}
+		}
+		if it.Paused {
+			snap.FencedTokens[tok] = true
+		}
+		targets := activeTargets(it)
+		if it.Paused || it.Draining || len(targets) == 0 {
+			continue
+		}
+		mark := fmt.Sprintf("m_%d", tok)
+		if wild {
+			snap.IngressAny[a] = tok
+			snap.MarkAny[a] = mark
+		} else {
+			snap.IngressIP[ip] = tok
+			snap.MarkIP[ip] = mark
+		}
+		snap.Masq[tok] = it.SNAT == ""
+		snap.SNAT[tok] = NormalizeAddr(it.SNAT)
+		snap.DNATSingle[tok] = EndpointAddr{IP: targets[0].IP, Port: targets[0].Port}
+		snap.PoolTargetChain[tok] = expectedPoolChainName(tok, it.Strategy, targets)
 	}
 	return snap, nil
 }

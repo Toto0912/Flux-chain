@@ -9,7 +9,7 @@ func (s InspectSnapshot) verify(pi PersistedItem, requireLease bool) (target, re
 	if !s.TokensPresent[tok] {
 		return "", "COUNTER_OR_TOKEN_ABSENT"
 	}
-	if !it.Paused && !it.Draining {
+	if !it.Paused {
 		if s.FencedTokens[tok] {
 			return "", "STILL_FENCED_IN_KERNEL"
 		}
@@ -18,18 +18,36 @@ func (s InspectSnapshot) verify(pi PersistedItem, requireLease bool) (target, re
 		}
 	}
 	if !s.StructuredReadback {
-		return "", ""
+		return "", "UNSTRUCTURED_READBACK"
 	}
 	if !s.BaseChainsOK {
 		return "", "BASE_CHAINS_INCOMPLETE"
 	}
-	if reading, ok := s.Counters[tok]; ok && !reading.Present {
+	if reading, ok := s.Counters[tok]; !ok || !reading.Present {
 		return "", "COUNTER_INCOMPLETE"
 	}
 	if s.AcctMapped[tok] != 3 {
 		return "", "ACCT_MAP_INCOMPLETE"
 	}
 
+	enforce := it.Role == "relay" || it.Role == "exit"
+	if s.PeerEnforced[tok] != enforce {
+		return "", "PEER_POLICY_MISMATCH"
+	}
+	if enforce {
+		peers := map[string]bool{}
+		for _, ip := range it.AllowedPeers {
+			peers[NormalizeAddr(ip)] = true
+		}
+		if len(peers) == 0 || len(peers) != len(s.PeerAllow[tok]) {
+			return "", "PEER_SET_MISMATCH"
+		}
+		for ip := range peers {
+			if !s.PeerAllow[tok][ip] {
+				return "", "PEER_SET_MISMATCH"
+			}
+		}
+	}
 	ip := NormalizeAddr(it.Listen.IP)
 	proto := byte(17)
 	if it.Transport == "tcp" {

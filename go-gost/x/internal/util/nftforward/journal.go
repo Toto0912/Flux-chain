@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // MeterBaseline tracks the last kernel counter values and confirmed sequence per (resourceId, meterEpoch).
@@ -29,6 +30,7 @@ type MeterBaseline struct {
 
 // PersistedItem wraps a PlanItem with its assigned token and lease expiration timestamp.
 type PersistedItem struct {
+	Finalized         bool           `json:"finalized,omitempty"`
 	PriorDestinations []EndpointAddr `json:"priorDestinations,omitempty"`
 	Item              PlanItem       `json:"item"`
 	Token             uint16         `json:"token"`
@@ -38,6 +40,7 @@ type PersistedItem struct {
 
 // LocalState is stored atomically in nft-state.json alongside gost.json, completely separate from GOST services.
 type LocalState struct {
+	LastClockSec      int64                    `json:"lastClockSec,omitempty"`
 	Schema            int                      `json:"schema"`
 	InstanceID        string                   `json:"instanceId"`
 	BootID            string                   `json:"bootId,omitempty"`
@@ -100,6 +103,10 @@ func (j *JournalStore) Load() (LocalState, error) {
 		return LocalState{}, err
 	}
 
+	data, err = openRecord(j.path, data)
+	if err != nil {
+		return LocalState{}, err
+	}
 	var st LocalState
 	if err := json.Unmarshal(data, &st); err != nil {
 		return LocalState{}, err
@@ -160,12 +167,23 @@ func (j *JournalStore) saveLocked(st LocalState, backup bool) error {
 	}
 	if backup {
 		if cur, err := os.ReadFile(j.path); err == nil && len(cur) > 0 {
-			_ = writeFileAtomicSync(j.path+".bak", cur)
+			safe, sealErr := protectRecord(j.path, cur)
+			if sealErr != nil {
+				return sealErr
+			}
+			if err := writeFileAtomicSync(j.path+".bak", safe); err != nil {
+				return err
+			}
 		}
 	}
+	st.LastClockSec = max(st.LastClockSec, time.Now().Unix())
 	st.Schema = 2
 	st.Checksum = computeStateChecksum(st)
 	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw, err = protectRecord(j.path, raw)
 	if err != nil {
 		return err
 	}

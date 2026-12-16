@@ -311,8 +311,10 @@ func getConfigData() ([]byte, error) {
 	if err := json.Unmarshal(cfgBuf.Bytes(), &payload); err != nil {
 		return nil, err
 	}
-	payload["nftResources"] = nftforward.DefaultCoordinator().SnapshotResources()
-	payload["nftInventoryComplete"] = true
+	rows, instance, complete := nftforward.DefaultCoordinator().Inventory()
+	payload["nftResources"] = rows
+	payload["nftInventoryComplete"] = complete
+	payload["nftInstanceId"] = instance
 
 	buf := &bytes.Buffer{}
 	if err := json.NewEncoder(buf).Encode(payload); err != nil {

@@ -401,6 +401,7 @@ func TestLinuxKernelThreeHopChainWithPeerFilterAndScopedTcpProbe(t *testing.T) {
 	}
 
 	// Start UDP + TCP echo servers on Target (10.201.5.2:19080)
+	var targetDatagrams atomic.Int64
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 	must(runInNS(names[5], func() error {
@@ -416,6 +417,7 @@ func TestLinuxKernelThreeHopChainWithPeerFilterAndScopedTcpProbe(t *testing.T) {
 				if err != nil {
 					return
 				}
+				targetDatagrams.Add(1)
 				_, _ = udpLn.WriteTo(buf[:n], addr)
 			}
 		}()
@@ -550,6 +552,24 @@ func TestLinuxKernelThreeHopChainWithPeerFilterAndScopedTcpProbe(t *testing.T) {
 		}))
 	}
 
+	relayBytes := func() (string, error) {
+		var raw string
+		err := runInNS(names[2], func() error {
+			rr := coords[1].InspectPlan(context.Background(), PlanRequest{ResourceIDs: []string{"ch-1-n1-udp"}})
+			if !rr.Success || len(rr.ResourceResults) != 1 {
+				return fmt.Errorf("relay inspection unavailable")
+			}
+			raw = rr.ResourceResults[0].RawD
+			return nil
+		})
+		return raw, err
+	}
+	before, e := relayBytes()
+	must(e)
+	targetBefore := targetDatagrams.Load()
+	// Supply a real reverse route, so a missing reply alone cannot pass the test.
+	must(runIP("netns", "exec", names[2], "ip", "route", "replace", "10.201.1.0/24", "via", "10.201.2.1"))
+
 	// CH-08: Unauthorized direct packet to relay A (10.201.2.2:21001) from Client must be dropped by allowedPeers
 	must(runIP("netns", "exec", names[0], "ip", "route", "add", "10.201.2.2/32", "via", "10.201.1.2"))
 	must(runInNS(names[0], func() error {
@@ -559,13 +579,20 @@ func TestLinuxKernelThreeHopChainWithPeerFilterAndScopedTcpProbe(t *testing.T) {
 		}
 		defer uc.Close()
 		_ = uc.SetDeadline(time.Now().Add(300 * time.Millisecond))
-		_, _ = uc.Write([]byte("spoof"))
+		if _, err = uc.Write([]byte("peer-test")); err != nil {
+			return err
+		}
 		rx := make([]byte, 32)
 		if n, err := uc.Read(rx); err == nil && n > 0 {
 			return fmt.Errorf("CH-08 failed: unauthorized peer packet to relay A was forwarded")
 		}
 		return nil
 	}))
+	after, e := relayBytes()
+	must(e)
+	if before != after || targetBefore != targetDatagrams.Load() {
+		t.Fatal("unexpected relay or target traffic from disallowed peer")
+	}
 
 	// E2E-07: ScopedTcpProbeServer multi-hop grant + per-node independent secret & ticket verification
 	// (Run listeners in current process netns to avoid Go goroutine thread migration across test netns)
@@ -599,11 +626,11 @@ func TestLinuxKernelThreeHopChainWithPeerFilterAndScopedTcpProbe(t *testing.T) {
 		t.Fatalf("E2E-07 scoped TCP local segment probe failed: lat=%v phase=%s err=%v", segLat, segPhase, err)
 	}
 	// Multi-hop TCP_CHAIN with 3 distinct tickets
-	ticketA, err := localProbeA.IssueGrant(TcpProbeGrant{Scope: scope, NextHost: "127.0.0.1", NextPort: 32101})
+	ticketA, err := localProbeA.registerGrant(TcpProbeGrant{Scope: scope, NextHost: "127.0.0.1", NextPort: 32101})
 	must(err)
-	ticketB, err := localProbeB.IssueGrant(TcpProbeGrant{Scope: scope, NextHost: "127.0.0.1", NextPort: 33101})
+	ticketB, err := localProbeB.registerGrant(TcpProbeGrant{Scope: scope, NextHost: "127.0.0.1", NextPort: 33101})
 	must(err)
-	ticketC, err := localProbeC.IssueGrant(TcpProbeGrant{Scope: scope, TargetHost: "127.0.0.1", TargetPort: 39080})
+	ticketC, err := localProbeC.registerGrant(TcpProbeGrant{Scope: scope, TargetHost: "127.0.0.1", TargetPort: 39080})
 	must(err)
 	lat, phase, err := localProbeA.ProbeChainWithTickets(
 		context.Background(),
@@ -691,7 +718,7 @@ func TestLinuxKernelRoundRobinRandomAndLeaseExpiry(t *testing.T) {
 			return err
 		}
 		coord = NewCoordinator(b, NewJournalStore(filepath.Join(tmpDir, "lb.json")), []byte("k2"))
-		rec := coord.ActivatePlan(context.Background(), PlanRequest{
+		plan := PlanRequest{
 			Schema: 1, OperationID: "op-lb", NodeID: 1, Owner: OwnerRef{Kind: "forward", ID: 2}, Revision: 1,
 			Items: []PlanItem{
 				{
@@ -708,7 +735,13 @@ func TestLinuxKernelRoundRobinRandomAndLeaseExpiry(t *testing.T) {
 					SNAT: "10.202.2.1", LeaseSeconds: 2,
 				},
 			},
-		})
+		}
+		random := plan.Items[0]
+		random.ResourceID = "lb-random"
+		random.Strategy = "rand"
+		random.Listen.Port = 20101
+		plan.Items = append(plan.Items, random)
+		rec := coord.ActivatePlan(context.Background(), plan)
 		if !rec.Success {
 			return fmt.Errorf("activate round-robin failed: %s", rec.Message)
 		}
@@ -740,6 +773,37 @@ func TestLinuxKernelRoundRobinRandomAndLeaseExpiry(t *testing.T) {
 		if got := hits[i].Load(); got != 10 {
 			t.Fatalf("CH-06 round-robin expected 10 hits on T%d, got %d", i+1, got)
 		}
+	}
+	// Exercise the random pool using fresh conntrack tuples, without asserting an exact distribution.
+	must(runInNS(nsC, func() error {
+		rx := make([]byte, 64)
+		for i := 0; i < 40; i++ {
+			uc, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("10.202.1.2"), Port: 32000 + i}, &net.UDPAddr{IP: net.ParseIP("10.202.1.1"), Port: 20101})
+			if err != nil {
+				return err
+			}
+			_ = uc.SetDeadline(time.Now().Add(time.Second))
+			_, err = uc.Write([]byte("rr"))
+			if err == nil {
+				_, err = uc.Read(rx)
+			}
+			_ = uc.Close()
+			if err != nil {
+				return fmt.Errorf("flow %d failed: %w", i, err)
+			}
+		}
+		return nil
+	}))
+	distinct, total := 0, int64(0)
+	for i := range hits {
+		n := hits[i].Load() - 10
+		if n > 0 {
+			distinct++
+		}
+		total += n
+	}
+	if total != 40 || distinct < 2 {
+		t.Fatalf("random pool deliveries=%d destinations=%d", total, distinct)
 	}
 
 	// OP-01: Wait 2.3s without panel lease renewal -> kernel lease_set expires and drops traffic!

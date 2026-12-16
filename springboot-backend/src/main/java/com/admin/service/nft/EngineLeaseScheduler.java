@@ -33,6 +33,7 @@ public class EngineLeaseScheduler {
 
     @Autowired(required = false)
     private ForwardChainMapper forwardChainMapper;
+    @Autowired private LeaseEligibility eligibility;
 
     private final java.util.concurrent.ExecutorService workers =
             java.util.concurrent.Executors.newFixedThreadPool(6, r -> {
@@ -50,7 +51,7 @@ public class EngineLeaseScheduler {
         if (resourceMapper == null || forwardMapper == null || forwardChainMapper == null) return;
         long now = System.currentTimeMillis();
         List<EngineResource> resources = resourceMapper.selectList(new QueryWrapper<EngineResource>()
-                .in("state", "active", "draining").eq("engine", "nftables")
+                .in("state", "active", "draining").eq("engine", "nftables").eq("meter_blocked",0)
                 .lt("lease_until", now + 100_000L).orderByAsc("lease_until"));
         if (resources == null || resources.isEmpty()) return;
         Set<Long> fids = new HashSet<>(), cids = new HashSet<>();
@@ -67,11 +68,15 @@ public class EngineLeaseScheduler {
             if (Objects.equals(fc.getStatus(), 1) && "nftables".equals(fc.getEffectiveEngine()))
                 chains.put(fc.getId(), fc.getPolicyEpoch());
         }
+        var ordinaryExpiry = eligibility.deadlines(fids,false);
+        var chainExpiry = eligibility.deadlines(cids,true);
         Map<Long,List<EngineResource>> pending = new LinkedHashMap<>();
         for (EngineResource r : resources) {
             boolean quota = "forward".equals(r.getOwnerKind());
             Long epoch = (quota ? forwards : chains).get(r.getOwnerId());
-            if (epoch == null || r.getLeaseUntil() == null || r.getLeaseUntil() > now + (quota ? 20_000 : 90_000)) continue;
+            Long expiry = (quota ? ordinaryExpiry : chainExpiry).get(r.getOwnerId());
+            if (epoch == null || expiry == null || expiry <= now+1000 || r.getLeaseUntil()==null
+                    || (r.getLeaseUntil() <= expiry && r.getLeaseUntil() > now + (quota ? 20_000 : 90_000))) continue;
             // The same owner can have a draining generation and a newer active generation.
             r.setPolicyEpoch(epoch);
             pending.computeIfAbsent(r.getNodeId(), id -> new ArrayList<>()).add(r);
@@ -82,10 +87,17 @@ public class EngineLeaseScheduler {
                 try {
                     if (!WebSocketServer.online(node) || !WebSocketServer.supportsNftPlanV1(node)) return;
                     for (String kind : List.of("forward", "chain")) {
-                        List<EngineResource> same = items.stream().filter(r -> kind.equals(r.getOwnerKind())).toList();
-                        for (int i = 0; i < same.size(); i += 128)
-                            sendRenew(node, same.subList(i, Math.min(i + 128, same.size())),
-                                    "forward".equals(kind) ? QUOTA_LEASE_SECONDS : CHAIN_LEASE_SECONDS, now);
+                        boolean quota = "forward".equals(kind);
+                        long maximum = now + (quota ? QUOTA_LEASE_SECONDS : CHAIN_LEASE_SECONDS) * 1000L;
+                        Map<Long,List<EngineResource>> batches = new TreeMap<>();
+                        for (var r : items) if (kind.equals(r.getOwnerKind())) {
+                            long deadline = Math.min(maximum, (quota ? ordinaryExpiry : chainExpiry).get(r.getOwnerId()));
+                            batches.computeIfAbsent(deadline,k -> new ArrayList<>()).add(r);
+                        }
+                        batches.forEach((end,group) -> {
+                            for (int i=0; i<group.size(); i+=128)
+                                sendRenew(node, group.subList(i,Math.min(i+128,group.size())), end);
+                        });
                     }
                 } catch (RuntimeException e) {
                     log.warn("Nft lease renewal failed on node {}", node, e);
@@ -94,9 +106,9 @@ public class EngineLeaseScheduler {
         });
     }
 
-    private void sendRenew(long nodeId, List<EngineResource> items, int seconds, long issuedAt) {
+    private void sendRenew(long nodeId, List<EngineResource> items, long until) {
         String session = WebSocketServer.activeNftSessionId(nodeId);
-        long until = issuedAt + seconds * 1000L;
+        int seconds = (int)((until-System.currentTimeMillis()+999)/1000);
         if (session == null || session.isBlank() || until <= System.currentTimeMillis()) return;
         Map<String,Long> epochs = new LinkedHashMap<>();
         Map<String,Boolean> drainOnly = new HashMap<>();
@@ -134,6 +146,6 @@ public class EngineLeaseScheduler {
         }
         confirmed.forEach((deadline, ids) -> resourceMapper.update(null, new UpdateWrapper<EngineResource>()
                 .eq("node_id", nodeId).in("resource_id", ids).in("state", "active", "draining")
-                .lt("lease_until", deadline).set("lease_until", deadline)));
+                .eq("meter_blocked",0).set("lease_until", deadline)));
     }
 }

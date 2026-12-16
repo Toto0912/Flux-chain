@@ -192,7 +192,8 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
                 && java.util.Objects.equals(grant.getNum(), dto.getNum())
                 && java.util.Objects.equals(grant.getFlowResetTime(), dto.getFlowResetTime())
                 && java.util.Objects.equals(grant.getExpTime(), dto.getExpTime())
-                && java.util.Objects.equals(grant.getStatus(), dto.getStatus());
+                && java.util.Objects.equals(grant.getStatus(), dto.getStatus())
+                && (dto.getAllowNftNetworkAccounting()==null || java.util.Objects.equals(grant.getAllowNftNetworkAccounting(),dto.getAllowNftNetworkAccounting()));
         if (java.util.Objects.equals(grant.getSpeedId(), dto.getSpeedId()) && !sameConfig) return R.ok(SUCCESS_UPDATE_MSG);
         grant.setSpeedId(dto.getSpeedId());
         return syncGrantSpeed(grant, null);
@@ -366,6 +367,7 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
                 Forward current = forwardService.getById(id);
                 if (current == null || !java.util.Objects.equals(current.getTunnelId(), grant.getTunnelId())
                         || !java.util.Objects.equals(current.getUserId(), grant.getUserId())) continue;
+                if ("nftables".equals(current.getEffectiveEngine())) continue;
                 if (intents.operation(id) != null || tunnel == null) {
                     pending.add(id);
                 } else if (java.util.Objects.equals(current.getStatus(), 0)) {

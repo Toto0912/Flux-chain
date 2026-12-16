@@ -87,8 +87,7 @@ public class EngineAccountingService {
         }
 
         if (digest == null || digest.isBlank() || bindingId == null || bindingId.isBlank() || meterEpoch <= 0
-                || rawD.bitLength() > 64 || rawU.bitLength() > 64
-                || (counterGap && !Boolean.TRUE.equals(payload.get("counterRecovered")))) {
+                || rawD.bitLength() > 64 || rawU.bitLength() > 64) {
             return R.err("COUNTER_GAP: invalid usage identity, gap or overflow");
         }
         long now = System.currentTimeMillis();
@@ -102,17 +101,37 @@ public class EngineAccountingService {
                 return R.err("invalid usage identity or checksum");
             }
         }
+        String instance = payload.getString("instanceId");
+        if (instance.length()>32) return R.err("invalid instance identity");
+        // Serialize accounting with /flow/upload and quota changes in owner order.
+        EngineUsageBinding binding = bindingMapper.selectById(bindingId);
+        User user = null;
+        UserTunnel ut = null;
+        if (binding != null && Objects.equals(nodeId,binding.getNodeId()) && "forward".equals(binding.getOwnerKind())) {
+            if (binding.getUserId()!=null && userMapper!=null)
+                user = userMapper.selectOne(new QueryWrapper<User>().eq("id",binding.getUserId()).last("FOR UPDATE"));
+            if (binding.getForwardId()!=null && forwardMapper!=null)
+                forwardMapper.selectOne(new QueryWrapper<Forward>().eq("id",binding.getForwardId()).last("FOR UPDATE"));
+            if (binding.getUserTunnelId()!=null && binding.getUserTunnelId()>0 && userTunnelMapper!=null)
+                ut = userTunnelMapper.selectOne(new QueryWrapper<UserTunnel>().eq("id",binding.getUserTunnelId()).last("FOR UPDATE"));
+        }
         EngineUsageCursor cursor = cursorMapper.selectOne(new QueryWrapper<EngineUsageCursor>()
                 .eq("node_id", nodeId)
                 .eq("resource_id", resourceId)
                 .eq("meter_epoch", meterEpoch)
                 .last("FOR UPDATE"));
+        if (cursor!=null && cursor.getInstanceId()!=null && !instance.equals(cursor.getInstanceId())) {
+            meterBlocked(nodeId,resourceId,meterEpoch,bindingId,true);
+            return R.err("COUNTER_GAP: instance changed");
+        }
 
         // Older nodes queued a gap marker when the kernel restarted at zero.
         // Only a subsequently healthy meter with the exact already-settled totals
         // can close that marker. Never infer or charge bytes across a gap.
-        if (counterGap && (cursor == null || !bindingId.equals(cursor.getBindingId())
+        if (counterGap && (!Boolean.TRUE.equals(payload.get("counterRecovered"))
+                || cursor == null || !bindingId.equals(cursor.getBindingId())
                 || !rawDStr.equals(cursor.getRawD()) || !rawUStr.equals(cursor.getRawU()))) {
+            meterBlocked(nodeId,resourceId,meterEpoch,bindingId,true);
             return R.err("COUNTER_GAP: no matching settled counters");
         }
         if (cursor != null) {
@@ -128,12 +147,13 @@ public class EngineAccountingService {
             }
         }
 
-        if (seq != (cursor == null ? 1 : cursor.getLastSeq() + 1)) return R.err("usage sequence gap");
+        if (seq != (cursor == null ? 1 : cursor.getLastSeq() + 1)) { meterBlocked(nodeId,resourceId,meterEpoch,bindingId,true); return R.err("usage sequence gap"); }
         BigInteger prevD = cursor != null && cursor.getRawD() != null ? new BigInteger(cursor.getRawD()) : BigInteger.ZERO;
         BigInteger prevU = cursor != null && cursor.getRawU() != null ? new BigInteger(cursor.getRawU()) : BigInteger.ZERO;
         if (rawD.compareTo(prevD) < 0 || rawU.compareTo(prevU) < 0) {
             log.warn("node {} resource {} meterEpoch {} reported counter regression ({}/{} < {}/{})",
                     nodeId, resourceId, meterEpoch, rawD, rawU, prevD, prevU);
+            meterBlocked(nodeId,resourceId,meterEpoch,bindingId,true);
             return R.err("COUNTER_GAP: counter regression rejected");
         }
 
@@ -146,8 +166,6 @@ public class EngineAccountingService {
 
         long chargedD = 0L;
         long chargedU = 0L;
-        EngineUsageBinding binding = bindingId != null && !bindingId.isEmpty() && bindingMapper != null
-                ? bindingMapper.selectById(bindingId) : null;
 
         if (binding == null || !Objects.equals(binding.getNodeId(), nodeId)
                 || !bindingId.equals(binding.getBindingId()) || "SETTLED".equals(binding.getSettlementStatus())) {
@@ -171,9 +189,6 @@ public class EngineAccountingService {
             chargedU = scaledDelta(rawU, prevU, ratio, flowMul);
 
             if ("forward".equals(binding.getOwnerKind()) && binding.getForwardId() != null && forwardMapper != null) {
-                User user = binding.getUserId() != null && userMapper != null ? userMapper.selectById(binding.getUserId()) : null;
-                UserTunnel ut = binding.getUserTunnelId() != null && binding.getUserTunnelId() > 0 && userTunnelMapper != null
-                        ? userTunnelMapper.selectById(binding.getUserTunnelId()) : null;
                 var today = java.time.LocalDate.now();
                 if (billingCycle != null && binding.getUserId() != null) {
                     if (billingCycle.settleLocked(binding.getUserId().intValue(), false, binding.getUserId().intValue(), today, null) && user != null) {
@@ -235,6 +250,7 @@ public class EngineAccountingService {
         if (cursor == null) {
             EngineUsageCursor created = new EngineUsageCursor();
             created.setNodeId(nodeId);
+            created.setInstanceId(instance);
             created.setResourceId(resourceId);
             created.setMeterEpoch(meterEpoch);
             created.setLastSeq(seq);
@@ -253,6 +269,7 @@ public class EngineAccountingService {
                     .eq("node_id", nodeId)
                     .eq("resource_id", resourceId)
                     .eq("meter_epoch", meterEpoch)
+                    .set("instance_id",instance)
                     .set("last_seq", seq)
                     .set("raw_d", rawD.toString())
                     .set("raw_u", rawU.toString())
@@ -262,8 +279,15 @@ public class EngineAccountingService {
                     .set("updated_at", now));
         }
 
+        meterBlocked(nodeId,resourceId,meterEpoch,bindingId,false);
         return R.ok(JSONObject.of("ackSeq", seq, "rawD", rawD.toString(), "rawU", rawU.toString(),
                 "meterEpoch", meterEpoch, "digest", digest));
+    }
+
+    private void meterBlocked(long node,String rid,long epoch,String binding,boolean value) {
+        resourceMapper.update(null,new UpdateWrapper<EngineResource>()
+                .eq("node_id",node).eq("resource_id",rid).eq("meter_epoch",epoch).eq("binding_id",binding)
+                .ne("meter_blocked",value).set("meter_blocked",value));
     }
 
     static String usageDigest(JSONObject b) {
@@ -304,6 +328,14 @@ public class EngineAccountingService {
         b.setUpdatedAt(now);
         bindingMapper.insert(b);
         return b;
+    }
+
+    public void freezeBinding(String id) {
+        if (bindingMapper == null || id == null) return;
+        long now = System.currentTimeMillis();
+        bindingMapper.update(null, new UpdateWrapper<EngineUsageBinding>()
+                .eq("binding_id",id).eq("settlement_status","ACTIVE")
+                .set("settlement_status","FROZEN").set("valid_to",now).set("updated_at",now));
     }
 
     public void freezeBindingsForOwner(String ownerKind, long ownerId) {

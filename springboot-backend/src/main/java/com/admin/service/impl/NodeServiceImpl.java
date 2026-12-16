@@ -115,6 +115,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
     public R getAllNodes() {
         List<Node> nodeList = this.list();
         long now = System.currentTimeMillis();
+        var counts=engineEligibilityService==null ? java.util.Map.<Long,Integer>of() : engineEligibilityService.activeCounts();
         nodeList.forEach(node -> {
             node.setStatus(WebSocketServer.online(node.getId()) ? 1 : 0);
             if (nftCapabilityRegistry != null) {
@@ -124,7 +125,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
                 }
             }
             if (engineEligibilityService != null) {
-                node.setNftActiveCount(engineEligibilityService.countActiveNftBindingsOnNode(node.getId()));
+                node.setNftActiveCount(counts.getOrDefault(node.getId(),0));
             }
         });
         hideNodeSecrets(nodeList);
@@ -187,7 +188,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
                 var live = nftCapabilityRegistry != null
                         ? nftCapabilityRegistry.getFreshLive(node.getId(), WebSocketServer.activeSessionId(node.getId()))
                         : null;
-                updateNode.setNftAdminState(live != null && "READY".equals(live.getState()) ? "READY" : "CHECKING");
+                updateNode.setNftAdminState(live!=null && ("READY".equals(live.getState()) || "LIMITED".equals(live.getState())) ? live.getState() : "CHECKING");
             } else {
                 int active = engineEligibilityService != null ? engineEligibilityService.countActiveNftBindingsOnNode(node.getId()) : 0;
                 updateNode.setNftAdminState(active > 0 ? "DRAINING" : "OFF");
@@ -263,6 +264,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
                         .set("nft_capability_json", snap.getRawJson())
                         .setSql("READY".equals(snap.getState())
                                 ? "nft_admin_state=IF(nft_enabled=1,'READY',nft_admin_state)"
+                                : "LIMITED".equals(snap.getState()) ? "nft_admin_state=IF(nft_enabled=1,'LIMITED',nft_admin_state)"
                                 : "nft_admin_state=IF(nft_enabled=1,'BLOCKED',nft_admin_state)"));
                 return R.ok(snap.toViewMap(System.currentTimeMillis()));
             }

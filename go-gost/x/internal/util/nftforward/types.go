@@ -220,6 +220,7 @@ type PlanReceipt struct {
 	Phase              string           `json:"phase"`
 	Success            bool             `json:"success"`
 	ActualDigest       string           `json:"actualDigest,omitempty"`
+	KernelDigest       string           `json:"kernelDigest,omitempty"`
 	RequestDigest      string           `json:"requestDigest,omitempty"`
 	FailureCode        string           `json:"failureCode,omitempty"`
 	ErrorCategory      string           `json:"errorCategory,omitempty"`
@@ -296,6 +297,27 @@ func NormalizeAddr(raw string) string {
 		return ip.Unmap().String()
 	}
 	return strings.ToLower(s)
+}
+
+// WirePlanDigest uses the original JSON object keys, including optional fields.
+// encoding/json sorts map keys and preserves the priority of array entries.
+func WirePlanDigest(action string, rev, epoch int64, items any) string {
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d|%s", action, rev, epoch, raw)))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func (r *PlanReceipt) BindReadback() {
+	r.KernelDigest = r.ActualDigest
+	fields := []string{r.RequestDigest, r.InstanceID, r.BootID, r.NetNS, r.KernelDigest}
+	for _, row := range r.ResourceResults {
+		fields = append(fields, fmt.Sprintf("%s:%d:%d:%d:%t:%t:%t:%t", row.ResourceID, row.Token, row.Generation, row.PolicyEpoch, row.Present, row.Verified, row.Fenced, row.Draining))
+	}
+	hash := sha256.Sum256([]byte(strings.Join(fields, "|")))
+	r.ActualDigest = "sha256:" + hex.EncodeToString(hash[:])
 }
 
 // ComputePlanDigest computes a deterministic SHA-256 digest over canonicalized plan items.

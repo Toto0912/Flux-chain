@@ -60,6 +60,10 @@ func (w *WALStore) Append(rec IntentRecord) error {
 	if err != nil {
 		return err
 	}
+	raw, err = protectRecord(w.path, raw)
+	if err != nil {
+		return err
+	}
 	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
@@ -101,10 +105,18 @@ func (w *WALStore) Replay() (map[string]IntentRecord, error) {
 	dec := json.NewDecoder(f)
 	for lineNo := 1; ; lineNo++ {
 		var rec IntentRecord
-		if err := dec.Decode(&rec); err == io.EOF {
+		var encoded json.RawMessage
+		if err := dec.Decode(&encoded); err == io.EOF {
 			break
 		} else if err != nil {
 			return nil, fmt.Errorf("nftforward: corrupt wal record %d: %w", lineNo, err)
+		}
+		raw, err := openRecord(w.path, encoded)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return nil, err
 		}
 		if rec.Checksum == "" || rec.Checksum != computeIntentChecksum(rec) {
 			return nil, fmt.Errorf("nftforward: wal checksum mismatch at line %d", lineNo)

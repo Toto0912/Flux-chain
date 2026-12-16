@@ -6,14 +6,14 @@ import type { EnginePreflightResult, preflightForwardEngine } from "@/api";
 type Request = () => ReturnType<typeof preflightForwardEngine>;
 
 export function EnginePreflight({ request, chain = false }: { request: Request | null; chain?: boolean }) {
-  const [response, setResponse] = useState<{ request: Request; result?: EnginePreflightResult }>();
+  const [response, setResponse] = useState<{ request: Request; result?: EnginePreflightResult; error?: string }>();
   useEffect(() => {
     if (!request) return;
     let current = true;
     const timer = window.setTimeout(async () => {
       try {
         const res = await request();
-        if (current) setResponse({ request, result: res.code === 0 ? res.data : undefined });
+        if (current) setResponse({ request, result: res.code === 0 ? res.data : undefined, error: res.msg });
       } catch {
         if (current) {
           setResponse({ request });
@@ -29,7 +29,7 @@ export function EnginePreflight({ request, chain = false }: { request: Request |
     return <p className="text-xs text-default-500">正在检查{chain && "全链路"}节点 nftables 资格与端口预算...</p>;
   }
   const r = response.result;
-  if (!r) return null;
+  if (!r) return <Alert variant="flat" color="warning" title="无法完成 nftables 预检" description={response.error || "未收到有效结果，请重试"} />;
   const cost = chain && r.eligible ? `（预计业务端口 ${r.portCost} / 探测端口 ${r.probeCost}）` : "";
   return <Alert variant="flat" color={r.eligible ? "success" : "warning"}
     title={`${chain ? "全链路 " : ""}nftables 预检${r.eligible ? "通过" : "未通过"}${cost}`}

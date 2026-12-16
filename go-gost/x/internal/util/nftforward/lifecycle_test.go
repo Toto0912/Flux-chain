@@ -9,11 +9,56 @@ import (
 	"time"
 )
 
+func TestExitSharesOnlyMatchingSingleProtocolProbe(t *testing.T) {
+	check := &healthSettings{TCP: true, UDPMode: "off"}
+	it := PlanItem{Role: "exit", OwnerKind: "chain", OwnerID: 1, Generation: 4, Strategy: "fifo", Transport: "tcp",
+		Listen: EndpointAddr{IP: "192.0.2.1", Port: 41003}, TargetHealth: check, ProbePort: 41004,
+		Targets: []TargetSpec{{IP: "192.0.2.2", Port: 80}, {IP: "192.0.2.3", Port: 80}}}
+	pair := func() (PlanItem, PlanItem) {
+		a, b := it, it
+		a.ResourceID = "tcp"
+		a.ServiceName = "svc"
+		b.ResourceID = "udp"
+		b.ServiceName = "svc_udp"
+		b.Transport = "udp"
+		b.ProbePort = 0
+		return a, b
+	}
+	for _, proto := range []string{"tcp", "udp"} {
+		if proto == "udp" {
+			check.TCP = false
+			check.UDPMode = "echo_fixed"
+		}
+		a, b := pair()
+		groups := healthGroups(map[string]PersistedItem{"a": {State: "active", LeaseUntil: 2, Item: a}, "b": {State: "active", LeaseUntil: 2, Item: b}}, 1)
+		if len(groups) != 1 || healthProtocol(a) != proto || healthProtocol(b) != proto {
+			t.Fatalf("exit pair did not share %s probe", proto)
+		}
+		b.Targets = append([]TargetSpec(nil), a.Targets...)
+		b.Targets[0].Port++
+		if healthKey(a) == healthKey(b) {
+			t.Fatal("same generation target change retained old probe")
+		}
+	}
+	check.TCP = true
+	a, b := pair()
+	if healthKey(a) == healthKey(b) || healthProtocol(a) != "tcp" || healthProtocol(b) != "udp" {
+		t.Fatal("different enabled probes were merged")
+	}
+	it.Role = "forward"
+	check.UDPMode = "off"
+	a, b = pair()
+	if healthKey(a) == healthKey(b) || healthProtocol(b) != "udp" {
+		t.Fatal("ordinary forward probe unexpectedly shared")
+	}
+}
+
 func TestReadbackTracksEffectiveState(t *testing.T) {
 	key := IngressAnyKey{Family: 4, Proto: 17, Port: 21000}
 	pi := PersistedItem{Token: 1, State: "active", Item: PlanItem{Family: 4, Transport: "udp",
 		Listen: EndpointAddr{Port: 21000}, Targets: []TargetSpec{{IP: "192.0.2.1", Port: 443}}}}
 	s := InspectSnapshot{StructuredReadback: true, BaseChainsOK: true, TokensPresent: map[uint16]bool{1: true},
+		Counters:   map[uint16]CounterReading{1: {Token: 1, Present: true}},
 		AcctMapped: map[uint16]uint8{1: 3}, ManagedAny: map[IngressAnyKey]bool{key: true},
 		IngressAny: map[IngressAnyKey]uint16{key: 1}, MarkAny: map[IngressAnyKey]string{key: "m_1"},
 		LeasedTokens: map[uint16]bool{1: true}, Masq: map[uint16]bool{1: true},

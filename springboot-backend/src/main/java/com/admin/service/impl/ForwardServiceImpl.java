@@ -258,6 +258,23 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                 existForward.getForwardEngine() != null ? existForward.getForwardEngine() : "gost");
         if (targetEngine == null) return R.err("转发引擎仅支持 gost 或 nftables");
         updatedForward.setForwardEngine(targetEngine);
+        if (!repair && !tunnelChanged && !Objects.equals(updatedForward.getName(),existForward.getName())
+                && Objects.equals(targetEngine,existForward.getForwardEngine())
+                && Objects.equals(targetEngine,existForward.getEffectiveEngine())
+                && Objects.equals(updatedForward.getRemoteAddr(),existForward.getRemoteAddr())
+                && Objects.equals(updatedForward.getStrategy(),existForward.getStrategy())
+                && Objects.equals(updatedForward.getProbeMode(),existForward.getProbeMode())
+                && Objects.equals(updatedForward.getUdpEchoPort(),existForward.getUdpEchoPort())
+                && Objects.equals(updatedForward.getInPort(),existForward.getInPort())
+                && Objects.equals(updatedForward.getOutPort(),existForward.getOutPort())
+                && Objects.equals(updatedForward.getInterfaceName(),existForward.getInterfaceName())
+                && Objects.equals(Objects.toString(updatedForward.getTargetHealthConfig(),""),Objects.toString(existForward.getTargetHealthConfig(),""))
+                && intents.operation(existForward.getId())==null) {
+            return update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                    .eq("id",existForward.getId()).eq("status",1).eq("desired_rev",existForward.getDesiredRev())
+                    .set("name",updatedForward.getName()).set("updated_time",System.currentTimeMillis()))
+                    ? R.ok("名称已更新") : R.err(409,"规则状态已变化");
+        }
         if ("nftables".equals(targetEngine) && engineEligibilityService != null) {
             ForwardDto pfDto = new ForwardDto();
             pfDto.setName(updatedForward.getName());
@@ -310,7 +327,14 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                     engineDeploymentService.retireForwardResources(existForward.getId(), oldTunnel.getInNodeId(), oldResourceIds, false);
                 } else if (deployed.getCode() == 202) {
                     return deployed;
-                } else if (deployed.getCode() != 0 && wasNft) {
+                } else if (deployed.getCode() != 0) {
+                    if (!wasNft && Objects.equals(existForward.getStatus(),1)) {
+                        if (!intents.canRestore(existForward,oldTunnel,oldGrant,token))
+                            return R.err("原授权已变更，等待回收");
+                        R restored = createGostServices(existForward,oldTunnel,oldGrant==null?null:oldGrant.getSpeedId(),
+                                getRequiredNodes(oldTunnel),oldGrant);
+                        if (restored.getCode()!=0) return R.err(202,"原 GOST 服务恢复失败，等待清理");
+                    }
                     intents.finish(existForward, oldTunnel, oldGrant, token, () -> update(
                             new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
                                     .eq("id", existForward.getId()).eq("status", -3)
@@ -319,11 +343,24 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                 }
             } else {
                 if (wasNft && engineDeploymentService != null && oldTunnel.getInNodeId() != null) {
-                    R retireRes = engineDeploymentService.retireForward(existForward.getId(), oldTunnel.getInNodeId(), true);
+                    R retireRes = engineDeploymentService.retireAllForwards(existForward.getId());
                     if (retireRes.getCode() != 0) return retireRes;
                 }
                 if (wasNft) {
                     deployed = createGostServices(updatedForward, tunnel, limiter, nodeInfo, userTunnel);
+                    if (deployed.getCode()!=0 && intents.canRestore(existForward,oldTunnel,oldGrant,token)
+                            && deleteOldGostServices(updatedForward,tunnel).getCode()==0) {
+                        Forward previous = getById(existForward.getId());
+                        previous.setStatus(existForward.getStatus());
+                        if (mayRecover(previous,previous)) {
+                            R rollback = engineDeploymentService.deployOrdinaryForward(previous,oldTunnel,
+                                    getRequiredNodes(oldTunnel).getInNode(),"restore");
+                            if (rollback.getCode()==0) intents.finish(previous,oldTunnel,oldGrant,token,()->update(
+                                    new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                                            .eq("id",previous.getId()).eq("status",-3).set("status",previous.getStatus())));
+                            else if (rollback.getCode()==202) return rollback;
+                        }
+                    }
                 } else if (tunnelChanged || repair) {
                     deployed = updateGostServicesWithTunnelChange(existForward, updatedForward, tunnel, limiter, nodeInfo, userTunnel);
                 } else {
@@ -386,7 +423,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             var op=intents.operation(id);
             if (("nftables".equals(forward.getEffectiveEngine()) || "nftables".equals(forward.getForwardEngine()))
                     && engineDeploymentService != null && tunnel.getInNodeId() != null) {
-                R retireRes = engineDeploymentService.retireForward(forward.getId(), tunnel.getInNodeId(), true);
+                R retireRes = engineDeploymentService.retireAllForwards(forward.getId());
                 if (retireRes.getCode() != 0) return R.err(202, "删除已受理，正在等待 nftables 节点回收");
                 for (var resource : intents.resources(op)) {
                     intents.confirmed(forward.getId(), op.token(), resource.bit());
@@ -1396,6 +1433,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
     private Forward updateForwardEntity(ForwardUpdateDto forwardUpdateDto, Forward existForward, Tunnel tunnel) {
         Forward forward = new Forward();
         BeanUtils.copyProperties(forwardUpdateDto, forward);
+        if (forwardUpdateDto.getInterfaceName()==null) forward.setInterfaceName(existForward.getInterfaceName());
         forward.setUserId(existForward.getUserId());
         forward.setEffectiveEngine(existForward.getEffectiveEngine());
         forward.setDesiredRev(existForward.getDesiredRev());
@@ -1517,6 +1555,15 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         if (!intents.claim(id)) return R.err(202, "该转发正在同步");
         try {
             Forward f = getById(id);
+            if (f!=null && Objects.equals(expectedRev,f.getDesiredRev()) && intents.operation(id)==null
+                    && !engineDeploymentService.awaitingConfirmation("forward",id)
+                    && (Objects.equals(f.getStatus(),-1) || "gost".equals(f.getEffectiveEngine()))) {
+                R cleaned=engineDeploymentService.retireAllForwards(id);
+                if (cleaned.getCode()!=0) return cleaned;
+                return update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                        .eq("id",id).eq("desired_rev",expectedRev).eq("status",f.getStatus())
+                        .set("forward_engine","gost").set("effective_engine","gost")) ? R.ok() : R.err(409,"状态已变化");
+            }
             if (f == null || !Objects.equals(f.getDesiredRev(), expectedRev)
                     || !"nftables".equals(f.getEffectiveEngine()) || !List.of(0, 1).contains(f.getStatus())
                     || intents.operation(id) != null) return R.err(409, "转发状态已变更");

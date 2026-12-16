@@ -389,6 +389,7 @@ class NftablesForwardSuiteTest {
         inNode.setId(1L);
         inNode.setServerIp("10.0.0.1");
 
+        when(forwardMapper.update(isNull(),any())).thenReturn(1);
         deploymentService.deployOrdinaryForward(fwd, tun, inNode, "deploy");
         verify(bindingMapper).insert(argThat(b -> b != null
                 && "forward".equals(b.getOwnerKind())

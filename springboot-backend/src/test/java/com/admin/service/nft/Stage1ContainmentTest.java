@@ -251,8 +251,12 @@ class Stage1ContainmentTest {
         JSONObject receipt = JSONObject.parseObject(request.toJSONString());
         receipt.put("phase","ACTIVE");
         receipt.put("success",true);
-        receipt.put("actualDigest","readback");
-        JSONObject row = JSONObject.of("generation",5,"policyEpoch",3);
+        String kernel="sha256:"+"a".repeat(64);
+        receipt.putAll(Map.of("instanceId","inst","bootId","boot","netns","net","kernelDigest",kernel));
+        receipt.put("actualDigest","sha256:"+ChainPlanCompiler.sha256Hex(
+                "sha|inst|boot|net|"+kernel+"|rid:7:5:3:true:true:false:false"));
+        JSONObject row=JSONObject.of("generation",5,"policyEpoch",3);
+        row.putAll(Map.of("resourceId","rid","token",7,"verified",true,"present",true,"fenced",false,"draining",false));
         receipt.put("resourceResults",List.of(row));
         assertTrue(EngineDeploymentService.matchesPlanReceipt(request,receipt));
         for (String key : request.keySet()) {
@@ -260,6 +264,13 @@ class Stage1ContainmentTest {
             assertFalse(EngineDeploymentService.matchesPlanReceipt(request,receipt),key);
             receipt.put(key,saved);
         }
+        row.put("verified",false);
+        assertFalse(EngineDeploymentService.matchesPlanReceipt(request,receipt));
+        row.put("verified",true);
+        receipt.put("actualDigest","sha256:"+"b".repeat(64));
+        assertFalse(EngineDeploymentService.matchesPlanReceipt(request,receipt));
+        receipt.put("actualDigest","sha256:"+ChainPlanCompiler.sha256Hex(
+                "sha|inst|boot|net|"+kernel+"|rid:7:5:3:true:true:false:false"));
         row.put("generation",4);
         assertFalse(EngineDeploymentService.matchesPlanReceipt(request,receipt));
         row.put("generation",5);
@@ -301,7 +312,7 @@ class Stage1ContainmentTest {
     }
 
     @Test
-    void portReservationConflictRollsBackInsteadOfPartialCommit() {
+    void portReservationConflictRejectsMixedOwnerRequest() {
         NodePortReservationMapper mapper = mock(NodePortReservationMapper.class);
         NodePortReservation existing = new NodePortReservation();
         existing.setNodeId(2L);
@@ -322,26 +333,7 @@ class Stage1ContainmentTest {
     }
 
     @Test
-    void pausedChainPreflightAndUpdateDoNotActivate() {
-        ForwardChainServiceImpl svc = new ForwardChainServiceImpl();
-        ForwardChain old = new ForwardChain();
-        old.setId(50L);
-        old.setStatus(0);
-        old.setInNodeId(1L);
-        old.setInPort(10000);
-        old.setProtocol("udp");
-        old.setChainEngine("nftables");
-        old.setEffectiveEngine("nftables");
-        old.setHopsJson("[{\"nodeIds\":[2]}]");
-        old.setRemoteAddr("1.1.1.1:53");
-        old.setStrategy("fifo");
-        old.setProbeMode("tcp");
-        old.setProbeIntervalMs(60000);
-        old.setProbeTimeoutMs(3000);
-        old.setSwitchThresholdMs(20);
-        old.setPolicyEpoch(1L);
-
-        // Ensure paused nftables item compilation sets paused=true on every item
+    void pausedPlanMarksBothTransportsInactive() {
         ChainPlanCompiler compiler = new ChainPlanCompiler();
         Forward f = new Forward();
         f.setId(1L);
@@ -355,5 +347,7 @@ class Stage1ContainmentTest {
         n.setServerIp("192.0.2.1");
         List<Map<String, Object>> items = compiler.compileOrdinaryForwardItems(f, compiler.prepareForward(f, t), null, 1L, 1L, "b1", 30);
         assertEquals(2, items.size());
+        assertTrue(items.stream().allMatch(item -> Boolean.TRUE.equals(item.get("paused"))));
+        assertEquals(Set.of("tcp","udp"),items.stream().map(item -> item.get("transport")).collect(java.util.stream.Collectors.toSet()));
     }
 }

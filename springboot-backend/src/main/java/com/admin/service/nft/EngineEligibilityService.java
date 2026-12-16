@@ -129,6 +129,11 @@ public class EngineEligibilityService {
                 res.reject("POLICY_CONFLICT", "当前授权尚未允许「" + BILLING_BASIS_NFT + "」计量口径，请联系管理员在用户授权中开启");
             }
         }
+        if (!res.isEligible()) return res;
+        if (!ChainPlanCompiler.supportsStrategy(dto.getStrategy())) {
+            res.reject("INVALID_PLAN","nftables 不支持该负载策略");
+            return res;
+        }
 
         int family = inferTargetFamily(dto.getRemoteAddr(), res, 0, true);
         if (res.isEligible()) {
@@ -159,6 +164,10 @@ public class EngineEligibilityService {
 
         if (dto == null) {
             res.reject("INVALID_PLAN", "转发链参数不能为空");
+            return res;
+        }
+        if (!ChainPlanCompiler.supportsStrategy(dto.getStrategy())) {
+            res.reject("INVALID_PLAN","nftables 不支持该负载策略");
             return res;
         }
         if (!"udp".equalsIgnoreCase(dto.getProtocol())) {
@@ -311,6 +320,27 @@ public class EngineEligibilityService {
             return "该隧道下存在 " + nftCount + " 条 nftables 转发规则，设置出站网卡前请先将对应规则迁回 GOST";
         }
         return null;
+    }
+
+    public Map<Long,Integer> activeCounts() {
+        Map<Long,Integer> counts=new HashMap<>();
+        Map<Integer,Long> entries=new HashMap<>();
+        for (Tunnel t:tunnelMapper.selectList(new QueryWrapper<Tunnel>().select("id","in_node_id")))
+            entries.put(t.getId().intValue(),t.getInNodeId());
+        for (Forward f:forwardMapper.selectList(new QueryWrapper<Forward>().select("tunnel_id")
+                .in("status",1,0,-1,-2,-3).and(w->w.eq("forward_engine","nftables").or().eq("effective_engine","nftables")))) {
+            Long entry=entries.get(f.getTunnelId());
+            if (entry!=null) counts.merge(entry,1,Integer::sum);
+        }
+        for (ForwardChain c:forwardChainMapper.selectList(new QueryWrapper<ForwardChain>().select("in_node_id","hops_json")
+                .and(w->w.eq("chain_engine","nftables").or().eq("effective_engine","nftables")))) {
+            Set<Long> nodes=new HashSet<>();
+            nodes.add(c.getInNodeId());
+            if (hasText(c.getHopsJson())) for (var hop:com.alibaba.fastjson2.JSON.parseArray(c.getHopsJson(),ForwardChainDto.Hop.class))
+                if (hop!=null && hop.getNodeIds()!=null) nodes.addAll(hop.getNodeIds());
+            for (Long node:nodes) if (node!=null) counts.merge(node,1,Integer::sum);
+        }
+        return counts;
     }
 
     public int countActiveNftBindingsOnNode(Long nodeId) {

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ type TcpProbeScope struct {
 
 // TcpProbeGrant registers an approved next-hop or exit target for a suffix probe listener.
 type TcpProbeGrant struct {
+	session     string
 	Scope       TcpProbeScope `json:"scope"`
 	Ticket      string        `json:"ticket"`
 	ListenPort  int           `json:"listenPort,omitempty"`
@@ -57,6 +59,7 @@ type tcpProbeWireRequest struct {
 	Kind       string         `json:"kind"` // "TCP_LOCAL" | "TCP_CHAIN"
 	Ticket     string         `json:"ticket"`
 	HopTickets []string       `json:"hopTickets,omitempty"`
+	HopMACs    []string       `json:"hopMACs,omitempty"`
 	Scope      TcpProbeScope  `json:"scope"`
 	TimeoutMs  int            `json:"timeoutMs"`
 	Mac        string         `json:"mac"`
@@ -78,6 +81,7 @@ type ScopedTcpProbeServer struct {
 	secret    []byte
 	listeners map[int]net.Listener
 	grants    map[string]TcpProbeGrant
+	session   string
 	sem       chan struct{}
 	closed    bool
 }
@@ -164,6 +168,31 @@ func (s *ScopedTcpProbeServer) Close() {
 
 // IssueGrant registers a single-use ticket bound to scope and optional approved target.
 func (s *ScopedTcpProbeServer) IssueGrant(grant TcpProbeGrant) (string, error) {
+	for _, end := range []EndpointAddr{{IP: grant.NextHost, Port: grant.NextPort}, {IP: grant.TargetHost, Port: grant.TargetPort}} {
+		if end.IP == "" && end.Port == 0 {
+			continue
+		}
+		ip, err := netip.ParseAddr(end.IP)
+		if err != nil || ip.Zone() != "" || isForbiddenEndpointAddr(ip) || end.Port < 1 || end.Port > 65535 {
+			return "", errors.New("invalid probe destination")
+		}
+	}
+	return s.registerGrant(grant)
+}
+
+func (s *ScopedTcpProbeServer) ResetSession(session string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.session = session
+	clear(s.grants)
+}
+
+func probeID(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func (s *ScopedTcpProbeServer) registerGrant(grant TcpProbeGrant) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UnixMilli()
@@ -178,17 +207,17 @@ func (s *ScopedTcpProbeServer) IssueGrant(grant TcpProbeGrant) (string, error) {
 	if s.closed {
 		return "", errors.New("tcp probe server closed")
 	}
-	if grant.Ticket == "" {
-		rawTok := make([]byte, 32)
-		if _, err := rand.Read(rawTok); err != nil {
-			return "", err
-		}
-		grant.Ticket = base64.RawURLEncoding.EncodeToString(rawTok)
+	rawTok := make([]byte, 32)
+	if _, err := rand.Read(rawTok); err != nil {
+		return "", err
 	}
-	if grant.ExpiresAt == 0 {
-		grant.ExpiresAt = now + tcpProbeTicketTTL.Milliseconds()
+	grant.session = s.session
+	grant.Ticket = computeScopeMAC(s.secret, grant.Scope, s.session+":"+base64.RawURLEncoding.EncodeToString(rawTok))
+	limit := now + tcpProbeTicketTTL.Milliseconds()
+	if grant.ExpiresAt == 0 || grant.ExpiresAt > limit {
+		grant.ExpiresAt = limit
 	}
-	s.grants[grant.Ticket] = grant
+	s.grants[probeID(grant.Ticket)] = grant
 	return grant.Ticket, nil
 }
 
@@ -199,7 +228,6 @@ func (s *ScopedTcpProbeServer) ProbeLocalDuration(ctx context.Context, addr stri
 		Ticket:    ticket,
 		Scope:     scope,
 		TimeoutMs: timeoutMs,
-		Mac:       computeScopeMAC([]byte(ticket), scope, ticket),
 	}, timeoutMs)
 }
 
@@ -217,12 +245,23 @@ func (s *ScopedTcpProbeServer) ProbeChainDuration(ctx context.Context, firstAddr
 		HopTickets: hopTickets,
 		Scope:      scope,
 		TimeoutMs:  timeoutMs,
-		Mac:        computeScopeMAC([]byte(ticket), scope, ticket),
 		Hops:       hops,
 	}, timeoutMs)
 }
 
 func (s *ScopedTcpProbeServer) dialAndExchange(ctx context.Context, addr string, req tcpProbeWireRequest, timeoutMs int) (float64, string, error) {
+	// Keys arrive only over the authenticated control channel. Relays forward
+	// per-hop request proofs and never receive the exit response key.
+	terminalKey := req.Ticket
+	req.Ticket = probeID(terminalKey)
+	req.Mac = computeScopeMAC([]byte(terminalKey), req.Scope, req.Kind+":"+req.Ticket)
+	req.HopTickets = append([]string(nil), req.HopTickets...)
+	for i, key := range req.HopTickets {
+		terminalKey = key
+		id := probeID(key)
+		req.HopTickets[i] = id
+		req.HopMACs = append(req.HopMACs, computeScopeMAC([]byte(key), req.Scope, req.Kind+":"+id))
+	}
 	if timeoutMs < 200 || timeoutMs > 5000 {
 		timeoutMs = 3000
 	}
@@ -271,7 +310,7 @@ func (s *ScopedTcpProbeServer) dialAndExchange(ctx context.Context, addr string,
 	if resp.Phase != expectedPhase {
 		return 0, expectedPhase, fmt.Errorf("unexpected probe response phase %q (want %s)", resp.Phase, expectedPhase)
 	}
-	expectedMac := computeScopeMAC([]byte(terminalTicket), req.Scope, saltPrefix+terminalTicket)
+	expectedMac := computeScopeMAC([]byte(terminalKey), req.Scope, saltPrefix+terminalTicket)
 	if resp.Mac == "" || !hmac.Equal([]byte(strings.ToLower(resp.Mac)), []byte(expectedMac)) {
 		return 0, expectedPhase, errors.New("probe response authentication failed")
 	}
@@ -325,7 +364,7 @@ func (s *ScopedTcpProbeServer) handleConn(port int, conn net.Conn) {
 		writeProbeResp(conn, tcpProbeWireResponse{
 			OK:    true,
 			Phase: "LOCAL_ACK",
-			Mac:   computeScopeMAC([]byte(req.Ticket), req.Scope, "ack:"+req.Ticket),
+			Mac:   computeScopeMAC([]byte(grant.Ticket), req.Scope, "ack:"+req.Ticket),
 		})
 		return
 	}
@@ -345,7 +384,7 @@ func (s *ScopedTcpProbeServer) handleConn(port int, conn net.Conn) {
 				writeProbeResp(conn, tcpProbeWireResponse{OK: false, Phase: "DIAL", Reason: "next hop does not match approved probe grant"})
 				return
 			}
-			if len(req.HopTickets) != len(req.Hops) || req.HopTickets[0] == "" {
+			if len(req.HopTickets) != len(req.Hops) || len(req.HopMACs) != len(req.Hops) || req.HopTickets[0] == "" {
 				writeProbeResp(conn, tcpProbeWireResponse{OK: false, Phase: "DIAL", Reason: "missing per-hop probe ticket"})
 				return
 			}
@@ -363,7 +402,8 @@ func (s *ScopedTcpProbeServer) handleConn(port int, conn net.Conn) {
 			nextTicket := req.HopTickets[0]
 			fwdReq.HopTickets = req.HopTickets[1:]
 			fwdReq.Ticket = nextTicket
-			fwdReq.Mac = computeScopeMAC([]byte(nextTicket), fwdReq.Scope, nextTicket)
+			fwdReq.Mac = req.HopMACs[0]
+			fwdReq.HopMACs = req.HopMACs[1:]
 			raw, _ := json.Marshal(fwdReq)
 			if _, err := nc.Write(append(raw, '\n')); err != nil {
 				writeProbeResp(conn, tcpProbeWireResponse{OK: false, Phase: "LOCAL_ACK", Reason: err.Error()})
@@ -395,7 +435,7 @@ func (s *ScopedTcpProbeServer) handleConn(port int, conn net.Conn) {
 			OK:        true,
 			Phase:     "TARGET",
 			LatencyMs: maxInt64(1, time.Since(tStart).Milliseconds()),
-			Mac:       computeScopeMAC([]byte(req.Ticket), req.Scope, "target:"+req.Ticket),
+			Mac:       computeScopeMAC([]byte(grant.Ticket), req.Scope, "target:"+req.Ticket),
 		})
 		return
 	}
@@ -407,7 +447,7 @@ func (s *ScopedTcpProbeServer) consumeGrant(port int, kind string, ticket string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g, ok := s.grants[ticket]
-	if !ok {
+	if !ok || g.session != s.session {
 		return TcpProbeGrant{}, false
 	}
 	if g.ListenPort > 0 && g.ListenPort != port {
@@ -416,17 +456,17 @@ func (s *ScopedTcpProbeServer) consumeGrant(port int, kind string, ticket string
 	if g.AllowedKind != "" && g.AllowedKind != kind {
 		return TcpProbeGrant{}, false
 	}
-	delete(s.grants, ticket)
 	if time.Now().UnixMilli() >= g.ExpiresAt {
 		return TcpProbeGrant{}, false
 	}
 	if g.Scope != scope {
 		return TcpProbeGrant{}, false
 	}
-	expected := computeScopeMAC([]byte(ticket), scope, ticket)
+	expected := computeScopeMAC([]byte(g.Ticket), scope, kind+":"+ticket)
 	if !hmac.Equal([]byte(strings.ToLower(macHex)), []byte(expected)) {
 		return TcpProbeGrant{}, false
 	}
+	delete(s.grants, ticket)
 	return g, true
 }
 

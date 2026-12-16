@@ -191,6 +191,7 @@ public class ChainPlanCompiler {
         }
 
         public List<ChainRule> endpoint(Node node, JSONObject ep, Set<String> peers, JSONObject next, String nextHost) {
+            if (peers==null || peers.isEmpty()) throw new IllegalArgumentException("INVALID_PLAN: 中转和出口必须指定上游节点");
             int width = portsPerSuffix(strategy, targets.size());
             List<ChainRule> items = new ArrayList<>(2 * width);
             for (String transport : List.of("tcp", "udp")) {
@@ -337,8 +338,13 @@ public class ChainPlanCompiler {
     record Targets(int family, List<Map<String, Object>> items) {}
     record ForwardInputs(Targets targets, String tcpListenIp, String udpListenIp, Object health) {}
 
+    static boolean supportsStrategy(String strategy) {
+        return strategy==null || strategy.isEmpty() || Set.of("round","rand","fifo","latency").contains(strategy);
+    }
+
     ForwardInputs prepareForward(Forward forward, Tunnel tunnel) {
         if (forward == null || tunnel == null) throw new IllegalArgumentException("INVALID_PLAN: 转发或隧道不能为空");
+        if (!supportsStrategy(forward.getStrategy())) throw new IllegalArgumentException("INVALID_PLAN: 不支持该负载策略");
         Targets targets = parseTargets(forward.getRemoteAddr(), 0);
         String tcp = normalizeAndValidateListenIp(tunnel.getTcpListenAddr(), targets.family(), "tcpListenAddr");
         String udp = normalizeAndValidateListenIp(tunnel.getUdpListenAddr(), targets.family(), "udpListenAddr");
@@ -421,6 +427,7 @@ public class ChainPlanCompiler {
             return family == 6 ? "::" : "0.0.0.0";
         }
         String trimmed = raw.trim();
+        if (family==4 && "[::]".equals(trimmed)) return "0.0.0.0";
         if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length() > 2) {
             trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
         }
@@ -465,6 +472,7 @@ public class ChainPlanCompiler {
                 throw new IllegalArgumentException("POLICY_CONFLICT: 目标地址「" + hp.host + "」属于受限或保留地址");
             }
             int f = literalFamily(hp.host);
+            if (f==0) throw new IllegalArgumentException("INVALID_PLAN: nftables 目标必须使用有效的 IP 地址");
             String normalizedHost = hp.host;
             if (f != 0) {
                 if (seenLiteralFamily != 0 && seenLiteralFamily != f) {
@@ -542,7 +550,15 @@ public class ChainPlanCompiler {
         if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
             h = h.substring(1, h.length() - 1).trim();
         }
-        if (h.matches("^(\\d{1,3}\\.){3}\\d{1,3}$") || h.contains(":")) {
+        if (!h.contains(":")) {
+            String[] parts=h.split("\\.",-1);
+            if (parts.length!=4) return 0;
+            for (String part:parts) {
+                if (!part.matches("0|[1-9][0-9]{0,2}") || Integer.parseInt(part)>255) return 0;
+            }
+            return 4;
+        }
+        if (h.matches("[0-9A-Fa-f:.]+")) {
             try {
                 InetAddress addr = InetAddress.getByName(h);
                 if (addr instanceof Inet4Address) return 4;
@@ -559,6 +575,7 @@ public class ChainPlanCompiler {
         if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
             h = h.substring(1, h.length() - 1).trim();
         }
+        if (literalFamily(h)==0) return h;
         try {
             InetAddress addr = InetAddress.getByName(h);
             return addr.getHostAddress();

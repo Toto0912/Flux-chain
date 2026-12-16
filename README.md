@@ -20,7 +20,7 @@ FluxChain 是一个支持普通端口转发、隧道转发和多跳转发链的�
 如需导入原项目数据库，请在安装前将备份命名为 `gost.sql`，放到当前目录。**仅全新安装时导入。**
 
 ```bash
-curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/main/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh
+curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.3/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh
 ```
 
 - **默认端口**　前端 `6366`，后端 `6365`，安装时可修改。
@@ -43,10 +43,14 @@ curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/main/pa
 在**原安装目录**执行以下命令，先备份再更新。请保留 `.env` 和数据库卷。
 
 ```bash
-sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/main/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh update
+sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.3/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh update
 ```
 
-从 v1.2.2 升级时，更新脚本会自动迁移数据库，无需手动执行 SQL。更新后请重新登录。可按提示或通过菜单选项 5 清理未使用的旧版 FluxChain 镜像，也可运行 `sudo bash panel_install.sh cleanup`。
+使用匹配版本的 `panel_install.sh update` 时，脚本会先执行数据库迁移。手工执行 `docker compose pull` 和 `docker compose up -d` 不会迁移数据库，后端启动也不会自动执行 SQL。手工部署请先备份，停止旧后端，使用目标版本安装脚本完成升级。请勿用已发布的旧脚本迁移自行构建的新代码。
+
+本次修订增加了计量异常标志，已安装 v1.2.3 的环境也需要执行新版迁移。升级时先备份数据库和节点状态，维护窗口内更新面板及全部 nftables 节点。节点的 `.nft-state.key` 用于保护含探测密钥的本地状态，恢复时需要保留与状态文件匹配的密钥，请单独安全保管。升级期间请暂停新增或修改 nftables 规则，节点全部重连并通过环境检测后再进行下发。
+
+更新后请重新登录。可通过菜单选项 5 或 `sudo bash panel_install.sh cleanup` 清理未使用的旧版 FluxChain 镜像。
 
 ## 安装与更新节点
 

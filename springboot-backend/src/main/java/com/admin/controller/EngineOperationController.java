@@ -15,6 +15,8 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/v1")
 public class EngineOperationController {
 
+    @Autowired private com.admin.mapper.ForwardMapper forwards;
+    @Autowired private com.admin.mapper.UserMapper users;
     @Autowired
     private EngineEligibilityService eligibilityService;
 
@@ -26,6 +28,18 @@ public class EngineOperationController {
                               @RequestParam(required = false) Long excludeId) {
         Integer userId = JwtUtil.getUserIdFromToken();
         Integer roleId = JwtUtil.getRoleIdFromToken();
+        if (excludeId != null) {
+            var current=forwards.selectById(excludeId);
+            if (current==null || roleId==null || userId==null || (roleId!=0 && !userId.equals(current.getUserId())))
+                return R.err(403,"无法核实所属转发");
+            if (roleId==0) {
+                var owner=users.selectById(current.getUserId());
+                if (owner==null) return R.err(403,"无法核实所属账号");
+                userId=current.getUserId();
+                roleId=owner.getRoleId();
+            }
+            if (dto.getInterfaceName()==null) dto.setInterfaceName(current.getInterfaceName());
+        }
         return R.ok(eligibilityService.preflightForward(dto, userId, roleId, excludeId));
     }
 

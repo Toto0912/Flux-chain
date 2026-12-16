@@ -4,22 +4,22 @@ import "context"
 
 // CounterReading holds kernel-reported cumulative packet and byte counts for one token.
 type CounterReading struct {
-	Token    uint16
-	OrigPkts uint64
-	OrigBytes uint64
-	ReplyPkts uint64
+	Token      uint16
+	OrigPkts   uint64
+	OrigBytes  uint64
+	ReplyPkts  uint64
 	ReplyBytes uint64
-	Present  bool
+	Present    bool
 }
 
 // ConntrackFlow represents a single tracked netfilter connection matching a managed token.
 type ConntrackFlow struct {
-	Family   int
-	Proto    uint8
-	Token    uint16
-	OrigDst  string
-	OrigPort uint16
-	ReplySrc string
+	Family    int
+	Proto     uint8
+	Token     uint16
+	OrigDst   string
+	OrigPort  uint16
+	ReplySrc  string
 	ReplyPort uint16
 }
 
@@ -80,6 +80,8 @@ type InspectSnapshot struct {
 	PoolTargetChain    map[uint16]string
 	SNAT               map[uint16]string
 	Masq               map[uint16]bool
+	PeerEnforced       map[uint16]bool
+	PeerAllow          map[uint16]map[string]bool
 	AcctMapped         map[uint16]uint8
 	Digest             string
 }

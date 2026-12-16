@@ -484,23 +484,6 @@ CREATE TABLE IF NOT EXISTS `engine_usage_cursor` (
   PRIMARY KEY (`node_id`, `resource_id`, `meter_epoch`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-INSERT IGNORE INTO `node_port_reservation` (`node_id`, `port`, `owner_kind`, `owner_id`, `reservation_id`, `phase`, `updated_at`)
-SELECT t.in_node_id, f.in_port, 'forward', f.id, CONCAT('mig-f-in-', f.id), 'ACTIVE', f.updated_time
-FROM `forward` f
-JOIN `tunnel` t ON f.tunnel_id = t.id
-WHERE f.in_port > 0;
-
-INSERT IGNORE INTO `node_port_reservation` (`node_id`, `port`, `owner_kind`, `owner_id`, `reservation_id`, `phase`, `updated_at`)
-SELECT t.out_node_id, f.out_port, 'forward', f.id, CONCAT('mig-f-out-', f.id), 'ACTIVE', f.updated_time
-FROM `forward` f
-JOIN `tunnel` t ON f.tunnel_id = t.id
-WHERE t.type = 2 AND f.out_port IS NOT NULL AND f.out_port > 0;
-
-INSERT IGNORE INTO `node_port_reservation` (`node_id`, `port`, `owner_kind`, `owner_id`, `reservation_id`, `phase`, `updated_at`)
-SELECT fc.in_node_id, fc.in_port, 'chain', fc.id, CONCAT('mig-c-in-', fc.id), 'ACTIVE', fc.updated_time
-FROM `forward_chain` fc
-WHERE fc.in_port > 0;
-
 -- Stage 1 nftables 事务、命令追踪、所有权版本下限与资源扩展列
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_operation' AND column_name='policy_epoch'),
   'SELECT 1', 'ALTER TABLE engine_operation ADD COLUMN policy_epoch BIGINT NOT NULL DEFAULT 0');
@@ -597,3 +580,32 @@ CREATE TABLE IF NOT EXISTS `engine_owner_floor` (
   `updated_at` bigint NOT NULL DEFAULT 0,
   PRIMARY KEY (`owner_kind`, `owner_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_resource' AND column_name='meter_blocked'),
+  'SELECT 1', 'ALTER TABLE engine_resource ADD COLUMN meter_blocked TINYINT(1) NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+-- GOST listeners are accounted for by the business rows. Remove only the
+-- historical synthetic reservations that do not protect an engine resource.
+DELETE p FROM node_port_reservation p
+LEFT JOIN engine_resource r ON r.node_id=p.node_id AND r.port=p.port
+WHERE r.resource_id IS NULL AND p.resource_ref IS NULL AND p.phase='ACTIVE'
+  AND ((p.owner_kind='forward' AND p.reservation_id IN (CONCAT('mig-f-in-',p.owner_id),CONCAT('mig-f-out-',p.owner_id)))
+    OR (p.owner_kind='chain' AND p.reservation_id=CONCAT('mig-c-in-',p.owner_id)));
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='node_port_reservation' AND index_name='idx_port_reservation_id'),
+  'SELECT 1', 'ALTER TABLE node_port_reservation ADD INDEX idx_port_reservation_id (reservation_id)');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='engine_resource' AND index_name='idx_engine_lease'),
+  'SELECT 1', 'ALTER TABLE engine_resource ADD INDEX idx_engine_lease (engine,state,lease_until)');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+-- Only remove the four accidental node columns as a group.
+SET @ddl = IF((SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='speed_limit'
+  AND column_name IN ('nft_enabled','nft_admin_state','nft_policy_epoch','nft_capability_json'))=4,
+  'ALTER TABLE `speed_limit` DROP COLUMN nft_enabled, DROP COLUMN nft_admin_state, DROP COLUMN nft_policy_epoch, DROP COLUMN nft_capability_json','SELECT 1');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+SET @ddl = IF((SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user'
+  AND column_name IN ('nft_enabled','nft_admin_state','nft_policy_epoch','nft_capability_json'))=4,
+  'ALTER TABLE `user` DROP COLUMN nft_enabled, DROP COLUMN nft_admin_state, DROP COLUMN nft_policy_epoch, DROP COLUMN nft_capability_json','SELECT 1');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;

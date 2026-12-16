@@ -1,6 +1,7 @@
 """Validate go tool test2json events. Skipped subtests are failures for this job."""
 import json
 import sys
+import re
 from pathlib import Path
 
 REQUIRED = {
@@ -39,7 +40,12 @@ REQUIRED = {
     "TestLifecycleFencePropagatesConntrackFailure",
     "TestOldTargetsRetainedOnlyForCleanup",
     "TestTargetEligibilityAndRecovery",
+    "TestStage2Scale1000AndEditLatency/v6_fixed_1000",
 }
+# Keep the explicit list above as a deletion guard, and require all new Linux cases.
+suite = Path(__file__).resolve().parents[1] / "go-gost/x/internal/util/nftforward"
+for test in suite.glob("*_test.go"):
+    REQUIRED.update(re.findall(r"(?m)^func (Test\w+)\(", test.read_text(encoding="utf-8")))
 
 passed, rejected = set(), set()
 with Path(sys.argv[1]).open(encoding="utf-8-sig") as events:

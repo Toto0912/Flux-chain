@@ -88,14 +88,14 @@ func TestStage2WildcardAndTransitIsolation(t *testing.T) {
 				{
 					ResourceID: "fwd-w4-udp", OwnerKind: "forward", OwnerID: 1, Role: "forward",
 					Engine: EngineNftables, Family: 4, Transport: "udp",
-					Listen: EndpointAddr{IP: "0.0.0.0", Port: 32100},
+					Listen:  EndpointAddr{IP: "0.0.0.0", Port: 32100},
 					Targets: []TargetSpec{{TargetID: "T1", IP: "10.220.2.2", Port: 31000}},
 					Billing: "account", LeaseSeconds: 30,
 				},
 				{
 					ResourceID: "fwd-w6-udp", OwnerKind: "forward", OwnerID: 1, Role: "forward",
 					Engine: EngineNftables, Family: 6, Transport: "udp",
-					Listen: EndpointAddr{IP: "::", Port: 32100},
+					Listen:  EndpointAddr{IP: "::", Port: 32100},
 					Targets: []TargetSpec{{TargetID: "T1", IP: "fd00:220:2::2", Port: 31000}},
 					Billing: "account", LeaseSeconds: 30,
 				},
@@ -248,7 +248,7 @@ func TestStage2HostCtMarkPreservation(t *testing.T) {
 			Items: []PlanItem{{
 				ResourceID: "fwd-m-1", OwnerKind: "forward", OwnerID: 1, Role: "forward",
 				Engine: EngineNftables, Family: 4, Transport: "udp",
-				Listen: EndpointAddr{IP: "10.221.1.1", Port: 32100},
+				Listen:  EndpointAddr{IP: "10.221.1.1", Port: 32100},
 				Targets: []TargetSpec{{TargetID: "T1", IP: "10.221.2.2", Port: 31000}},
 				Billing: "account", LeaseSeconds: 30,
 			}},
@@ -329,7 +329,7 @@ func TestStage2TargetPoolLifecycleNoEBUSY(t *testing.T) {
 					Items: []PlanItem{{
 						ResourceID: "fwd-pool-1", OwnerKind: "forward", OwnerID: 10, Role: "forward",
 						Engine: EngineNftables, Family: 4, Transport: "udp",
-						Listen: EndpointAddr{IP: "192.0.2.1", Port: 25000},
+						Listen:  EndpointAddr{IP: "192.0.2.1", Port: 25000},
 						Targets: makeTargets(cnt), Strategy: strat, Billing: "account", LeaseSeconds: 30,
 					}},
 				})
@@ -449,7 +449,7 @@ func TestStage2ReadbackMismatchDetection(t *testing.T) {
 			Items: []PlanItem{{
 				ResourceID: "fwd-rb-1", OwnerKind: "forward", OwnerID: 1, Role: "forward",
 				Engine: EngineNftables, Family: 4, Transport: "tcp",
-				Listen: EndpointAddr{IP: "192.0.2.1", Port: 26001},
+				Listen:  EndpointAddr{IP: "192.0.2.1", Port: 26001},
 				Targets: []TargetSpec{{TargetID: "T1", IP: "198.51.100.1", Port: 443}},
 				Billing: "account", LeaseSeconds: 30,
 			}},
@@ -498,7 +498,7 @@ func TestStage2ReadbackMismatchDetection(t *testing.T) {
 			Items: []PlanItem{{
 				ResourceID: "fwd-rb-2", OwnerKind: "forward", OwnerID: 2, Role: "forward",
 				Engine: EngineNftables, Family: 4, Transport: "tcp",
-				Listen: EndpointAddr{IP: "192.0.2.1", Port: 26002},
+				Listen:  EndpointAddr{IP: "192.0.2.1", Port: 26002},
 				Targets: []TargetSpec{{TargetID: "T1", IP: "198.51.100.1", Port: 443}},
 				Billing: "account", LeaseSeconds: 30,
 			}},
@@ -623,14 +623,14 @@ func TestStage2IncrementalAddAndEditNoop(t *testing.T) {
 					{
 						ResourceID: fmt.Sprintf("fwd-%d-tcp-g1", i), OwnerKind: "forward", OwnerID: int64(i), Role: "forward",
 						Engine: EngineNftables, Family: 4, Transport: "tcp",
-						Listen: EndpointAddr{IP: ip, Port: 20000 + i},
+						Listen:  EndpointAddr{IP: ip, Port: 20000 + i},
 						Targets: []TargetSpec{{TargetID: "T1", IP: "198.51.100.1", Port: 30000 + i}},
 						Billing: "account", Generation: 1, MeterEpoch: 1, LeaseSeconds: 60,
 					},
 					{
 						ResourceID: fmt.Sprintf("fwd-%d-udp-g1", i), OwnerKind: "forward", OwnerID: int64(i), Role: "forward",
 						Engine: EngineNftables, Family: 4, Transport: "udp",
-						Listen: EndpointAddr{IP: ip, Port: 20000 + i},
+						Listen:  EndpointAddr{IP: ip, Port: 20000 + i},
 						Targets: []TargetSpec{{TargetID: "T1", IP: "198.51.100.1", Port: 30000 + i}},
 						Billing: "account", Generation: 1, MeterEpoch: 1, LeaseSeconds: 60,
 					},
@@ -662,14 +662,14 @@ func TestStage2IncrementalAddAndEditNoop(t *testing.T) {
 				{
 					ResourceID: "fwd-10-tcp-g1", OwnerKind: "forward", OwnerID: 10, Role: "forward",
 					Engine: EngineNftables, Family: 4, Transport: "tcp",
-					Listen: EndpointAddr{IP: ip, Port: 20010},
+					Listen:  EndpointAddr{IP: ip, Port: 20010},
 					Targets: []TargetSpec{{TargetID: "T1", IP: "198.51.100.2", Port: 31010}},
 					Billing: "account", Generation: 1, MeterEpoch: 1, LeaseSeconds: 60,
 				},
 				{
 					ResourceID: "fwd-10-udp-g1", OwnerKind: "forward", OwnerID: 10, Role: "forward",
 					Engine: EngineNftables, Family: 4, Transport: "udp",
-					Listen: EndpointAddr{IP: ip, Port: 20010},
+					Listen:  EndpointAddr{IP: ip, Port: 20010},
 					Targets: []TargetSpec{{TargetID: "T1", IP: "198.51.100.2", Port: 31010}},
 					Billing: "account", Generation: 1, MeterEpoch: 1, LeaseSeconds: 60,
 				},
@@ -742,7 +742,7 @@ func TestStage2Scale1000AndEditLatency(t *testing.T) {
 		matrix = append(matrix, matrixCase{fmt.Sprintf("v4_fixed_%d", n), buildItems(4, "192.0.2.1", n, 20000)})
 	}
 	matrix = append(matrix, matrixCase{"v4_wild_100", buildItems(4, "0.0.0.0", 100, 22000)})
-	for _, n := range []int{1, 10, 100} {
+	for _, n := range []int{1, 10, 100, 1000} {
 		matrix = append(matrix, matrixCase{fmt.Sprintf("v6_fixed_%d", n), buildItems(6, "2001:db8::10", n, 24000)})
 	}
 	dual := append(buildItems(4, "192.0.2.1", 50, 26000), buildItems(6, "2001:db8::10", 50, 26000)...)
@@ -832,14 +832,14 @@ func TestStage2Scale1000AndEditLatency(t *testing.T) {
 					{
 						ResourceID: fmt.Sprintf("fwd-4-%d-tcp-g1", pIdx), OwnerKind: "forward", OwnerID: int64(pIdx), Role: "forward",
 						Engine: EngineNftables, Family: 4, Transport: "tcp",
-						Listen: EndpointAddr{IP: "192.0.2.1", Port: 20000 + pIdx},
+						Listen:  EndpointAddr{IP: "192.0.2.1", Port: 20000 + pIdx},
 						Targets: []TargetSpec{{TargetID: "T1", IP: newIP, Port: 30000 + pIdx}},
 						Billing: "account", Strategy: "fifo", Generation: 1, MeterEpoch: 1, LeaseSeconds: 120,
 					},
 					{
 						ResourceID: fmt.Sprintf("fwd-4-%d-udp-g1", pIdx), OwnerKind: "forward", OwnerID: int64(pIdx), Role: "forward",
 						Engine: EngineNftables, Family: 4, Transport: "udp",
-						Listen: EndpointAddr{IP: "192.0.2.1", Port: 20000 + pIdx},
+						Listen:  EndpointAddr{IP: "192.0.2.1", Port: 20000 + pIdx},
 						Targets: []TargetSpec{{TargetID: "T1", IP: newIP, Port: 30000 + pIdx}},
 						Billing: "account", Strategy: "fifo", Generation: 1, MeterEpoch: 1, LeaseSeconds: 120,
 					},
@@ -847,7 +847,7 @@ func TestStage2Scale1000AndEditLatency(t *testing.T) {
 				t0 := time.Now()
 				edRec := coord.ActivatePlan(context.Background(), PlanRequest{
 					Schema: 2, OperationID: fmt.Sprintf("op-ed-%d", iter), NodeID: 1,
-					Owner: OwnerRef{Kind: "forward", ID: int64(pIdx)},
+					Owner:    OwnerRef{Kind: "forward", ID: int64(pIdx)},
 					Revision: revs[pIdx], ExpectedRevision: expectedRev, PolicyEpoch: 1, Items: edItems,
 				})
 				dt := time.Since(t0)
@@ -889,14 +889,14 @@ func TestStage2Scale1000AndEditLatency(t *testing.T) {
 					{
 						ResourceID: fmt.Sprintf("ch-%d-tcp", cIdx), OwnerKind: "forward", OwnerID: ownerID, Role: "forward",
 						Engine: EngineNftables, Family: 4, Transport: "tcp",
-						Listen: EndpointAddr{IP: "192.0.2.9", Port: 40000 + cIdx},
+						Listen:  EndpointAddr{IP: "192.0.2.9", Port: 40000 + cIdx},
 						Targets: []TargetSpec{{TargetID: "T1", IP: "198.51.100.5", Port: 41000 + cIdx}},
 						Billing: "account", LeaseSeconds: 60,
 					},
 					{
 						ResourceID: fmt.Sprintf("ch-%d-udp", cIdx), OwnerKind: "forward", OwnerID: ownerID, Role: "forward",
 						Engine: EngineNftables, Family: 4, Transport: "udp",
-						Listen: EndpointAddr{IP: "192.0.2.9", Port: 40000 + cIdx},
+						Listen:  EndpointAddr{IP: "192.0.2.9", Port: 40000 + cIdx},
 						Targets: []TargetSpec{{TargetID: "T1", IP: "198.51.100.5", Port: 41000 + cIdx}},
 						Billing: "account", LeaseSeconds: 60,
 					},
