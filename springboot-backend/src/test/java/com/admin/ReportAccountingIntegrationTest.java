@@ -1663,10 +1663,12 @@ class ReportAccountingIntegrationTest {
         chain.setPolicyEpoch(1L);
         var node=new com.admin.entity.Node();
         node.setId(7801L);
+        node.setServerIp("192.0.2.1");
+        db.update("UPDATE node SET server_ip=?, nft_local_ip='10.1.0.2' WHERE id=7801", node.getServerIp());
         var items=new ArrayList<JSONObject>();
         for (String proto:List.of("tcp","udp")) {
             String rid="ch-7850-entry-"+proto+"-g2";
-            items.add(JSONObject.of("resourceId",rid));
+            items.add(JSONObject.of("resourceId",rid, "listen", Map.of("ip","10.1.0.2","port",19139), "snat","10.1.0.2"));
             db.update("INSERT INTO engine_resource(node_id,resource_id,owner_kind,owner_id,role,protocol,port,state,generation,policy_epoch,op_id) "+
                     "VALUES (7801,?,'chain',7850,'entry',?,19139,'active',2,1,'test-switch')",rid,proto);
         }
@@ -1675,7 +1677,13 @@ class ReportAccountingIntegrationTest {
         var commands=new ArrayList<JSONObject>();
         var socket=peer(7801,commands);
         socket.getAttributes().put("nftPlanV1",true);
-        capabilities.updateFromNode(7801,socket.getId(),JSONObject.of("instanceId","lab","bootId","boot","netns","ns"));
+        var report=JSONObject.of("instanceId","lab","bootId","boot","netns","ns",
+                "localAddresses",List.of("10.1.0.3","172.17.0.1"));
+        capabilities.updateFromNode(7801,socket.getId(),report);
+        assertNotEquals(0,nftDeploy.updateChainEntryNextHop(chain,node,"192.0.2.7",19141).getCode());
+        assertTrue(commands.isEmpty(), "a missing bound address must block the switch before any RPC");
+        report.put("localAddresses",List.of("10.1.0.2","172.17.0.1"));
+        capabilities.updateFromNode(7801,socket.getId(),report);
         inspectTarget="192.0.2.8:19141";
         assertNotEquals(0,nftDeploy.updateChainEntryNextHop(chain,node,"192.0.2.7",19141).getCode());
         assertEquals(2,commands.size());

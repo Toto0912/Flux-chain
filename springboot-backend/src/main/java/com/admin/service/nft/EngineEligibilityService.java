@@ -1,5 +1,6 @@
 package com.admin.service.nft;
 
+import com.alibaba.fastjson2.JSONObject;
 import com.admin.common.dto.ForwardChainDto;
 import com.admin.common.dto.ForwardDto;
 import com.admin.common.dto.UserTunnelUpdateDto;
@@ -35,6 +36,7 @@ public class EngineEligibilityService {
         private int portCost;
         private int probeCost;
         private String reason;
+        private String errorCode;
     }
 
     @Data
@@ -49,6 +51,14 @@ public class EngineEligibilityService {
         private String billingBasis;
         private String reconnectRisk;
         private String planDigest;
+
+        // A stale binding is permanent for this revision. An offline node or a
+        // missing capability heartbeat is inconclusive and must not trigger cleanup.
+        boolean conflictsWithBindings(JSONObject groups) {
+            if (errorCodes.contains("CHAIN_ADDRESS_CONFLICT")) return true;
+            return eligible && (affectedNodes.size() != groups.size() || affectedNodes.stream().anyMatch(d ->
+                    !ChainPlanCompiler.matchesLocalBindings(groups.getJSONArray(d.getNodeId().toString()), d.getListenIp())));
+        }
 
         public void reject(String code, String reason) {
             this.eligible = false;
@@ -282,7 +292,7 @@ public class EngineEligibilityService {
         if (tcpProbe) requireNftProbe(entryDetail, entryNode);
         res.getAffectedNodes().add(entryDetail);
         if (!entryDetail.isReady()) {
-            res.reject("NODE_NOT_READY", entryDetail.getReason());
+            res.reject(Objects.requireNonNullElse(entryDetail.getErrorCode(), "NODE_NOT_READY"), entryDetail.getReason());
         }
 
         Set<Long> seen = new HashSet<>();
@@ -309,7 +319,7 @@ public class EngineEligibilityService {
                 if (tcpProbe) requireNftProbe(nd, n);
                 res.getAffectedNodes().add(nd);
                 if (!nd.isReady()) {
-                    res.reject("NODE_NOT_READY", nd.getReason());
+                    res.reject(Objects.requireNonNullElse(nd.getErrorCode(), "NODE_NOT_READY"), nd.getReason());
                 }
             }
         }
@@ -346,15 +356,34 @@ public class EngineEligibilityService {
     }
 
     /** Check the observed policy as well as support for a prospective family. */
-    public String chainProtocolConflict(Set<String> candidateIds, int family) {
-        List<Long> ids = candidateIds.stream().map(Long::valueOf).toList();
+    public String chainPlanConflict(JSONObject plan, int family) {
+        List<Long> ids = plan.keySet().stream().map(Long::valueOf).toList();
         List<Node> nodes = nodeMapper.selectBatchIds(ids);
         if (nodes.size() != ids.size()) return "链路候选节点不完整，请复检";
         for (Node node : nodes) {
-            String conflict = protocolConflict(node, family);
+            Long id = node.getId();
+            var cap = capabilityRegistry.getFreshLive(id, WebSocketServer.activeSessionId(id));
+            String conflict = protocolConflict(node, family, cap);
             if (conflict != null) return "节点「" + node.getName() + "」" + conflict;
+            try {
+                String local = ChainPlanCompiler.chainLocalIp(node, family, cap == null ? null : cap.getLocalAddresses());
+                if (!ChainPlanCompiler.matchesLocalBindings(plan.getJSONArray(id.toString()), local))
+                    return "节点「" + node.getName() + "」本机地址已变化，请暂停后重新启用转发链";
+            } catch (IllegalArgumentException invalid) {
+                return invalid.getMessage();
+            }
         }
         return null;
+    }
+
+    public Map<Long, String> chainLocalIps(Collection<Node> nodes, int family) {
+        Map<Long, String> addresses = new HashMap<>();
+        for (Node node : nodes) {
+            Long id = node.getId();
+            var cap = capabilityRegistry.getFreshLive(id, WebSocketServer.activeSessionId(id));
+            addresses.put(id, ChainPlanCompiler.chainLocalIp(node, family, cap == null ? null : cap.getLocalAddresses()));
+        }
+        return Map.copyOf(addresses);
     }
 
     public String protocolConflict(Node node, int family) {
@@ -521,7 +550,7 @@ public class EngineEligibilityService {
         }
         d.setNodeId(node.getId());
         d.setNodeName(node.getName());
-        d.setListenIp(node.getServerIp());
+        if ("forward".equals(role)) d.setListenIp(node.getServerIp());
 
         if (!Boolean.TRUE.equals(node.getNftEnabled())) {
             d.setReady(false);
@@ -566,6 +595,18 @@ public class EngineEligibilityService {
             d.setReady(false);
             d.setReason("节点「" + node.getName() + "」" + conflict);
             return d;
+        }
+
+        if (!"forward".equals(role)) {
+            try {
+                d.setListenIp(ChainPlanCompiler.chainLocalIp(node, family, cap.getLocalAddresses()));
+            } catch (IllegalArgumentException invalid) {
+                d.setReady(false);
+                if (cap.getLocalAddresses() != null && !cap.getLocalAddresses().isEmpty())
+                    d.setErrorCode("CHAIN_ADDRESS_CONFLICT");
+                d.setReason(invalid.getMessage());
+                return d;
+            }
         }
 
         // Port capacity check

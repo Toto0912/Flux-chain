@@ -327,6 +327,10 @@ SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema
   'SELECT 1', 'ALTER TABLE node ADD COLUMN nft_policy_epoch BIGINT NOT NULL DEFAULT 0');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='nft_local_ip'),
+  'SELECT 1', 'ALTER TABLE node ADD COLUMN nft_local_ip VARCHAR(45) DEFAULT NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='nft_capability_json'),
   'SELECT 1', 'ALTER TABLE node ADD COLUMN nft_capability_json LONGTEXT NULL');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;

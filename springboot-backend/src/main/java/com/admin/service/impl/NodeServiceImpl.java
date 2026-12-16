@@ -10,6 +10,7 @@ import com.admin.common.lang.R;
 import com.admin.common.utils.WebSocketServer;
 import com.admin.entity.Node;
 import com.admin.service.nft.ProtocolState;
+import com.admin.service.nft.ChainPlanCompiler;
 import com.admin.entity.ForwardChain;
 import com.admin.entity.Tunnel;
 import com.admin.entity.ViteConfig;
@@ -175,6 +176,25 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         Long id = node.getId();
         String session = WebSocketServer.activeSessionId(id);
         var live = nftCapabilityRegistry == null ? null : nftCapabilityRegistry.getFreshLive(id, session);
+        // Do not overwrite an existing pin on updates from clients that omit the field.
+        String pin = nodeUpdateDto.getNftLocalIp();
+        String previousPin = Objects.toString(node.getNftLocalIp(), "");
+        if (pin == null) pin = previousPin;
+        pin = pin.trim();
+        if (!previousPin.equals(pin) || addressChanged && !pin.isEmpty()) {
+            if ("DRAINING".equals(node.getNftAdminState())) return R.err("节点排空期间不能修改转发链本机 IP");
+            if (engineDeploymentService.hasRunningNftChain(id))
+                return R.err("请先暂停使用该节点的 nftables 转发链，等待部署完成后再修改本机 IP");
+            updateNode.setNftLocalIp(pin);
+            if (!pin.isEmpty()) {
+                try {
+                    ChainPlanCompiler.chainLocalIp(updateNode, ChainPlanCompiler.literalFamily(updateNode.getServerIp()),
+                            live == null ? null : live.getLocalAddresses());
+                } catch (IllegalArgumentException invalid) {
+                    return R.err(invalid.getMessage());
+                }
+            }
+        }
         boolean authorizationChanged = nodeUpdateDto.getNftEnabled() != null
                 && !Objects.equals(nodeUpdateDto.getNftEnabled(), Boolean.TRUE.equals(node.getNftEnabled()));
         boolean protocolsChanged = desired != previous || (supplied && session != null && !authorizationChanged

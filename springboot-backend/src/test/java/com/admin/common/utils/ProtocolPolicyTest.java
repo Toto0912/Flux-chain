@@ -1,6 +1,9 @@
 package com.admin.common.utils;
 
 import com.admin.common.dto.NodeUpdateDto;
+import com.admin.common.dto.ForwardChainDto;
+import com.admin.service.nft.EngineDeploymentService;
+import com.admin.service.nft.ChainPlanCompiler;
 import com.admin.entity.Node;
 import com.admin.entity.Tunnel;
 import com.admin.service.NodeService;
@@ -116,7 +119,7 @@ class ProtocolPolicyTest {
         return WebSocketServer.setProtocol(ID,ws.getId(),after,before,families,save).getMsg();
     }
 
-    @Test void staleRelayBlocksSwitchEvenWhenEntryIsReady() {
+    @Test void staleRelayBlocksSwitchEvenWhenEntryIsReady() throws Exception {
         var mapper = mock(com.admin.mapper.NodeMapper.class);
         ReflectionTestUtils.setField(gate, "nodeMapper", mapper);
         Node entry = new Node(), relay = new Node();
@@ -125,14 +128,62 @@ class ProtocolPolicyTest {
         relay.setId(ID + 1);
         relay.setName("relay-B");
         relay.setSocks(1);
-        report(1, true, false);
+        entry.setServerIp("192.0.2.1");
+        relay.setServerIp("192.0.2.2");
+        entry.setNftEnabled(true);
+        relay.setNftEnabled(true);
+        attrs.put("nftProbeV1", true);
+        var snap = report(1, true, false);
+        snap.setLocalAddresses(List.of("10.0.0.1"));
         doReturn(List.of(entry, relay)).when(mapper).selectBatchIds(anyCollection());
-        Set<String> ids = Set.of(String.valueOf(ID), String.valueOf(ID + 1));
+        var rules = new ChainPlanCompiler.ChainRules(1, 4, "fifo", List.of(), false, null,
+                Map.of(ID, "10.0.0.1", ID+1, "10.0.0.2"));
+        var stages = new JSONObject();
+        for (Node node : List.of(entry, relay))
+            stages.put(node.getId().toString(), rules.entry(node, 20000, "test", "192.0.2.3", 21000)
+                    .stream().map(ChainPlanCompiler.ChainRule::item).toList());
+        var plan = JSONObject.parseObject(stages.toJSONString());
         assertNull(gate.protocolConflict(entry, 4));
-        assertTrue(gate.chainProtocolConflict(ids, 4).contains("relay-B"));
-        relay.setSocks(0);
-        assertNull(gate.chainProtocolConflict(ids, 4));
-        verify(mapper, times(2)).selectBatchIds(anyCollection());
+        assertTrue(gate.chainPlanConflict(plan, 4).contains("relay-B"));
+
+        var peer = mock(WebSocketSession.class);
+        var peerAttrs = new HashMap<>(attrs);
+        peerAttrs.put("id", ID + 1);
+        when(peer.getAttributes()).thenReturn(peerAttrs);
+        when(peer.isOpen()).thenReturn(true);
+        when(peer.getId()).thenReturn("session-relay");
+        handler.afterConnectionEstablished(peer);
+        try {
+            relay.setSocks(0);
+            relay.setTls(1);
+            JSONObject raw = JSONObject.parseObject(snap.getRawJson());
+            raw.put("localAddresses", List.of("10.0.0.2", "172.17.0.1"));
+            registry.updateFromNode(ID+1, peer.getId(), raw);
+            var dto = new ForwardChainDto();
+            dto.setInNodeId(ID);
+            dto.setProtocol("udp");
+            dto.setStrategy("fifo");
+            dto.setRemoteAddr("198.51.100.2:443");
+            var hop = new ForwardChainDto.Hop();
+            hop.setNodeIds(List.of(ID+1));
+            dto.setHops(List.of(hop));
+            var ambiguous = gate.preflightChain(dto, null);
+            assertFalse(ambiguous.isEligible());
+            assertTrue(ambiguous.getErrorCodes().contains("CHAIN_ADDRESS_CONFLICT"));
+            relay.setNftLocalIp("10.0.0.2");
+            var preflight = gate.preflightChain(dto, null);
+            assertTrue(preflight.isEligible(), preflight.getReasons().toString());
+            assertEquals(List.of("10.0.0.1", "10.0.0.2"), preflight.getAffectedNodes().stream()
+                    .map(EngineEligibilityService.NodeCheckDetail::getListenIp).toList());
+            assertEquals(Map.of(ID, "10.0.0.1", ID+1, "10.0.0.2"), gate.chainLocalIps(List.of(entry, relay), 4));
+            assertNull(gate.chainPlanConflict(plan, 4));
+            plan.getJSONArray(entry.getId().toString()).getJSONObject(1).put("snat", entry.getServerIp());
+            assertNotNull(gate.chainPlanConflict(plan, 4));
+            snap.setReceivedAtMillis(System.currentTimeMillis() - 91_000);
+            assertThrows(IllegalArgumentException.class, () -> gate.chainLocalIps(List.of(entry), 4));
+        } finally {
+            handler.afterConnectionClosed(peer, CloseStatus.NORMAL);
+        }
     }
 
     @Test void checksBothRollbackPathsAndRejectsInvalidCompensation() {
@@ -162,6 +213,39 @@ class ProtocolPolicyTest {
         attrs.remove("protocolStateV1");
         assertEquals("OK", change(List.of(), () -> true));
         assertTrue(change(List.of(4), () -> fail("legacy NFT")).contains("待核对"));
+    }
+
+    @Test void localPinIsCheckedAndCanBeClearedWithoutChangingServerIp() {
+        var svc = spy(new NodeServiceImpl());
+        var node = new Node();
+        node.setId(ID);
+        node.setServerIp("192.0.2.1"); node.setIp(node.getServerIp());
+        node.setPortSta(10000); node.setPortEnd(20000);
+        var dto = new NodeUpdateDto();
+        org.springframework.beans.BeanUtils.copyProperties(node, dto);
+        var deploy = mock(EngineDeploymentService.class);
+        ReflectionTestUtils.setField(svc, "engineDeploymentService", deploy);
+        ReflectionTestUtils.setField(svc, "nftCapabilityRegistry", registry);
+        doReturn(node).when(svc).getById(ID);
+        var patches = new ArrayList<Node>();
+        doAnswer(inv -> patches.add(inv.getArgument(0))).when(svc).updateById(any(Node.class));
+        report(1, true, false).setLocalAddresses(List.of("10.0.0.2", "172.17.0.1"));
+        dto.setNftLocalIp("10.0.0.3");
+        assertNotEquals(0, svc.updateNode(dto).getCode());
+        dto.setNftLocalIp("10.0.0.2");
+        when(deploy.hasRunningNftChain(ID)).thenReturn(true, false);
+        assertNotEquals(0, svc.updateNode(dto).getCode());
+        assertTrue(patches.isEmpty());
+        assertEquals(0, svc.updateNode(dto).getCode());
+        assertEquals("10.0.0.2", patches.get(0).getNftLocalIp());
+        assertEquals("192.0.2.1", patches.get(0).getServerIp());
+        node.setNftLocalIp("10.0.0.2");
+        dto.setNftLocalIp(null);
+        assertEquals(0, svc.updateNode(dto).getCode());
+        assertNull(patches.get(1).getNftLocalIp());
+        dto.setNftLocalIp("");
+        assertEquals(0, svc.updateNode(dto).getCode());
+        assertEquals("", patches.get(2).getNftLocalIp());
     }
 
     @Test void mergesPartialEditAndLeavesPolicyEpochUnchanged() {

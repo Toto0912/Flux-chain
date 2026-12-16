@@ -1285,7 +1285,10 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         if (family == 0) return R.err("入口节点缺少有效的转发 IP");
         List<Map<String, Object>> targetSpecs;
         ChainPlanCompiler.ChainLayout layout;
+        Map<Long, String> localIps;
+        if (engineEligibilityService == null) return R.err("无法核实转发链节点本机地址");
         try {
+            localIps = engineEligibilityService.chainLocalIps(nodes.values(), family);
             targetSpecs = ChainPlanCompiler.parseAndValidateTargets(String.join(",", targets), family);
             layout = ChainPlanCompiler.layout(chain, combinations, nodes, usedPorts, family, targetSpecs.size());
         } catch (IllegalArgumentException invalid) {
@@ -1297,7 +1300,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         boolean udpProbe = usesUdpProbe(chain);
         boolean independentTargets = ChainPlanCompiler.portsPerSuffix(strategy, targetSpecs.size()) > 1;
         JSONObject health = targetSpecs.size() > 1 && !independentTargets ? chainTargetHealth(chain, !udpProbe) : null;
-        var rules = new ChainPlanCompiler.ChainRules(chain.getId(), family, strategy, targetSpecs, udpProbe, health);
+        var rules = new ChainPlanCompiler.ChainRules(chain.getId(), family, strategy, targetSpecs, udpProbe, health, localIps);
         Map<Long, List<ChainPlanCompiler.ChainRule>> nodePlanItems = new LinkedHashMap<>();
         // Preserve the selected suffix on resume and same-topology edits.
         if (!paths.isEmpty()) {

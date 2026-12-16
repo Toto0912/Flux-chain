@@ -94,6 +94,7 @@ public class NodeNftCapabilityRegistry {
         public Map<String, Object> toViewMap(long nowMillis) {
             return Map.ofEntries(
                     Map.entry("state", state == null ? "UNVERIFIED" : state),
+                    Map.entry("localAddresses", localAddresses),
                     Map.entry("fresh", isFresh(nowMillis)),
                     Map.entry("activeVerified", activeVerified),
                     Map.entry("ipv4Ready", isFresh(nowMillis) && supportsFamily(4, "fifo")),

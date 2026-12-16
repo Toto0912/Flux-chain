@@ -27,6 +27,7 @@ import {
 } from "@/api";
 
 interface NftLiveCapability {
+  localAddresses?: string[];
   state: string;
   fresh: boolean;
   activeVerified: boolean;
@@ -54,6 +55,7 @@ interface Node {
   tls?: number;  // 0 关 1 开
   socks?: number; // 0 关 1 开
   nftEnabled?: boolean;
+  nftLocalIp?: string;
   nftAdminState?: string;
   nftLiveCapability?: NftLiveCapability;
   nftActiveCount?: number;
@@ -85,6 +87,7 @@ interface NodeForm {
   tls: number;  // 0 关 1 开
   socks: number; // 0 关 1 开
   nftEnabled: boolean;
+  nftLocalIp: string;
 }
 
 const capabilityLabel = (cap?: NftLiveCapability) => {
@@ -140,6 +143,7 @@ export default function NodePage() {
     name: '',
     ipString: '',
     serverIp: '',
+    nftLocalIp: '',
     portSta: 1000,
     portEnd: 65535,
     http: 0,
@@ -497,6 +501,7 @@ export default function NodePage() {
       name: node.name,
       ipString: node.ip ? node.ip.split(',').map(ip => ip.trim()).join('\n') : '',
       serverIp: node.serverIp || '',
+      nftLocalIp: node.nftLocalIp || '',
       portSta: node.portSta,
       portEnd: node.portEnd,
       http: node.http === 1 ? 1 : 0,
@@ -584,7 +589,7 @@ export default function NodePage() {
         .filter(ip => ip)
         .join(',');
         
-      const { http, tls, socks, ipString: _ipString, ...rest } = form;
+      const { http, tls, socks, nftLocalIp, ipString: _ipString, ...rest } = form;
       const changingFlags = !!editingNode && (http !== editingNode.http || tls !== editingNode.tls || socks !== editingNode.socks);
       if (isEdit && changingFlags && protocolDisabled && knownFlags) {
         toast.error(protocolDisabledReason);
@@ -592,7 +597,11 @@ export default function NodePage() {
       }
       const changingAuthorization = form.nftEnabled !== !!editingNode?.nftEnabled;
       const sendFlags = isEdit && !protocolDisabled && (changingFlags || (!changingAuthorization && currentNode?.protocolPending));
-      const submitData = { ...rest, ip: ipString, ...(sendFlags ? { http, tls, socks } : {}) };
+      const submitData = {
+        ...rest, ip: ipString,
+        ...(nftLocalIp !== (editingNode?.nftLocalIp || '') ? { nftLocalIp } : {}),
+        ...(sendFlags ? { http, tls, socks } : {}),
+      };
 
       const apiCall = isEdit ? updateNode : createNode;
       const data = isEdit ? submitData : { 
@@ -683,6 +692,7 @@ export default function NodePage() {
       name: '',
       ipString: '',
       serverIp: '',
+      nftLocalIp: '',
       portSta: 1000,
       portEnd: 65535,
       http: 0,
@@ -1163,6 +1173,29 @@ export default function NodePage() {
                         受控环境复检
                       </Button>
                     </div>
+                    {(form.nftEnabled || form.nftLocalIp) && (
+                      <div className="space-y-1.5">
+                        <label htmlFor="nft-local-ip" className="text-sm font-medium">转发链本机 IP</label>
+                        <select
+                          id="nft-local-ip"
+                          className="block w-full rounded-lg bg-default-100 px-3 py-2 text-sm text-foreground"
+                          value={form.nftLocalIp}
+                          disabled={submitLoading || currentNode?.nftAdminState === 'DRAINING'}
+                          onChange={event => setForm({ ...form, nftLocalIp: event.target.value })}
+                        >
+                          <option value="">自动匹配</option>
+                          {form.nftLocalIp && !protocolCap?.localAddresses?.includes(form.nftLocalIp) && (
+                            <option disabled value={form.nftLocalIp}>{form.nftLocalIp}（待复检）</option>
+                          )}
+                          {Array.from(new Set(protocolCap?.localAddresses)).map(ip => (
+                            <option key={ip} value={ip}>{ip}</option>
+                          ))}
+                        </select>
+                        <p className="text-xs text-default-500">
+                          仅影响 nftables 转发链。云服务器有多个地址时，请选择公网 IP 映射的本机地址。更改前请暂停相关转发链。
+                        </p>
+                      </div>
+                    )}
                     {protocolCap && (
                       <div className="text-xs text-default-600 mt-2">
                         协议屏蔽能力 · IPv4 {protocolCap.fresh && protocolCap.activeVerified && protocolCap.protocolBlockIPv4 ? '可用' : '待复检'} · IPv6 {protocolCap.fresh && protocolCap.activeVerified && protocolCap.protocolBlockIPv6 ? '可用' : '待复检'}

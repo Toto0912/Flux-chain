@@ -521,6 +521,11 @@ public class EngineDeploymentService {
                 .stream().filter(chain -> containsNode(chain, nodeId)).toList();
     }
 
+    public boolean hasRunningNftChain(long nodeId) {
+        return affectedChains(nodeId).stream().anyMatch(chain -> !Objects.equals(chain.getStatus(), 0)
+                || awaitingConfirmation("chain", chain.getId()));
+    }
+
     public Map<String, Object> previewNodeNftImpact(long nodeId) {
         var forwards = affectedForwards(nodeId);
         int forwardCount = forwards.size();
@@ -1243,7 +1248,7 @@ public class EngineDeploymentService {
         // The ingress may select a different relay or exit. Recheck the confirmed
         // candidate set in one query before issuing any switch command.
         if (engineGate != null) {
-            String conflict = engineGate.chainProtocolConflict(plan.keySet(), resources.get(0).getFamily());
+            String conflict = engineGate.chainPlanConflict(plan, resources.get(0).getFamily());
             if (conflict != null) return switchError(conflict);
         }
         List<Map<String,Object>> items = new ArrayList<>();
@@ -1681,7 +1686,14 @@ public class EngineDeploymentService {
                     org.springframework.beans.BeanUtils.copyProperties(chain,checkDto);
                     checkDto.setChainEngine("nftables");
                     checkDto.setHops(JSON.parseArray(chain.getHopsJson(),com.admin.common.dto.ForwardChainDto.Hop.class));
-                    if (engineGate==null || !engineGate.preflightChain(checkDto,chain.getId()).isEligible())
+                    var live = engineGate == null ? null : engineGate.preflightChain(checkDto, chain.getId());
+                    // Never replay the previous public-IP binding or mutate a signed revision in place.
+                    if (live != null && live.conflictsWithBindings(groups)) {
+                        updateParentOperation(op.getOpId(), PHASE_APPLY_UNCONFIRMED, CAT_CLEANUP_PENDING,
+                                "转发链本机地址已变化，等待回收旧计划", System.currentTimeMillis()+1000, attempt, now);
+                        return R.err(202, "转发链本机地址已变化，等待回收后重新部署");
+                    }
+                    if (live == null || !live.isEligible())
                         throw new IllegalStateException("当前节点或链路不再符合重放要求");
                     String action = prepare ? "prepare" : "activate";
                     String command = op.getOpId()+":"+node+":"+action+":0";

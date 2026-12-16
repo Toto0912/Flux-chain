@@ -169,8 +169,65 @@ public class ChainPlanCompiler {
         }
     }
 
+    // serverIp is advertised to adjacent nodes. Only a verified NIC address can
+    // be a local DNAT key, TCP probe bind address and pre-cloud SNAT source.
+    public static String chainLocalIp(Node node, int family, Collection<String> reported) {
+        String prefix = "节点「" + node.getName() + "」";
+        String server = node.getServerIp();
+        if (literalFamily(server) != family || family == 0 || isForbiddenHostLiteral(server))
+            throw new IllegalArgumentException(prefix + "需要有效的同地址族转发 IP");
+        String advertised = unmapIpLiteral(server);
+        Set<String> local = new LinkedHashSet<>();
+        if (reported != null) {
+            for (String address : reported) {
+                if (literalFamily(address) == family && !isForbiddenHostLiteral(address))
+                    local.add(unmapIpLiteral(address));
+            }
+        }
+        if (local.isEmpty())
+            throw new IllegalArgumentException(prefix + "未上报可用的本机 IPv" + family + " 地址，请复检节点");
+        String override = node.getNftLocalIp();
+        if (override != null && !override.isBlank()) {
+            String selected = unmapIpLiteral(override);
+            if (!local.contains(selected))
+                throw new IllegalArgumentException(prefix + "指定的转发链本机 IP 不在当前网卡上，请复检并重新选择");
+            if (local.contains(advertised) && !advertised.equals(selected))
+                throw new IllegalArgumentException(prefix + "转发 IP 已在本机网卡上，请将转发链本机 IP 恢复自动");
+            return selected;
+        }
+        if (local.contains(advertised)) return advertised;
+        // Infer only the usual public IPv4 -> single private NIC mapping.
+        // A Docker bridge, secondary NIC or multiple EIPs require an explicit choice.
+        if (family == 4 && local.size() == 1 && !privateV4(advertised) && privateV4(local.iterator().next()))
+            return local.iterator().next();
+        throw new IllegalArgumentException(prefix + "无法唯一确定转发 IP 的映射，请在节点编辑页指定转发链本机 IP");
+    }
+
+    static boolean matchesLocalBindings(JSONArray items, String expected) {
+        if (items == null || items.isEmpty() || expected == null) return false;
+        for (int i = 0; i < items.size(); i++) {
+            JSONObject item = items.getJSONObject(i);
+            JSONObject listen = item == null ? null : item.getJSONObject("listen");
+            if (listen == null || !sameIp(expected, listen.getString("ip")) || !sameIp(expected, item.getString("snat")))
+                return false;
+        }
+        return true;
+    }
+
+    private static boolean sameIp(String expected, String actual) {
+        return expected.equals(actual) || actual != null && expected.equals(unmapIpLiteral(actual));
+    }
+
+    private static boolean privateV4(String ip) {
+        // Input is a canonical dotted IPv4 literal. Include shared carrier space.
+        int dot = ip.indexOf('.');
+        int a = Integer.parseInt(ip.substring(0, dot));
+        int b = Integer.parseInt(ip.substring(dot + 1, ip.indexOf('.', dot + 1)));
+        return a == 10 || a == 172 && b >= 16 && b <= 31 || a == 192 && b == 168 || a == 100 && b >= 64 && b <= 127;
+    }
+
     public record ChainRules(long chainId, int family, String strategy, List<Map<String, Object>> targets,
-                             boolean udpProbe, JSONObject health) {
+                             boolean udpProbe, JSONObject health, Map<Long, String> localIps) {
         private Map<String, Object> base(Node node, int port, String transport, String role, String name) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("ownerKind", "chain");
@@ -179,8 +236,9 @@ public class ChainPlanCompiler {
             item.put("engine", "nftables");
             item.put("family", family);
             item.put("transport", transport);
-            item.put("listen", Map.of("ip", node.getServerIp(), "port", port));
-            item.put("snat", node.getServerIp());
+            String local = Objects.requireNonNull(localIps.get(node.getId()), "missing verified local IP");
+            item.put("listen", Map.of("ip", local, "port", port));
+            item.put("snat", local);
             item.put("billing", "entry".equals(role) ? "chain" : "diagnostic");
             item.put("serviceName", name);
             item.put("leaseSeconds", 120);

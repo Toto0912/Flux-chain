@@ -468,17 +468,73 @@ class NftablesForwardSuiteTest {
         assertEquals(List.of(4L, 2L, 3L, 1L), EngineDeploymentService.downstreamFirst(
                 1L, nodes.keySet(), new ArrayList<>(layout.endpoints().values())));
         var targets = ChainPlanCompiler.parseAndValidateTargets("198.51.100.1:80,198.51.100.2:81", 4);
-        var rules = new ChainPlanCompiler.ChainRules(71, 4, "latency", targets, false, null);
+        var rules = new ChainPlanCompiler.ChainRules(71, 4, "latency", targets, false, null,
+                Map.of(1L, "10.0.0.1", 2L, "10.0.0.2", 3L, "10.0.0.3", 4L, "10.0.0.4"));
         var relay = layout.endpoints().get("2_4");
         var exit = layout.downstream(relay);
         var items = rules.endpoint(nodes.get(2L), relay, layout.peers().get("2_4"), exit, "192.0.2.4");
         assertEquals(4, items.size());
+        var entryItems = rules.entry(nodes.get(1L), 19000, "entry", "192.0.2.2", 21000);
+        for (var rule : entryItems) {
+            assertEquals(Map.of("ip", "10.0.0.1", "port", 19000), rule.item().get("listen"));
+            assertEquals("10.0.0.1", rule.item().get("snat"));
+            assertEquals(Map.of("ip", "192.0.2.2", "port", 21000), rule.item().get("next"));
+        }
+        for (var rule : items) {
+            assertEquals("10.0.0.2", ((Map<?, ?>) rule.item().get("listen")).get("ip"));
+            assertEquals("10.0.0.2", rule.item().get("snat"));
+            assertEquals(List.of("192.0.2.1"), rule.item().get("allowedPeers"));
+        }
         assertEquals(21001, items.get(0).item().get("probePort"));
         assertEquals(0, items.get(1).item().get("probePort"));
         assertEquals(Map.of("ip", "192.0.2.4", "port", 21002), items.get(1).item().get("next"));
         assertEquals("ch-71-2_4_t2-udp-g9", items.get(3).stamp(71, 9).get("resourceId"));
         var exits = rules.endpoint(nodes.get(4L), exit, layout.peers().get("4"), null, null);
+        for (var rule : exits) {
+            assertEquals("10.0.0.4", rule.item().get("snat"));
+            assertEquals(List.of("192.0.2.2", "192.0.2.3"), rule.item().get("allowedPeers"));
+        }
         assertEquals(List.of(targets.get(1)), exits.get(3).item().get("targets"));
+    }
+
+    @Test
+    void recoveryRejectsStaleBindingsButWaitsForMissingHeartbeats() {
+        var result = new EngineEligibilityService.PreflightResult();
+        var detail = new EngineEligibilityService.NodeCheckDetail();
+        detail.setNodeId(7L);
+        detail.setListenIp("10.0.0.7");
+        result.getAffectedNodes().add(detail);
+        var item = JSONObject.of("listen", JSONObject.of("ip", "10.0.0.7"), "snat", "10.0.0.7");
+        var plan = JSONObject.of("7", com.alibaba.fastjson2.JSONArray.of(item));
+        result.setEligible(true);
+        assertFalse(result.conflictsWithBindings(plan));
+        item.getJSONObject("listen").put("ip", "192.0.2.7");
+        assertTrue(result.conflictsWithBindings(plan));
+        result.reject("NODE_NOT_READY", "offline");
+        assertFalse(result.conflictsWithBindings(plan));
+        result.reject("CHAIN_ADDRESS_CONFLICT", "pin no longer present");
+        assertTrue(result.conflictsWithBindings(plan));
+    }
+
+    @Test
+    void resolvesOnlyUnambiguousLocalChainAddresses() {
+        Node node = new Node();
+        node.setServerIp("192.0.2.1");
+        assertEquals("10.4.0.2", ChainPlanCompiler.chainLocalIp(node, 4,
+                List.of("10.4.0.2", "10.4.0.2", "169.254.0.1", "::1", "2001:db8::1")));
+        assertEquals("192.0.2.1", ChainPlanCompiler.chainLocalIp(node, 4, List.of("10.4.0.2", "192.0.2.1")));
+        assertEquals("100.64.0.1", ChainPlanCompiler.chainLocalIp(node, 4, List.of("100.64.0.1")));
+        for (var invalid : List.of(List.of("10.4.0.2", "172.17.0.1"), List.of("192.0.2.99"),
+                List.of("::1", "0.0.0.0", "127.0.0.1", "224.0.0.1", "not.an.ip"), List.of("2001:db8::1")))
+            assertThrows(IllegalArgumentException.class, () -> ChainPlanCompiler.chainLocalIp(node, 4, invalid));
+        node.setNftLocalIp("10.4.0.2");
+        assertThrows(IllegalArgumentException.class, () -> ChainPlanCompiler.chainLocalIp(node, 4, List.of("10.4.0.3")));
+        assertThrows(IllegalArgumentException.class, () -> ChainPlanCompiler.chainLocalIp(node, 4, List.of("10.4.0.2","192.0.2.1")));
+        node.setNftLocalIp(null);
+        node.setServerIp("10.4.0.2");
+        assertThrows(IllegalArgumentException.class, () -> ChainPlanCompiler.chainLocalIp(node, 4, List.of("10.4.0.3")));
+        node.setServerIp("2001:db8::1");
+        assertEquals("2001:db8:0:0:0:0:0:1", ChainPlanCompiler.chainLocalIp(node, 6, List.of("2001:db8:0::1")));
     }
 
     @Test

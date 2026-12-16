@@ -25,7 +25,7 @@ const start = require("./segmented-topology.cjs");
     const node = { id: 1, name: "node-1", ip: "192.0.2.1", serverIp: "192.0.2.1",
       portSta: 10000, portEnd: 20000, status: 1, nftEnabled: true, nftAdminState: "READY",
       http: 0, tls: 1, socks: 0, nftLiveCapability: { state: "READY", fresh: true, activeVerified: true, ipv4Ready: true,
-        protocolBlockIPv4: true, protocolBlockIPv6: false, protocolState: { verifiedFamilies: [4] } } };
+        localAddresses: ["10.0.0.5", "172.17.0.1"], protocolBlockIPv4: true, protocolBlockIPv6: false, protocolState: { verifiedFamilies: [4] } } };
     await page.route("**/node/list", route => route.fulfill({ json: { code: 0, data: [node] } }));
     let submitted;
     await page.route("**/node/update", route => {
@@ -51,11 +51,23 @@ const start = require("./segmented-topology.cjs");
       assert.equal(await page.getByLabel("屏蔽 HTTP").isChecked(), false);
       assert.equal(await page.getByLabel("屏蔽 SOCKS").isChecked(), false);
     }
+    const local = page.getByLabel("转发链本机 IP");
+    assert.equal(await local.inputValue(), "");
+    await local.selectOption("10.0.0.5");
     await page.getByLabel("屏蔽 HTTP").press("Space");
     await page.getByRole("button", { name: "确定", exact: true }).click();
     await page.getByText("IPv4 协议屏蔽能力未就绪", {exact:true}).first().waitFor();
     await page.getByText("协议待核对", {exact:true}).first().waitFor();
     assert.deepEqual([submitted.http, submitted.tls, submitted.socks], [1,1,0]);
+    assert.equal(submitted.nftLocalIp, "10.0.0.5");
+    assert.equal(submitted.serverIp, "192.0.2.1");
+    node.nftLocalIp = "10.0.0.5";
+    await edit();
+    assert.equal(await local.inputValue(), node.nftLocalIp);
+    await local.selectOption("");
+    await page.getByRole("button", { name: "确定", exact: true }).click();
+    await page.getByText("IPv4 协议屏蔽能力未就绪", {exact:true}).first().waitFor();
+    assert.equal(submitted.nftLocalIp, "");
     await page.unroute("**/node/update");
     await page.route("**/node/update", route => route.abort("failed"));
     await edit();
