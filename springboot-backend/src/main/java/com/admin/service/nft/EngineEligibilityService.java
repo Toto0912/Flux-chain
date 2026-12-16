@@ -119,9 +119,6 @@ public class EngineEligibilityService {
                 if (ut.getSpeedId() != null) {
                     res.reject("POLICY_CONFLICT", "当前授权绑定了限速规则（speedId），暂不支持 nftables，需使用 GOST");
                 }
-                if (!Boolean.TRUE.equals(ut.getAllowNftNetworkAccounting())) {
-                    res.reject("POLICY_CONFLICT", "当前授权尚未允许「" + BILLING_BASIS_NFT + "」计量口径，请联系管理员在用户授权中开启");
-                }
             }
         }
         if (!res.isEligible()) return res;
@@ -141,7 +138,7 @@ public class EngineEligibilityService {
 
         if (leaseEligibility != null && leaseEligibility.deadline(userId, dto.getTunnelId(), Long.MAX_VALUE)
                 < System.currentTimeMillis() + 1000L) {
-            res.reject("POLICY_CONFLICT", "所属账号或授权已停用、过期、超额或不允许网络层计量");
+            res.reject("POLICY_CONFLICT", "所属账号或隧道授权已停用、过期或流量已用尽");
             return res;
         }
         if (dto.getRemoteAddr()!=null && (dto.getRemoteAddr().length()>65535 ||
@@ -397,10 +394,7 @@ public class EngineEligibilityService {
     }
 
     public String checkUserTunnelMutationConflicts(UserTunnel existing, UserTunnelUpdateDto dto) {
-        if (existing == null || dto == null) {
-            return null;
-        }
-        if (forwardMapper == null) {
+        if (existing == null || dto == null || dto.getSpeedId() == null || forwardMapper == null) {
             return null;
         }
         Integer nftCount = forwardMapper.selectCount(new QueryWrapper<Forward>()
@@ -411,13 +405,7 @@ public class EngineEligibilityService {
         if (nftCount == null || nftCount <= 0) {
             return null;
         }
-        if (dto.getSpeedId() != null) {
-            return "该用户授权下存在 " + nftCount + " 条 nftables 转发规则，绑定限速前请先将对应规则迁回 GOST";
-        }
-        if (Boolean.FALSE.equals(dto.getAllowNftNetworkAccounting())) {
-            return "该用户授权下存在 " + nftCount + " 条 nftables 转发规则，关闭网络字节计费许可前请先迁回 GOST";
-        }
-        return null;
+        return "该用户授权下存在 " + nftCount + " 条 nftables 转发规则，绑定限速前请先将对应规则迁回 GOST";
     }
 
     public String checkTunnelMutationConflicts(Tunnel existing, String newInterfaceName) {

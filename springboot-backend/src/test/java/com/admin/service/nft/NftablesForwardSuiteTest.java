@@ -93,7 +93,7 @@ class NftablesForwardSuiteTest {
     }
 
     @Test
-    void eligibilityRejectsType2SpeedLimitUnacceptedAccountingAndNonUdpChains() {
+    void eligibilityRejectsMissingGrantsType2SpeedLimitAndNonUdpChains() {
         Tunnel t2 = new Tunnel();
         t2.setId(10L);
         t2.setType(2);
@@ -112,7 +112,7 @@ class NftablesForwardSuiteTest {
         assertFalse(resType2.isEligible());
         assertTrue(resType2.getReasons().get(0).contains("type=1"));
 
-        // type=1 with speedId or allowNftNetworkAccounting=false must be rejected
+        // A rate-limited grant still requires GOST.
         Tunnel t1 = new Tunnel();
         t1.setId(11L);
         t1.setType(1);
@@ -135,14 +135,13 @@ class NftablesForwardSuiteTest {
         ut.setTunnelId(11);
         ut.setStatus(1);
         ut.setSpeedId(99);
-        ut.setAllowNftNetworkAccounting(false);
         when(userTunnelMapper.selectOne(any())).thenReturn(ut);
 
         dto.setTunnelId(11);
         var resGrant = eligibilityService.preflightForward(dto, 2, 1, null);
         assertFalse(resGrant.isEligible());
         assertTrue(resGrant.getReasons().stream().anyMatch(r -> r.contains("speedId")));
-        assertTrue(resGrant.getReasons().stream().anyMatch(r -> r.contains("入口 IP 报文字节")));
+        assertTrue(resGrant.getAffectedNodes().isEmpty());
 
         when(userTunnelMapper.selectOne(any())).thenReturn(null);
         dto.setRemoteAddr("198.51.100.10:8080,198.51.100.11:8081");
@@ -159,9 +158,10 @@ class NftablesForwardSuiteTest {
         assertFalse(checked.getReasons().stream().anyMatch(r -> r.contains("UDP 回显地址")));
         assertTrue(checked.getReasons().stream().anyMatch(r -> r.contains("入口监听端口")));
 
-        // Reverse-conflict guard blocks adding speedId or disabling accounting when nft forwards exist
+        // Only a speed limit conflicts with existing nftables rules.
         when(forwardMapper.selectCount(any())).thenReturn(2);
         UserTunnelUpdateDto utUpd = new UserTunnelUpdateDto();
+        assertNull(eligibilityService.checkUserTunnelMutationConflicts(ut, utUpd));
         utUpd.setSpeedId(12);
         assertNotNull(eligibilityService.checkUserTunnelMutationConflicts(ut, utUpd));
 

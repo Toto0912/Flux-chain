@@ -105,7 +105,6 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
         
         // 2. 创建用户隧道权限实体并保存
         UserTunnel userTunnel = buildUserTunnelEntity(userTunnelDto);
-        userTunnel.setAllowNftNetworkAccounting(Boolean.TRUE.equals(userTunnelDto.getAllowNftNetworkAccounting()));
         // 设置默认状态为启用
         userTunnel.setStatus(1);
         boolean success = this.save(userTunnel);
@@ -185,15 +184,13 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
                 .set(dto.getFlowResetTime() != null, "flow_reset_time", dto.getFlowResetTime())
                 .set(dto.getExpTime() != null, "exp_time", dto.getExpTime())
                 .set(dto.getStatus() != null, "status", dto.getStatus())
-                .set(dto.getAllowNftNetworkAccounting() != null, "allow_nft_network_accounting", dto.getAllowNftNetworkAccounting())
                 .set("speed_id", dto.getSpeedId())));
         if (!saved) return R.err(ERROR_UPDATE_FAILED);
         boolean sameConfig = java.util.Objects.equals(grant.getFlow(), dto.getFlow())
                 && java.util.Objects.equals(grant.getNum(), dto.getNum())
                 && java.util.Objects.equals(grant.getFlowResetTime(), dto.getFlowResetTime())
                 && java.util.Objects.equals(grant.getExpTime(), dto.getExpTime())
-                && java.util.Objects.equals(grant.getStatus(), dto.getStatus())
-                && (dto.getAllowNftNetworkAccounting()==null || java.util.Objects.equals(grant.getAllowNftNetworkAccounting(),dto.getAllowNftNetworkAccounting()));
+                && java.util.Objects.equals(grant.getStatus(), dto.getStatus());
         if (java.util.Objects.equals(grant.getSpeedId(), dto.getSpeedId()) && !sameConfig) return R.ok(SUCCESS_UPDATE_MSG);
         grant.setSpeedId(dto.getSpeedId());
         return syncGrantSpeed(grant, null);

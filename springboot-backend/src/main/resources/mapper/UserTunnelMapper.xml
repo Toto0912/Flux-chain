@@ -15,7 +15,6 @@
             ut.flow_reset_time as flowResetTime,
             ut.exp_time as expTime,
             ut.speed_id as speedId,
-            ut.allow_nft_network_accounting as allowNftNetworkAccounting,
             ut.status as status,
             t.name as tunnelName,
             t.type as tunnelType,

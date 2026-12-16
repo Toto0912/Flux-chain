@@ -1478,7 +1478,6 @@ class ReportAccountingIntegrationTest {
     }
 
     private void seedNftListener() {
-        db.update("UPDATE user_tunnel SET allow_nft_network_accounting=1 WHERE id=7830");
         db.update("UPDATE tunnel SET type=1,tcp_listen_addr='0.0.0.0',udp_listen_addr='0.0.0.0' WHERE id=7820");
         db.update("UPDATE forward SET effective_engine='nftables',forward_engine='nftables',in_port=19117 WHERE id=7840");
         db.update("INSERT INTO engine_usage_binding(binding_id,owner_kind,owner_id,forward_id,user_id,user_tunnel_id,tunnel_id,node_id) "+
@@ -1550,6 +1549,36 @@ class ReportAccountingIntegrationTest {
     }
 
     @Resource com.admin.service.nft.EngineEligibilityService nftEligibility;
+
+    @Test void ordinaryGrantUsesNodePolicyAndKeepsQuotaChecks() throws Exception {
+        // Use the normal grant defaults, without a separate accounting permission.
+        db.update("UPDATE tunnel SET type=1,tcp_listen_addr='0.0.0.0',udp_listen_addr='0.0.0.0' WHERE id=7820");
+        var session = peer(7801, new ArrayList<>());
+        session.getAttributes().put("nftPlanV1", true);
+        var features = new JSONObject();
+        for (String flag : List.of("ipv4", "ipv4Forwarding", "nat", "namedCounter", "timedSet", "ctMark",
+                "directionMatch", "fibLocal", "concatMap", "objRefMap", "vmap")) features.put(flag, true);
+        capabilities.updateFromNode(7801, session.getId(),
+                JSONObject.of("state", "READY", "activeVerified", true, "features", features));
+        var dto = new com.admin.common.dto.ForwardDto();
+        dto.setTunnelId(7820);
+        dto.setRemoteAddr("192.0.2.1:80");
+        var disabled = nftEligibility.preflightForward(dto, 7810, 1, null);
+        assertTrue(disabled.getErrorCodes().contains("NODE_NOT_READY"), disabled.getReasons().toString());
+
+        db.update("UPDATE node SET nft_enabled=1 WHERE id=7801");
+        sqlSession.clearCache();
+        var allowed = nftEligibility.preflightForward(dto, 7810, 1, null);
+        assertTrue(allowed.isEligible(), allowed.getReasons().toString());
+        assertEquals("入口 IP 报文字节（含协议头）", allowed.getBillingBasis());
+        assertNull(allowed.getAffectedNodes().get(0).getListenIp());
+        assertNull(allowed.getAffectedNodes().get(0).getNodeId());
+
+        db.update("UPDATE user_tunnel SET in_flow=1073741824 WHERE id=7830");
+        var exhausted = nftEligibility.preflightForward(dto, 7810, 1, null);
+        assertFalse(exhausted.isEligible());
+        assertTrue(exhausted.getAffectedNodes().isEmpty());
+    }
 
     @Test void expiredGrantFailsBeforeNodeDetailsAreReturned() {
         seedNftListener();

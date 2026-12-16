@@ -130,7 +130,7 @@ public class EngineDeploymentService {
         }
         if (awaitingConfirmation("forward",forward.getId())) return R.err(202, "前次操作尚待确认");
         long deadline = eligibility == null ? now+30_000 : eligibility.deadline(forward.getUserId(),tunnel.getId(),now+30_000);
-        if (deadline < now+1000) return R.err(409,"账号或授权已过期、超额或不允许网络层计量");
+        if (deadline < now+1000) return R.err(409,"账号或隧道授权无效、流量已用尽或已绑定限速规则");
         long previousEpoch = Objects.requireNonNullElse(forward.getPolicyEpoch(),0L);
         long baseRev = Math.max(forward.getDesiredRev() == null ? 0L : forward.getDesiredRev(),
                 forward.getConfirmedRev() == null ? 0L : forward.getConfirmedRev());
