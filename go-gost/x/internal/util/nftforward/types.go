@@ -42,6 +42,7 @@ const (
 	ErrCodeReadbackMismatch = "READBACK_MISMATCH"
 	ErrCodeAuthError        = "AUTH_ERROR"
 	ErrCodeSessionMismatch  = "SESSION_MISMATCH"
+	ErrCodeClockEpochStale  = "CLOCK_EPOCH_STALE"
 
 	// Error categories classify whether a failure definitely did not apply, may have applied, etc.
 	ErrCatDefiniteNotApplied = "DEFINITE_NOT_APPLIED"
@@ -157,6 +158,7 @@ type PlanItem struct {
 // PlanRequest is sent from the panel for PreparePlan, ActivatePlan, AbortPlan, RetirePlan, FenceService, InspectPlan, RenewLease.
 type PlanRequest struct {
 	LeaseEpochs         map[string]int64 `json:"leaseEpochs,omitempty"`
+	ExpireOnly          bool             `json:"expireOnly,omitempty"`
 	DrainOnly           map[string]bool  `json:"drainOnly,omitempty"`
 	Schema              int              `json:"schema"`
 	OperationID         string           `json:"operationId"`
@@ -175,12 +177,18 @@ type PlanRequest struct {
 	RequestDigest       string           `json:"requestDigest,omitempty"`
 	LeaseSeconds        int              `json:"leaseSeconds,omitempty"`
 	LeaseUntil          int64            `json:"leaseUntil,omitempty"`
+	LeaseVersion        int              `json:"leaseVersion,omitempty"`
+	NodeMonoDeadlineMs  int64            `json:"nodeMonoDeadlineMs,omitempty"`
+	ClockEpoch          uint64           `json:"clockEpoch,omitempty"`
+	SyncID              string           `json:"syncId,omitempty"`
 	Items               []PlanItem       `json:"items,omitempty"`
 	ResourceIDs         []string         `json:"resourceIds,omitempty"`
 	DeleteConntrack     bool             `json:"deleteConntrack,omitempty"`
 	SnapshotGeneration  int64            `json:"snapshotGeneration,omitempty"`
 	Cursor              string           `json:"cursor,omitempty"`
 	PageSize            int              `json:"pageSize,omitempty"`
+	OwnerFilter         *OwnerRef        `json:"ownerFilter,omitempty"`
+	SampleBeforeInspect bool             `json:"sampleBeforeInspect,omitempty"`
 }
 
 // ResourceStatus captures per-resource verification state read back from the kernel.
@@ -202,8 +210,60 @@ type ResourceStatus struct {
 	PolicyEpoch    int64  `json:"policyEpoch,omitempty"`
 	Fenced         bool   `json:"fenced"`
 	Draining       bool   `json:"draining"`
-	ObservedTarget string `json:"observedTarget,omitempty"`
-	Reason         string `json:"reason,omitempty"`
+	ObservedTarget     string `json:"observedTarget,omitempty"`
+	Reason             string `json:"reason,omitempty"`
+	PauseReason        string `json:"pauseReason,omitempty"`
+	PendingUsageCount  int    `json:"pendingUsageCount,omitempty"`
+	OldestPendingAgeMs int64  `json:"oldestPendingAgeMs,omitempty"`
+}
+
+// ClockSyncReceipt returns a fresh monotonic + wall timestamp sample bound to the active session and instance.
+type ClockSyncReceipt struct {
+	SyncID     string `json:"syncId,omitempty"`
+	NodeID     int64  `json:"nodeId"`
+	InstanceID string `json:"instanceId,omitempty"`
+	SessionID  string `json:"sessionId,omitempty"`
+	NodeMonoMs int64  `json:"nodeMonoMs"`
+	ObservedAt int64  `json:"observedAt"`
+	ClockEpoch uint64 `json:"clockEpoch"`
+	Success    bool   `json:"success"`
+	Message    string `json:"message,omitempty"`
+}
+
+// OwnerAuditResource summarizes per-resource state and metering settlement across all generations for an owner.
+type OwnerAuditResource struct {
+	ResourceID         string `json:"resourceId"`
+	Token              uint16 `json:"token,omitempty"`
+	Transport          string `json:"transport,omitempty"`
+	Generation         int64  `json:"generation,omitempty"`
+	MeterEpoch         int64  `json:"meterEpoch,omitempty"`
+	BindingID          string `json:"bindingId,omitempty"`
+	State              string `json:"state,omitempty"`
+	Fenced             bool   `json:"fenced"`
+	Leased             bool   `json:"leased"`
+	PauseReason        string `json:"pauseReason,omitempty"`
+	PolicyEpoch        int64  `json:"policyEpoch,omitempty"`
+	PendingIntent      bool   `json:"pendingIntent,omitempty"`
+	PendingUsageCount  int    `json:"pendingUsageCount"`
+	OldestPendingAgeMs int64  `json:"oldestPendingAgeMs"`
+	HasCounterGap      bool   `json:"hasCounterGap"`
+	LastSeq            int64  `json:"lastSeq"`
+	AckedSeq           int64  `json:"ackedSeq"`
+	Settled            bool   `json:"settled"`
+	Finalized          bool   `json:"finalized,omitempty"`
+}
+
+// OwnerAudit aggregates every local generation and protocol for an owner to prove metering settlement before auto-recovery.
+type OwnerAudit struct {
+	Owner              OwnerRef             `json:"owner"`
+	Sampled            bool                 `json:"sampled"`
+	PolicyEpoch        int64                `json:"policyEpoch"`
+	TotalPendingUsage  int                  `json:"totalPendingUsage"`
+	OldestPendingAgeMs int64                `json:"oldestPendingAgeMs"`
+	AnyCounterGap      bool                 `json:"anyCounterGap"`
+	AnyUnsettled       bool                 `json:"anyUnsettled"`
+	AnyPendingIntent   bool                 `json:"anyPendingIntent"`
+	Resources          []OwnerAuditResource `json:"resources"`
 }
 
 // PlanReceipt is returned by the node coordinator for all plan commands.
@@ -231,11 +291,15 @@ type PlanReceipt struct {
 	Message            string           `json:"message,omitempty"`
 	Retryable          bool             `json:"retryable"`
 	ObservedAt         int64            `json:"observedAt"`
+	LeaseVersion       int              `json:"leaseVersion,omitempty"`
+	NodeMonoMs         int64            `json:"nodeMonoMs,omitempty"`
+	ClockEpoch         uint64           `json:"clockEpoch,omitempty"`
 	SnapshotGeneration int64            `json:"snapshotGeneration,omitempty"`
 	NextCursor         string           `json:"nextCursor,omitempty"`
 	TotalCount         int              `json:"totalCount,omitempty"`
 	Complete           bool             `json:"complete,omitempty"`
 	ResourceResults    []ResourceStatus `json:"resourceResults,omitempty"`
+	OwnerAudit         *OwnerAudit      `json:"ownerAudit,omitempty"`
 }
 
 // UsageBatch is an immutable, sequentially numbered counter delta report posted to /flow/usage-v2.

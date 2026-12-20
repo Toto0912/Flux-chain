@@ -116,12 +116,18 @@ CREATE TABLE IF NOT EXISTS forward_operation (
   new_entry bigint NOT NULL, new_exit bigint NULL, new_name varchar(120) NOT NULL,
   remaining int NOT NULL DEFAULT -1,
   operation_type varchar(16) NOT NULL DEFAULT 'deploy',
+  engine_op_id varchar(128) NULL,
   new_targets longtext, new_health longtext
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- Earlier intents cannot distinguish a removal from an interrupted deployment.
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_operation' AND column_name='operation_type'),
  'SELECT 1','ALTER TABLE forward_operation ADD COLUMN operation_type VARCHAR(16) NOT NULL DEFAULT ''deploy''');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+-- Link forward_operation with engine_operation to eliminate crash windows during nftables auto-recovery.
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_operation' AND column_name='engine_op_id'),
+ 'SELECT 1','ALTER TABLE forward_operation ADD COLUMN engine_op_id VARCHAR(128) NULL');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 -- Existing 1.1.7 development installations may already have the intent table.

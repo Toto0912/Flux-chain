@@ -390,6 +390,7 @@ CREATE TABLE IF NOT EXISTS forward_operation (
   new_entry bigint NOT NULL, new_exit bigint NULL, new_name varchar(120) NOT NULL,
   remaining int NOT NULL DEFAULT -1,
   operation_type varchar(16) NOT NULL DEFAULT 'deploy',
+  engine_op_id varchar(128) NULL,
   new_targets longtext, new_health longtext
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

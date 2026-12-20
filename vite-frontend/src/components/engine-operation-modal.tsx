@@ -13,7 +13,8 @@ import {
 import { writeClipboard } from '@/utils/clipboard';
 
 interface EngineOperationModalProps {
-  operationId: string | null;
+  isOpen: boolean;
+  operationId?: string;
   desiredEngine?: string;
   effectiveEngine?: string;
   nodeNames?: Record<number, string>;
@@ -28,6 +29,7 @@ const OPERATION_KIND_DESC: Record<string, string> = {
   update: '更新已有规则配置并重新下发',
   migrate_to_nft: '从 GOST 切换并迁移至 nftables 内核转发',
   resume: '恢复已暂停的规则并重新下发',
+  auto_recover: '租约过期后自动恢复下发',
   retry: '重新提交上次未确认或失败的下发操作',
   rollback: '回滚本次操作并恢复为 GOST 转发',
 };
@@ -41,9 +43,20 @@ const PHASE_LABEL: Record<string, string> = {
 
 export function leaseWarning(issue?: string) {
   if (!issue) return null;
-  return issue === "EXPIRED"
-    ? { label: "租约已过期", hint: "部分或全部转发已中断。检查节点和计量上报，恢复后暂停再启用。" }
-    : { label: "租约待核实", hint: "未确认全部转发资源。请检查节点连接和引擎进度。" };
+  switch (issue) {
+    case "USAGE_PENDING":
+      return { label: "计量上报受阻", hint: "节点 /flow/usage-v2 计量上报积压导致续约受阻。请检查反向代理是否转发 /flow/usage-v2、后端日志及数据库是否完成升级迁移。" };
+    case "CLOCK_ANOMALY":
+      return { label: "节点时钟异常", hint: "节点检测到系统时钟回拨并已本地围栏。请先校准节点 NTP 时钟，再暂停并重新启用转发。" };
+    case "RESTART_UNVERIFIED":
+      return { label: "节点重启待核查", hint: "节点重启后原单调租约已失效并本地围栏，等待系统核查恢复或手动暂停再启用。" };
+    case "RECOVERING":
+      return { label: "正在自动恢复", hint: "系统正在核查计量与授权并恢复转发。此时仍可暂停或删除规则。" };
+    case "EXPIRED":
+      return { label: "租约已过期", hint: "部分或全部转发已中断。检查节点和计量上报，恢复后暂停再启用。" };
+    default:
+      return { label: "租约待核实", hint: "未确认全部转发资源。请检查节点连接和引擎进度。" };
+  }
 }
 
 export function pendingEngine(phase?: string) {
@@ -71,6 +84,7 @@ const PHASE_COLOR: Record<string, 'success' | 'warning' | 'danger' | 'primary' |
 };
 
 export function EngineOperationModal({
+  isOpen,
   operationId: initialId,
   desiredEngine,
   effectiveEngine,
@@ -229,14 +243,19 @@ export function EngineOperationModal({
 
   return (
     <>
-    <Modal isOpen={Boolean(operationId)} onClose={onClose} size="lg" scrollBehavior="inside">
+    <Modal isOpen={isOpen} onClose={onClose} size="lg" scrollBehavior="inside">
       <ModalContent>
         <ModalHeader className="flex flex-col gap-1">
           <span>引擎部署操作详情</span>
-          <span className="text-xs font-mono text-default-500">{operationId}</span>
+          {operationId && <span className="text-xs font-mono text-default-500">{operationId}</span>}
         </ModalHeader>
         <ModalBody className="space-y-4">
-          {loading ? (
+          {!operationId ? (
+            <div className="space-y-2 text-sm">
+              <p>当前引擎：{effectiveEngine === 'nftables' ? 'nftables' : 'GOST'}</p>
+              <p className="text-default-500">暂无引擎操作记录</p>
+            </div>
+          ) : loading ? (
             <div className="flex justify-center py-8">
               <Spinner size="md" label="加载操作状态..." />
             </div>
@@ -338,13 +357,17 @@ export function EngineOperationModal({
             </>
           ) : null}
         </ModalBody>
-        <ModalFooter className="flex flex-wrap justify-between gap-2">
-            <Button size="sm" variant="flat" isDisabled={loading || acting} onPress={() => void load()}>
-              刷新状态
-            </Button>
-          <Button size="sm" variant="flat" onPress={() => void handleCopyDiag()} isDisabled={loading || !!error || opData?.opId !== operationId}>
-            复制脱敏诊断
-          </Button>
+        <ModalFooter className={`flex flex-wrap gap-2 ${operationId ? 'justify-between' : 'justify-end'}`}>
+          {operationId && (
+            <>
+              <Button size="sm" variant="flat" isDisabled={loading || acting} onPress={() => void load()}>
+                刷新状态
+              </Button>
+              <Button size="sm" variant="flat" onPress={() => void handleCopyDiag()} isDisabled={loading || !!error || opData?.opId !== operationId}>
+                复制脱敏诊断
+              </Button>
+            </>
+          )}
           <div className="flex items-center gap-2">
             {operationId && opData?.opId === operationId && availableActions.includes('rollback') && (
               <Button size="sm" color="warning" variant="flat" isLoading={acting} onPress={() => void handleAction(true)}>

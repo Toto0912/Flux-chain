@@ -28,6 +28,7 @@ public class EngineResource {
     private String engine;
     private String state;
     private Long leaseUntil;
+    private Integer meterBlocked;
     private Long meterEpoch;
     private String bindingId;
     private Long updatedAt;

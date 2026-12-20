@@ -1,5 +1,7 @@
 package com.admin.service;
 
+import com.admin.common.annotation.SerializeNodePorts;
+import com.admin.common.lang.R;
 import com.admin.entity.Forward;
 import com.admin.entity.Tunnel;
 import com.admin.entity.UserTunnel;
@@ -30,7 +32,12 @@ public class ForwardIntentService {
     public boolean claim(long id){return active.add(id);}
     public void release(long id){active.remove(id);}
     public record End(long entry,Long exit,String name) {}
-    public record Operation(String token, End previous, End candidate, int remaining, String type) {}
+    public record Operation(String token, End previous, End candidate, int remaining, String type, String engineOpId) {
+        public Operation(String token, End previous, End candidate, int remaining, String type) {
+            this(token, previous, candidate, remaining, type, null);
+        }
+    }
+    public record PreemptedDelete(Operation operation, long newPolicyEpoch) {}
     public record ResourceKey(long node,String name,boolean chain) {}
     public record CleanupResource(int bit, ResourceKey key) {}
     public List<CleanupResource> resources(Operation op) {
@@ -183,6 +190,129 @@ public class ForwardIntentService {
         End next=end(rule,dest,grant);
         return record(rule,dest.getId().intValue(),oldEnd,next,candidate);
     }
+    // The port lock covers T1 only. Its caller keeps the per-forward claim
+    // through RPC and completion, so unrelated decisions cannot wait on I/O.
+    @SerializeNodePorts(boundedWait = true)
+    public R prepareAutoRecovery(long id, java.util.function.Supplier<?> prepare) {
+        if (!claim(id)) return R.err(409, "BUSY");
+        try {
+            return R.ok(Objects.requireNonNull(prepare.get()));
+        } catch (RuntimeException | Error failed) {
+            release(id);
+            throw failed;
+        }
+    }
+
+    @Transactional
+    public String beginWithEngineOp(Forward rule, Tunnel dest, UserTunnel grant, End oldEnd, Forward candidate, String engineOpId) {
+        lockOwner(rule.getUserId());
+        if (!eligible(rule, dest, grant)) return null;
+        if (currentToken(rule.getId()) != null) return null;
+        long expectedDesired = Objects.requireNonNullElse(rule.getDesiredRev(), 0L);
+        long expectedEpoch = Objects.requireNonNullElse(rule.getPolicyEpoch(), 0L);
+        int changed = db.update("UPDATE forward SET status=-3 WHERE id=? AND user_id=? AND status=1 AND tunnel_id=? " +
+                        "AND effective_engine='nftables' AND desired_rev=? AND policy_epoch=? AND confirmed_rev=?",
+                rule.getId(), rule.getUserId(), rule.getTunnelId(), expectedDesired, expectedEpoch, rule.getConfirmedRev());
+        if (changed != 1) return null;
+        End next = end(rule, dest, grant);
+        return record(rule, dest.getId().intValue(), oldEnd, next, candidate, "deploy", engineOpId);
+    }
+    @Transactional
+    public boolean finishAutoRecover(Forward rule, Tunnel dest, UserTunnel grant, String token,
+                                     long expectedRev, long expectedEpoch, BooleanSupplier persist) {
+        lockOwner(rule.getUserId());
+        List<java.util.Map<String, Object>> locked = db.queryForList(
+                "SELECT status, desired_rev, policy_epoch FROM forward WHERE id=? AND user_id=? FOR UPDATE",
+                rule.getId(), rule.getUserId());
+        if (locked.isEmpty()) return false;
+        int curStatus = ((Number) locked.get(0).get("status")).intValue();
+        long curDesired = locked.get(0).get("desired_rev") == null ? 0L : ((Number) locked.get(0).get("desired_rev")).longValue();
+        long curEpoch = locked.get(0).get("policy_epoch") == null ? 0L : ((Number) locked.get(0).get("policy_epoch")).longValue();
+        Operation op = operation(rule.getId(), true);
+        if (curStatus != -3 || curDesired != expectedRev || curEpoch != expectedEpoch
+                || op == null || !Objects.equals(token, op.token()) || !"deploy".equals(op.type())) {
+            return false;
+        }
+        if (!eligible(rule, dest, grant)) {
+            db.update("UPDATE forward SET status=-2 WHERE id=? AND status=-3 AND desired_rev=? AND policy_epoch=?",
+                    rule.getId(), expectedRev, expectedEpoch);
+            return false;
+        }
+        if (!persist.getAsBoolean()) return false;
+        if (db.update("DELETE FROM forward_operation WHERE forward_id=? AND token=?", rule.getId(), token) != 1) {
+            throw new IllegalStateException("自动恢复确认期间操作令牌已变化");
+        }
+        return true;
+    }
+    @Transactional
+    public boolean rollbackFailedAutoRecover(Forward rule, Tunnel dest, UserTunnel grant, String token,
+                                             long expectedRev, long expectedEpoch, long previousEpoch,
+                                             BooleanSupplier rollbackEngineRows) {
+        lockOwner(rule.getUserId());
+        List<java.util.Map<String, Object>> locked = db.queryForList(
+                "SELECT status, desired_rev, policy_epoch FROM forward WHERE id=? AND user_id=? FOR UPDATE",
+                rule.getId(), rule.getUserId());
+        if (locked.isEmpty()) return false;
+        int curStatus = ((Number) locked.get(0).get("status")).intValue();
+        long curDesired = locked.get(0).get("desired_rev") == null ? 0L : ((Number) locked.get(0).get("desired_rev")).longValue();
+        long curEpoch = locked.get(0).get("policy_epoch") == null ? 0L : ((Number) locked.get(0).get("policy_epoch")).longValue();
+        Operation op = operation(rule.getId(), true);
+        // Never overwrite a concurrent revocation (admin pause/delete/quota bump).
+        if (curStatus != -3 || curDesired != expectedRev || curEpoch != expectedEpoch
+                || op == null || !Objects.equals(token, op.token()) || !"deploy".equals(op.type())) {
+            return false;
+        }
+        if (!rollbackEngineRows.getAsBoolean()) throw new IllegalStateException("自动恢复候选资源回滚失败");
+        int restoredStatus = eligible(rule, dest, grant) ? 1 : -2;
+        int updated = db.update("UPDATE forward SET status=?, policy_epoch=? WHERE id=? AND status=-3 AND desired_rev=? AND policy_epoch=?",
+                restoredStatus, previousEpoch, rule.getId(), expectedRev, expectedEpoch);
+        if (updated != 1 || db.update("DELETE FROM forward_operation WHERE forward_id=? AND token=?", rule.getId(), token) != 1) {
+            throw new IllegalStateException("自动恢复回滚期间规则已变化");
+        }
+        return true;
+    }
+    @Transactional
+    public Long preemptAutoRecoverForPause(long forwardId, long userId, java.util.function.Predicate<String> isAutoRecoverOp) {
+        lockOwner(userId);
+        List<java.util.Map<String, Object>> locked = db.queryForList(
+                "SELECT status, policy_epoch FROM forward WHERE id=? AND user_id=? FOR UPDATE",
+                forwardId, userId);
+        if (locked.isEmpty()) return null;
+        int curStatus = ((Number) locked.get(0).get("status")).intValue();
+        if (curStatus != -3) return null;
+        Operation op = operation(forwardId, true);
+        if (op == null || !"deploy".equals(op.type()) || op.engineOpId() == null || !isAutoRecoverOp.test(op.engineOpId())) {
+            return null;
+        }
+        long curEpoch = locked.get(0).get("policy_epoch") == null ? 0L : ((Number) locked.get(0).get("policy_epoch")).longValue();
+        long nextEpoch = curEpoch + 1L;
+        int updated = db.update("UPDATE forward SET status=-2, policy_epoch=? WHERE id=? AND status=-3 AND policy_epoch=?",
+                nextEpoch, forwardId, curEpoch);
+        return updated == 1 ? nextEpoch : null;
+    }
+    @Transactional
+    public PreemptedDelete preemptAutoRecoverForDelete(long forwardId, long userId, java.util.function.Predicate<String> isAutoRecoverOp) {
+        lockOwner(userId);
+        List<java.util.Map<String, Object>> locked = db.queryForList(
+                "SELECT status, policy_epoch FROM forward WHERE id=? AND user_id=? FOR UPDATE",
+                forwardId, userId);
+        if (locked.isEmpty()) return null;
+        int curStatus = ((Number) locked.get(0).get("status")).intValue();
+        if (curStatus != -3) return null;
+        Operation op = operation(forwardId, true);
+        if (op == null || !"deploy".equals(op.type()) || op.engineOpId() == null || !isAutoRecoverOp.test(op.engineOpId())) {
+            return null;
+        }
+        long curEpoch = locked.get(0).get("policy_epoch") == null ? 0L : ((Number) locked.get(0).get("policy_epoch")).longValue();
+        long nextEpoch = curEpoch + 1L;
+        int updated = db.update("UPDATE forward SET policy_epoch=? WHERE id=? AND status=-3 AND policy_epoch=?",
+                nextEpoch, forwardId, curEpoch);
+        if (updated != 1) return null;
+        if (db.update("UPDATE forward_operation SET operation_type='remove' WHERE forward_id=? AND token=?", forwardId, op.token()) != 1) {
+            throw new IllegalStateException("更新删除意图时操作令牌已变化");
+        }
+        return new PreemptedDelete(operation(forwardId, true), nextEpoch);
+    }
     @Transactional
     public String beginRemoval(Forward rule,Tunnel tunnel,UserTunnel grant){
         lockOwner(rule.getUserId());
@@ -192,12 +322,20 @@ public class ForwardIntentService {
         return record(rule,rule.getTunnelId(),endpoint,endpoint,rule,"remove");
     }
     private String record(Forward rule,int tunnelId,End oldEnd,End next,Forward candidate){
-        return record(rule,tunnelId,oldEnd,next,candidate,"deploy");
+        return record(rule,tunnelId,oldEnd,next,candidate,"deploy",null);
     }
     private String record(Forward rule,int tunnelId,End oldEnd,End next,Forward candidate,String type){
+        return record(rule,tunnelId,oldEnd,next,candidate,type,null);
+    }
+    private String record(Forward rule,int tunnelId,End oldEnd,End next,Forward candidate,String type,String engineOpId){
         String token=UUID.randomUUID().toString();
-        db.update("INSERT INTO forward_operation(forward_id,token,target_tunnel,old_entry,old_exit,old_name,new_entry,new_exit,new_name,new_targets,new_health,operation_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-          rule.getId(),token,tunnelId,oldEnd.entry(),oldEnd.exit(),oldEnd.name(),next.entry(),next.exit(),next.name(),candidate.getRemoteAddr(),candidate.getTargetHealthConfig(),type);
+        if (engineOpId != null) {
+            db.update("INSERT INTO forward_operation(forward_id,token,target_tunnel,old_entry,old_exit,old_name,new_entry,new_exit,new_name,new_targets,new_health,operation_type,engine_op_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              rule.getId(),token,tunnelId,oldEnd.entry(),oldEnd.exit(),oldEnd.name(),next.entry(),next.exit(),next.name(),candidate.getRemoteAddr(),candidate.getTargetHealthConfig(),type,engineOpId);
+        } else {
+            db.update("INSERT INTO forward_operation(forward_id,token,target_tunnel,old_entry,old_exit,old_name,new_entry,new_exit,new_name,new_targets,new_health,operation_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+              rule.getId(),token,tunnelId,oldEnd.entry(),oldEnd.exit(),oldEnd.name(),next.entry(),next.exit(),next.name(),candidate.getRemoteAddr(),candidate.getTargetHealthConfig(),type);
+        }
         return token;
     }
     private boolean hasCreationCapacity(Forward rule,Tunnel dest,UserTunnel grant,int additional) {
@@ -239,10 +377,18 @@ public class ForwardIntentService {
     public Operation operation(long id){
         return operation(id,false);
     }
+    private static String readEngineOpId(java.sql.ResultSet rs) {
+        try {
+            return rs.getString("engine_op_id");
+        } catch (java.sql.SQLException ignored) {
+            return null;
+        }
+    }
     private Operation operation(long id,boolean lock){
         List<Operation> rows=db.query("SELECT * FROM forward_operation WHERE forward_id=?"+(lock ? " FOR UPDATE" : ""),(rs,i)->new Operation(rs.getString("token"),
           new End(rs.getLong("old_entry"),rs.getObject("old_exit",Long.class),rs.getString("old_name")),
-          new End(rs.getLong("new_entry"),rs.getObject("new_exit",Long.class),rs.getString("new_name")),rs.getInt("remaining"),rs.getString("operation_type")),id);
+          new End(rs.getLong("new_entry"),rs.getObject("new_exit",Long.class),rs.getString("new_name")),
+          rs.getInt("remaining"),rs.getString("operation_type"),readEngineOpId(rs)),id);
         return rows.isEmpty()?null:rows.get(0);
     }
     @Transactional

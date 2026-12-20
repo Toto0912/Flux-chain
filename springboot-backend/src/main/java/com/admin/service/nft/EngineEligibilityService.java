@@ -97,6 +97,9 @@ public class EngineEligibilityService {
     @Autowired(required = false)
     private NodePortReservationService reservationService;
 
+    @Autowired(required = false)
+    private NftSchemaHealth schemaHealth;
+
     public PreflightResult preflightForward(ForwardDto dto, Integer userId, Integer roleId, Long excludeForwardId) {
         PreflightResult res = new PreflightResult();
         res.setEligible(true);
@@ -106,6 +109,13 @@ public class EngineEligibilityService {
         res.setProbeCost(0);
         res.setReconnectRisk("同端口切换引擎会短暂中断已有连接，TCP 与 UDP 将一并切换。");
 
+        if (schemaHealth != null) {
+            String schemaErr = schemaHealth.blockingReasonForForward();
+            if (schemaErr != null) {
+                res.reject("SCHEMA_NOT_READY", schemaErr);
+                return res;
+            }
+        }
         if (dto == null || dto.getTunnelId() == null) {
             res.reject("INVALID_PLAN", "请先选择转发隧道");
             return res;
@@ -211,6 +221,13 @@ public class EngineEligibilityService {
         res.setBillingBasis("仅在入口按协议与方向统计链路流量");
         res.setReconnectRisk("全链路切换采用“新流走新路、旧流按旧路排空”或同端口维护切换。");
 
+        if (schemaHealth != null) {
+            String schemaErr = schemaHealth.blockingReasonForChain();
+            if (schemaErr != null) {
+                res.reject("SCHEMA_NOT_READY", schemaErr);
+                return res;
+            }
+        }
         if (dto == null) {
             res.reject("INVALID_PLAN", "转发链参数不能为空");
             return res;

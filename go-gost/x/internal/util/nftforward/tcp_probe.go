@@ -201,7 +201,7 @@ func (c *Coordinator) ValidateProbeScope(scope TcpProbeScope, port int, issue bo
 	for _, p := range c.state.Items {
 		it := p.Item
 		if it.OwnerKind == "chain" && it.OwnerID == scope.ChainID && it.Generation == scope.Revision && it.Transport == "tcp" &&
-			p.State == "active" && !it.Paused && !it.Draining && p.LeaseUntil > time.Now().UnixMilli() && (!issue || (port > 0 && it.ProbePort == port)) {
+			p.State == "active" && !it.Paused && !it.Draining && c.leaseLeftLocked(p, c.wallNowMs(), c.monoNow()) > 0 && (!issue || (port > 0 && it.ProbePort == port)) {
 			return nil
 		}
 	}

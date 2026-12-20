@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 type SetElemKV struct {
@@ -22,6 +23,7 @@ type VerdictElemKV struct {
 type LeaseElemKV struct {
 	Token   uint16
 	Seconds int
+	Grant   LeaseGrant
 }
 
 type TokenDNATSwap struct {
@@ -363,7 +365,8 @@ func diffFamily(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
 		})
 	}
 
-	// Lease set (avoid churning untouched valid leases)
+	// Lease set: never retain a live kernel TTL longer than the desired deadline/seconds.
+	nowDiff := time.Now()
 	for tok := range live.Leases {
 		if _, want := cf.Leases[tok]; !want {
 			d.LeaseDel = append(d.LeaseDel, encodeMarkBytes(tok))
@@ -371,11 +374,24 @@ func diffFamily(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
 	}
 	for tok, sec := range cf.Leases {
 		liveSec, has := live.Leases[tok]
-		if !has || sec > liveSec+1 || sec < liveSec-2 {
+		liveExp := live.LeaseExpires[tok]
+		grant := cf.LeaseGrants[tok]
+		mustReplace := !has || sec > liveSec+1
+		if has && !mustReplace {
+			if !grant.MonoDeadline.IsZero() {
+				wantRem := grant.MonoDeadline.Sub(nowDiff)
+				if liveExp > wantRem {
+					mustReplace = true
+				}
+			} else if sec < liveSec-1 || liveExp > time.Duration(sec+1)*time.Second+250*time.Millisecond {
+				mustReplace = true
+			}
+		}
+		if mustReplace {
 			if has {
 				d.LeaseDel = append(d.LeaseDel, encodeMarkBytes(tok))
 			}
-			d.LeaseAdd = append(d.LeaseAdd, LeaseElemKV{Token: tok, Seconds: sec})
+			d.LeaseAdd = append(d.LeaseAdd, LeaseElemKV{Token: tok, Seconds: sec, Grant: grant})
 		}
 	}
 

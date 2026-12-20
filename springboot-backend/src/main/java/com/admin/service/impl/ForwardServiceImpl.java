@@ -157,6 +157,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                 boolean active = intents.finishCreation(forward, tunnel, grant, token, () -> update(
                         new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
                                 .eq("id", forward.getId()).eq("status", -3).set("status", 1)));
+                if (active) engineDeploymentService.recheckForwardDeadline(forward);
                 return active ? R.ok() : R.err("创建期间资格已变更，节点配置等待清理");
             }
             R result=createGostServices(forward,tunnel,permissionResult.getLimiter(),nodeInfo,grant);
@@ -195,6 +196,12 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             for (ForwardWithTunnelDto row : forwardList) {
                 row.setNftLeaseIssue(issues.get(row.getId()));
                 var op = ops.get(row.getId());
+                if (op != null && Objects.equals(row.getStatus(), -3) && "deploy".equals(row.getOperationType())
+                        && "nftables".equals(row.getEffectiveEngine()) && "auto_recover".equals(op.getOperationKind())
+                        && Objects.equals(row.getDesiredRev(), op.getRev())
+                        && ("PLANNED".equals(op.getPhase()) || "APPLY_UNCONFIRMED".equals(op.getPhase()))) {
+                    row.setNftLeaseIssue("RECOVERING");
+                }
                 if (op != null && !("FAILED".equals(op.getPhase())
                         && "gost".equals(row.getEffectiveEngine()) && !"nftables".equals(row.getForwardEngine())
                         && (Objects.equals(row.getStatus(),1) || Objects.equals(row.getStatus(),0)))) {
@@ -384,6 +391,8 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             updatedForward.setOutFlow(null);
             boolean saved=intents.finish(existForward,tunnel,userTunnel,token,()->update(updatedForward,
                     new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>().eq("id",updatedForward.getId()).eq("status",-3).set(updatedForward.getOutPort()==null,"out_port",null)));
+            if (saved && "nftables".equals(updatedForward.getEffectiveEngine()) && engineDeploymentService != null)
+                engineDeploymentService.recheckForwardDeadline(updatedForward);
             return saved?R.ok("端口转发更新成功"):R.err("授权或操作已变更，节点将同步暂停");
         } finally{intents.release(existForward.getId());}
     }
@@ -402,6 +411,33 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
 
         var activeRemoval = intents.operation(id);
         if (activeRemoval != null && "remove".equals(activeRemoval.type())) return R.err(202,"删除已受理，正在等待节点确认");
+        if (Objects.equals(forward.getStatus(), -3) && activeRemoval != null && "deploy".equals(activeRemoval.type())
+                && activeRemoval.engineOpId() != null && engineDeploymentService != null
+                && engineDeploymentService.isAutoRecoverOp(activeRemoval.engineOpId())) {
+            var preempted = intents.preemptAutoRecoverForDelete(id, forward.getUserId(), engineDeploymentService::isAutoRecoverOp);
+            if (preempted != null) {
+                engineDeploymentService.raiseOwnerPolicyFloor("forward", id, preempted.newPolicyEpoch());
+                if (intents.claim(id)) {
+                    try {
+                        R retireRes = engineDeploymentService.retireAllForwards(id);
+                        if (retireRes.getCode() == 0) {
+                            var opNow = preempted.operation();
+                            if (opNow != null) {
+                                for (var resource : intents.resources(opNow)) {
+                                    intents.confirmed(id, opNow.token(), resource.bit());
+                                }
+                                if (intents.settled(forward, opNow)) {
+                                    return R.ok("端口转发删除成功");
+                                }
+                            }
+                        }
+                    } finally {
+                        intents.release(id);
+                    }
+                }
+                return R.err(202, "已受理删除，正在中止自动恢复并回收节点资源");
+            }
+        }
         if(!intents.claim(id))return R.err("规则正在同步，请稍后重试");
         try {
             forward=validateForwardExists(id,currentUser);
@@ -494,6 +530,14 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         }
 
         if (List.of(-2,-3).contains(forward.getStatus())) {
+            if (targetStatus == FORWARD_STATUS_PAUSED && Objects.equals(forward.getStatus(), -3)
+                    && engineDeploymentService != null) {
+                Long newEpoch = intents.preemptAutoRecoverForPause(id, forward.getUserId(), engineDeploymentService::isAutoRecoverOp);
+                if (newEpoch != null) {
+                    engineDeploymentService.raiseOwnerPolicyFloor("forward", id, newEpoch);
+                    return R.ok("已受理暂停，正在中止自动恢复并同步节点");
+                }
+            }
             return R.err("此转发正在同步暂停，请稍后重试");
         }
         User owner = userService.getById(forward.getUserId());
@@ -574,6 +618,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                     boolean resumedOk = intents.finish(forward, tunnel, userTunnel, token, () -> update(
                         new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
                                 .eq("id", id).eq("status", -3).set("status", 1).set("updated_time", System.currentTimeMillis())));
+                if (resumedOk) engineDeploymentService.recheckForwardDeadline(forward);
                 return resumedOk ? R.ok("服务已" + operation) : R.err("更新状态失败");
             }
         }
@@ -1523,6 +1568,54 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         return engineEligibilityService.preflightForward(check, desired.getUserId(), owner.getRoleId(), desired.getId());
     }
 
+    /**
+     * Stage 3 controlled ordinary-forward auto-recovery entry point.
+     * Strictly requires DB status==1 and effective_engine=='nftables', re-validates
+     * full quota/tunnel/node eligibility, and executes atomic T1 -> RPC -> T2/T3.
+     */
+    public R autoRecoverExpiredNftForward(long forwardId,
+            com.admin.service.nft.EngineLeaseRecoveryService.RecoveryProof proof) {
+        if (proof == null || forwardId != proof.forwardId()) return R.err(409, "NOT_ELIGIBLE_STATE");
+        Forward forward = getById(forwardId);
+        if (forward == null || !Objects.equals(forward.getStatus(), FORWARD_STATUS_ACTIVE)
+                || !"nftables".equals(forward.getEffectiveEngine())) {
+            return R.err(409, "NOT_ELIGIBLE_STATE");
+        }
+        if (intents.operation(forwardId) != null) {
+            return R.err(409, "BUSY");
+        }
+        Tunnel tunnel = validateTunnel(forward.getTunnelId());
+        if (tunnel == null || !Objects.equals(tunnel.getStatus(), TUNNEL_STATUS_ACTIVE)) {
+            return R.err(409, "TUNNEL_INACTIVE");
+        }
+        User owner = userService.getById(forward.getUserId());
+        UserTunnel grant = getUserTunnel(forward.getUserId(), tunnel.getId().intValue());
+        if (owner == null || !Objects.equals(owner.getStatus(), 1)
+                || (grant == null && !Objects.equals(owner.getRoleId(), ADMIN_ROLE_ID))) {
+            return R.err(409, "ACCOUNT_OR_GRANT_INACTIVE");
+        }
+        if (grant != null) {
+            if (invalidGrantLimiter(grant)) return R.err(409, "GRANT_LIMITER_INVALID");
+            R allowed = checkUserFlowLimits(forward.getUserId(), tunnel);
+            if (allowed.getCode() != 0) return R.err(409, allowed.getMsg());
+        }
+        NodeInfo nodeInfo = getRequiredNodes(tunnel);
+        if (nodeInfo.isHasError() || nodeInfo.getInNode() == null) {
+            return R.err(409, nodeInfo.isHasError() ? nodeInfo.getErrorMessage() : "入口节点不可用");
+        }
+        if (engineEligibilityService != null) {
+            var pf = nftPreflight(forward, owner);
+            if (!pf.isEligible()) {
+                return R.err(409, pf.getReasons().isEmpty() ? "当前规则不满足 nftables 准入条件" : String.join("；", pf.getReasons()));
+            }
+        }
+        if (engineDeploymentService == null) {
+            return R.err("nftables 部署服务未就绪");
+        }
+        return engineDeploymentService.autoRecoverOrdinaryForward(
+                forward, tunnel, nodeInfo.getInNode(), intents, grant, intents.end(forward, tunnel, grant), proof);
+    }
+
     public boolean mayRecover(Forward current, Forward desired) {
         if (current == null || desired == null || !Objects.equals(current.getUserId(), desired.getUserId())) return false;
         Tunnel dest = validateTunnel(desired.getTunnelId());
@@ -1535,12 +1628,13 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         return !invalidGrantLimiter(grant) && checkUserFlowLimits(current.getUserId(),dest).getCode() == 0;
     }
 
-    public boolean confirmRecovered(Forward current, Forward desired, long revision, long epoch, boolean creation) {
+    public boolean confirmRecovered(Forward current, Forward desired, long revision, long epoch, boolean creation, String autoOpId) {
         if (!intents.claim(current.getId())) return false;
         try {
             if (!mayRecover(current,desired)) return false;
             var pending = intents.operation(current.getId());
             int recoveredStatus = Objects.equals(desired.getStatus(), 0) ? 0 : 1;
+            if (autoOpId != null && (pending == null || !autoOpId.equals(pending.engineOpId()))) return false;
             if (pending == null) return Objects.equals(current.getConfirmedRev(),revision) && Objects.equals(current.getStatus(),recoveredStatus);
             if (!"deploy".equals(pending.type())) return false;
             Tunnel tunnel = validateTunnel(desired.getTunnelId());
@@ -1553,6 +1647,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                     .set("probe_mode",desired.getProbeMode()).set("udp_echo_port",desired.getUdpEchoPort())
                     .set("forward_engine","nftables").set("effective_engine","nftables").set("confirmed_rev",revision)
                     .set("status",recoveredStatus).set("updated_time",System.currentTimeMillis()));
+            if (autoOpId != null) return intents.finishAutoRecover(current, tunnel, grant, pending.token(), revision, epoch, persist);
             return creation ? intents.finishCreation(current,tunnel,grant,pending.token(),persist)
                     : intents.finish(current,tunnel,grant,pending.token(),persist);
         } finally {

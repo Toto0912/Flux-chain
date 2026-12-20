@@ -1,4 +1,4 @@
-# FluxChain v1.2.4
+# FluxChain v1.2.5
 
 FluxChain 是一个支持普通端口转发、隧道转发和多跳转发链的管理面板。**从 v1.2.3 起，普通端口转发和原生 UDP 转发链可以选用 Linux nftables 内核转发。** GOST 仍是默认引擎，升级后已有规则继续按原配置运行。
 
@@ -20,7 +20,7 @@ FluxChain 是一个支持普通端口转发、隧道转发和多跳转发链的�
 如需导入原项目数据库，请在安装前将备份命名为 `gost.sql`，放到当前目录。**仅全新安装时导入。**
 
 ```bash
-curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.4/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh
+curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.5/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh
 ```
 
 - **默认端口**　前端 `6366`，后端 `6365`，安装时可修改。
@@ -43,12 +43,14 @@ curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.4/
 在**原安装目录**执行以下命令，先备份再更新。请保留 `.env` 和数据库卷。
 
 ```bash
-sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.4/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh update
+sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.5/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh update
 ```
 
 使用匹配版本的 `panel_install.sh update` 时，脚本会先执行数据库迁移。手工执行 `docker compose pull` 和 `docker compose up -d` 不会迁移数据库，后端启动也不会自动执行 SQL。手工部署请先备份，停止旧后端，使用目标版本安装脚本完成升级。请勿用已发布的旧脚本迁移自行构建的新代码。
 
-**已安装早期 v1.2.4** 的用户请用上面的命令再次更新面板，安装脚本会为节点表补上 `nft_local_ip` 字段。已运行 v1.2.4 的节点无需重装。受公网映射影响的旧转发链请在更新后暂停，复检节点并确认本机 IP，再重新启用以生成新规则。操作会中断该链的已有连接。
+**从 v1.2.4 升级**　请先备份数据库和节点状态，使用本版 `panel_install.sh update` 更新面板并迁移数据库，再逐台升级使用 nftables 的节点。新版面板可在滚动升级期间与旧节点通信。新租约机制需要面板和对应节点都支持 V2。
+
+如果旧转发链曾受云服务器公网 IP 映射影响，请复检节点并确认「转发链本机 IP」，再暂停并重新启用受影响的链以生成新规则。操作会中断该链的已有连接。
 
 **从 v1.2.3 或更早版本升级** 时，安装脚本还会为端口预留表新增资源索引。请先备份数据库和节点状态，在维护窗口内先更新面板，再逐台升级所有 nftables 节点。使用自定义反向代理时，请确认 `/flow/usage-v2` 能转发到后端。节点的 `.nft-state.key` 用于保护含探测密钥的本地状态，恢复时需要保留与状态文件匹配的密钥，请单独安全保管。升级期间请暂停新增或修改 nftables 规则，节点全部重连并通过环境检测后再进行下发。
 
@@ -67,7 +69,7 @@ sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubuserco
 在线安装时，将命令中的地址替换为面板后端地址或 `https://域名`，并填入节点密钥。
 
 ```bash
-curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.4/install.sh -o install.sh && sudo bash ./install.sh -a '面板地址:6365' -s '节点密钥'
+curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.5/install.sh -o install.sh && sudo bash ./install.sh -a '面板地址:6365' -s '节点密钥'
 ```
 
 下载较慢时，将同版本 `install.sh` 和 `gost-linux-amd64` 上传至节点同一目录，进入该目录执行。ARM64 改用 `gost-linux-arm64`。
@@ -80,7 +82,7 @@ sudo bash ./install.sh -b ./gost-linux-amd64 -a '面板地址:6365' -s '节点�
 
 ```bash
 # 在线更新前移开脚本同目录中的旧二进制文件
-curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.4/install.sh -o install.sh && sudo bash ./install.sh -u
+curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.5/install.sh -o install.sh && sudo bash ./install.sh -u
 # 离线更新前上传同版本脚本和新程序
 sudo bash ./install.sh -u -b ./gost-linux-amd64
 ```
@@ -138,9 +140,13 @@ sudo bash ./install.sh -u -b ./gost-linux-amd64
 | 面板提示 | 建议处理 |
 | --- | --- |
 | 租约待核实 | 检查节点连接和「引擎进度」，确认当前版本的转发资源是否完整 |
-| 租约已过期 | 检查节点在线状态、计量上报及配额。问题解决后，暂停再启用受影响的规则，并验证业务收发。拓扑中的上次确认路径仅供参考 |
+| 租约已过期 | 检查节点、配额和计量上报。普通转发满足条件后会尝试自动恢复。转发链需在排除故障后手动暂停再启用，并用新连接验证 |
+| 计量上报受阻 | 检查反向代理是否转发 `/flow/usage-v2`，确认后端正常、数据库迁移已完成 |
+| 节点时钟异常 | 校准节点系统时间后，手动暂停并重新启用受影响的规则 |
+| 节点重启待核查 | 等待面板核对节点状态及未结清的计量记录 |
+| 正在自动恢复 | 等待核实结果，期间仍可暂停或删除该规则 |
 
-面板会定期续租。普通转发的单次租约最长 30 秒，转发链最长 120 秒。面板长时间离线或计量异常持续阻止续租时，租约到期会停止相应转发。重建节点时请保留原节点身份、`nft-state.json` 及其备份和日志文件。使用默认安装脚本时，这些文件位于 `/etc/gost/`。
+面板会定期续租。普通转发使用 V2 时单次租约最长 90 秒，旧协议最长 30 秒，转发链最长 120 秒。授权到期时间和计量状态可能进一步缩短租约。面板长时间离线或计量异常持续阻止续租时，租约到期会停止相应转发。重建节点时请保留原节点身份、`nft-state.json` 及其备份和日志文件。使用默认安装脚本时，这些文件位于 `/etc/gost/`。
 
 如需迁回，可编辑规则选择 GOST。管理员关闭节点的「允许 nftables 转发」前，面板会列出受影响的普通规则和转发链数量。确认保存后，受影响的转发链会**整条迁回 GOST**，请预留维护时间。
 
@@ -181,10 +187,10 @@ bash build_node.sh amd64 && bash build_node.sh arm64
 
 ## 离线部署
 
-从 [v1.2.4 Release](https://github.com/Toto0912/flux-chain/releases/tag/v1.2.4) 下载 `fluxchain-offline-amd64-v1.2.4.tar.gz` 和 `SHA256SUMS`，上传至服务器当前目录。预装 Docker 和 Compose 后执行以下命令。
+从 [v1.2.5 Release](https://github.com/Toto0912/flux-chain/releases/tag/v1.2.5) 下载 `fluxchain-offline-amd64-v1.2.5.tar.gz` 和 `SHA256SUMS`，上传至服务器当前目录。预装 Docker 和 Compose 后执行以下命令。
 
 ```bash
-awk '$2 == "fluxchain-offline-amd64-v1.2.4.tar.gz"' SHA256SUMS | sha256sum -c - && tar -xzf fluxchain-offline-amd64-v1.2.4.tar.gz && sudo env PANEL_IMAGE_MODE=load bash panel_install.sh install
+awk '$2 == "fluxchain-offline-amd64-v1.2.5.tar.gz"' SHA256SUMS | sha256sum -c - && tar -xzf fluxchain-offline-amd64-v1.2.5.tar.gz && sudo env PANEL_IMAGE_MODE=load bash panel_install.sh install
 ```
 
 离线包包含面板、MySQL 镜像及部署资源，不包含 Docker/Compose。已有部署请保留 `.env`，将 `install` 改为 `update`。

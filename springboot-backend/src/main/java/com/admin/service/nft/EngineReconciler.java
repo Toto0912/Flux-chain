@@ -57,6 +57,14 @@ public class EngineReconciler {
                 .set("phase",EngineDeploymentService.PHASE_APPLY_UNCONFIRMED).set("retry_at",now));
         // A panel shutdown can occur between persisting a phase and sending the next command.
         // Claim only stale, unchanged rows. Normal publication updates updated_at on every phase.
+        // Claim stale PLANNED/PREPARED ops after crash: 30s for single-node auto_recover, 180s for multi-node rollouts.
+        operationMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<EngineOperation>()
+                .eq("operation_kind", "auto_recover")
+                .eq("phase", EngineDeploymentService.PHASE_PLANNED)
+                .lt("updated_at", now - 30_000L).le("claim_until", now)
+                .set("phase", EngineDeploymentService.PHASE_APPLY_UNCONFIRMED)
+                .set("failure_category", EngineDeploymentService.CAT_UNCONFIRMED)
+                .set("retry_at", now).set("updated_at", now));
         operationMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<EngineOperation>()
                 .in("phase", EngineDeploymentService.PHASE_PLANNED, EngineDeploymentService.PHASE_PREPARED,
                         EngineDeploymentService.PHASE_DOWNSTREAM_READY, EngineDeploymentService.PHASE_ENTRY_COMMITTED)

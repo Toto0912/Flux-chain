@@ -28,11 +28,24 @@ type MeterBaseline struct {
 	AckedSeq     int64  `json:"ackedSeq"`
 }
 
+// PauseReason constants classify why a persisted item is paused/fenced.
+const (
+	PauseReasonLeaseExpired      = "LEASE_EXPIRED"
+	PauseReasonRestartUnverified = "RESTART_UNVERIFIED"
+	PauseReasonClockAnomaly      = "CLOCK_ANOMALY"
+	PauseReasonExplicitFence     = "EXPLICIT_FENCE"
+	PauseReasonAdminPaused       = "ADMIN_PAUSED"
+	PauseReasonPrepared          = "PREPARED"
+	PauseReasonProtocolFenced    = "PROTOCOL_FENCED"
+)
+
 // PersistedItem wraps a PlanItem with its assigned token and lease expiration timestamp.
 type PersistedItem struct {
 	ProtocolFenced    bool           `json:"protocolFenced,omitempty"`
 	Finalized         bool           `json:"finalized,omitempty"`
 	PriorDestinations []EndpointAddr `json:"priorDestinations,omitempty"`
+	PauseReason       string         `json:"pauseReason,omitempty"`
+	LeaseVersion      int            `json:"leaseVersion,omitempty"`
 	Item              PlanItem       `json:"item"`
 	Token             uint16         `json:"token"`
 	State             string         `json:"state"` // "prepared" | "active" | "paused" | "draining"

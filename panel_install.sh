@@ -8,7 +8,7 @@ export LC_ALL=C
 
 
 # 安装和更新仅使用 Toto0912/flux-chain 的匹配版本资源。
-RELEASE_VERSION="1.2.4"
+RELEASE_VERSION="1.2.5"
 RELEASE_URL="https://github.com/Toto0912/flux-chain/releases/download/v$RELEASE_VERSION"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -243,7 +243,7 @@ check_docker() {
 # 显示菜单
 show_menu() {
   echo "==============================================="
-  echo "          FluxChain v1.2.4 面板管理脚本"
+  echo "          FluxChain v1.2.5 面板管理脚本"
   echo "==============================================="
   echo "请选择操作："
   echo "1. 安装面板"

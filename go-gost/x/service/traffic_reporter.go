@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -174,6 +175,13 @@ func SendUsageV2Batch(ctx context.Context, batch nftforward.UsageBatch) error {
 	if resp.StatusCode == http.StatusConflict && resp.Header.Get("X-FluxChain-Accounting") == "rolled-back" {
 		return errors.New("panel rolled back usage-v2 transaction")
 	}
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("usage-v2 rejected: http=%d summary=%s", resp.StatusCode, sanitizeUsageError(bodyBytes))
+	}
+	if readErr != nil {
+		return fmt.Errorf("usage-v2 read ack failed: %w", readErr)
+	}
 	var ack struct {
 		InstanceID string
 		ResourceID string
@@ -184,12 +192,58 @@ func SendUsageV2Batch(ctx context.Context, batch nftforward.UsageBatch) error {
 		RawU       string
 		Digest     string
 	}
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&ack) != nil ||
+	if json.Unmarshal(bodyBytes, &ack) != nil ||
 		ack.ResourceID != batch.ResourceID || ack.BindingID != batch.BindingID || ack.InstanceID != batch.InstanceID ||
 		ack.MeterEpoch != batch.MeterEpoch || ack.AckSeq != batch.Seq || ack.RawD != batch.RawD || ack.RawU != batch.RawU || ack.Digest != batch.Digest {
-		return errors.New("usage-v2 unconfirmed: invalid acknowledgement")
+		return errors.New("usage-v2 unconfirmed: invalid acknowledgement (http=200)")
 	}
 	return nil
+}
+
+// sanitizeUsageError reduces an HTTP error body to a bounded, safe diagnostic token
+// without leaking raw HTML or sensitive response content into node logs.
+func sanitizeUsageError(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return "empty"
+	}
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<head") {
+		return "html_response"
+	}
+	for _, known := range []string{
+		"unauthorized",
+		"COUNTER_GAP",
+		"invalid usage-v2",
+		"invalid usage identity",
+		"unknown or closed usage binding",
+		"usage resource, epoch or owner mismatch",
+		"usage sequence gap",
+		"stale or conflicting usage sequence",
+		"usage binding conflict",
+		"usage charge overflow",
+		"usage ledger unavailable",
+		"rolled-back",
+		"BadSqlGrammar",
+	} {
+		if strings.Contains(s, known) {
+			return known
+		}
+	}
+	var b strings.Builder
+	b.Grow(48)
+	for i := 0; i < len(s) && b.Len() < 48; i++ {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			ch == '_' || ch == '-' || ch == ':' || ch == '.' || ch == ' ' {
+			b.WriteByte(ch)
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "non_ascii_body"
+	}
+	return out
 }
 
 // sendConfigReport 发送配置报告到HTTP接口

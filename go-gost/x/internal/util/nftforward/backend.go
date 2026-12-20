@@ -1,6 +1,24 @@
 package nftforward
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+// LeaseGrant carries a monotonic kernel lease deadline and upper bound all the way
+// down to the netlink flush loop so TTL is recomputed immediately before commit.
+type LeaseGrant struct {
+	MonoDeadline time.Time
+	Seconds      int
+	MaxSec       int
+}
+
+// DeadlineBackend is an optional Backend extension that recomputes kernel lease
+// timeouts against monotonic deadlines right before each netlink batch flush.
+type DeadlineBackend interface {
+	ApplyDeadlines(ctx context.Context, instanceID string, active []AppliedItem, fencedTokens []uint16, grants map[uint16]LeaseGrant) (map[uint16]int, error)
+	RenewLeaseDeadlines(ctx context.Context, instanceID string, grants map[uint16]LeaseGrant) (map[uint16]int, error)
+}
 
 // CounterReading holds kernel-reported cumulative packet and byte counts for one token.
 type CounterReading struct {

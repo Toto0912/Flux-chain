@@ -169,6 +169,7 @@ func (c *Coordinator) failProtocol(f int) {
 			p.ProtocolFenced = true
 			p.Item.Paused = true
 			p.State = "paused"
+			p.PauseReason = PauseReasonProtocolFenced
 			c.state.Items[id] = p
 		}
 	}

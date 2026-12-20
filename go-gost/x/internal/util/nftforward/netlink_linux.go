@@ -21,14 +21,24 @@ var tableFamilies = [...]struct {
 // LinuxNetlinkBackend implements kernel-level nftables table/chain/set/counter management
 // via Go Netlink (github.com/google/nftables + mdlayher/netlink) without shelling out to the nft CLI.
 type LinuxNetlinkBackend struct {
-	mu           sync.Mutex
-	budget       BatchBudget
-	lastStats    ApplyStats
-	protocolMask int
+	mu               sync.Mutex
+	budget           BatchBudget
+	lastStats        ApplyStats
+	protocolMask     int
+	commitSlack      time.Duration
+	beforeLeaseFlush func()
+	afterLeaseFlush  func()
 }
 
 func NewLinuxNetlinkBackend() (*LinuxNetlinkBackend, error) {
-	return &LinuxNetlinkBackend{budget: DefaultBatchBudget}, nil
+	return &LinuxNetlinkBackend{budget: DefaultBatchBudget, commitSlack: defaultCommitSlack}, nil
+}
+
+func (b *LinuxNetlinkBackend) effectiveCommitSlack() time.Duration {
+	if b.commitSlack > 0 {
+		return b.commitSlack
+	}
+	return defaultCommitSlack
 }
 
 func (b *LinuxNetlinkBackend) LastApplyStats() ApplyStats {
@@ -51,17 +61,39 @@ func (b *LinuxNetlinkBackend) Apply(
 	fencedTokens []uint16,
 	leaseRemaining map[uint16]int,
 ) error {
+	_, err := b.applyInternal(ctx, instanceID, active, fencedTokens, leaseRemaining, nil)
+	return err
+}
+
+func (b *LinuxNetlinkBackend) ApplyDeadlines(
+	ctx context.Context,
+	instanceID string,
+	active []AppliedItem,
+	fencedTokens []uint16,
+	grants map[uint16]LeaseGrant,
+) (map[uint16]int, error) {
+	return b.applyInternal(ctx, instanceID, active, fencedTokens, nil, grants)
+}
+
+func (b *LinuxNetlinkBackend) applyInternal(
+	ctx context.Context,
+	instanceID string,
+	active []AppliedItem,
+	fencedTokens []uint16,
+	leaseRemaining map[uint16]int,
+	leaseGrants map[uint16]LeaseGrant,
+) (map[uint16]int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	conn, err := newConnWithBuf(0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer conn.CloseLasting()
 	nl, err := rawNetlinkConn(0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer nl.Close()
 
@@ -72,17 +104,24 @@ func (b *LinuxNetlinkBackend) Apply(
 		tcp, cleanup bool
 	}
 	var plans []familyPlan
+	appliedLeases := make(map[uint16]int)
 	for _, fam := range tableFamilies {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		live, err := readFamilyState(conn, nl, instanceID, fam.id, fam.nft)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		compiled, err := compileFamily(instanceID, fam.id, active, fencedTokens, leaseRemaining, live.TokensPresent)
+		compiled, err := compileFamilyWithGrants(instanceID, fam.id, active, fencedTokens, leaseRemaining, leaseGrants, live.TokensPresent)
 		if err != nil {
-			return err
+			return nil, err
+		}
+		// Seed with unchanged live leases that were not replaced in diff.
+		for tok, sec := range live.Leases {
+			if _, wanted := compiled.Leases[tok]; wanted {
+				appliedLeases[tok] = sec
+			}
 		}
 		if !compiled.Empty || live.Table != nil {
 			hasTCP := false
@@ -100,7 +139,7 @@ func (b *LinuxNetlinkBackend) Apply(
 	for _, p := range plans {
 		if !p.cleanup && len(p.diff.OwnedAdd) > 0 {
 			if err := checkReservedWrites(conn, instanceID, false); err != nil {
-				return fmt.Errorf("cannot verify reserved conntrack marks: %w", err)
+				return nil, fmt.Errorf("cannot verify reserved conntrack marks: %w", err)
 			}
 			break
 		}
@@ -119,7 +158,10 @@ func (b *LinuxNetlinkBackend) Apply(
 			}
 			return nil
 		}
-		st, err := applyFamilyDiff(conn, nl, p.live, p.diff, b.budget, guard)
+		st, written, err := applyFamilyDiffWithOptions(conn, nl, p.live, p.diff, b.budget, b.effectiveCommitSlack(), b.beforeLeaseFlush, b.afterLeaseFlush, guard)
+		for tok, sec := range written {
+			appliedLeases[tok] = sec
+		}
 		// Withdraw the last ingress mapping before removing its guard.
 		if err == nil && p.cleanup && p.live.ProtocolPresent {
 			err = syncProtocol(ctx, conn, nl, []*nftables.Table{p.live.Table}, 0, true)
@@ -129,12 +171,12 @@ func (b *LinuxNetlinkBackend) Apply(
 		b.lastStats.NoOp = b.lastStats.NoOp && st.NoOp
 		if err != nil {
 			if b.lastStats.Batches > 0 {
-				return fmt.Errorf("%s: partial apply: %w", ErrCodeApplyUnconfirmed, err)
+				return appliedLeases, fmt.Errorf("%s: partial apply: %w", ErrCodeApplyUnconfirmed, err)
 			}
-			return err
+			return appliedLeases, err
 		}
 	}
-	return nil
+	return appliedLeases, nil
 }
 
 func snapshotHasTCP(s InspectSnapshot, family int) bool {
@@ -293,28 +335,50 @@ func (b *LinuxNetlinkBackend) RenewLease(ctx context.Context, instanceID string,
 	if len(tokens) == 0 {
 		return nil
 	}
-	return b.updateTokenSets(ctx, instanceID, func(r *batchRunner, live *LiveFamilyState) error {
+	grants := make(map[uint16]LeaseGrant, len(tokens))
+	for tok, sec := range tokens {
+		grants[tok] = LeaseGrant{Seconds: sec, MaxSec: sec}
+	}
+	_, err := b.RenewLeaseDeadlines(ctx, instanceID, grants)
+	return err
+}
+
+func (b *LinuxNetlinkBackend) RenewLeaseDeadlines(ctx context.Context, instanceID string, grants map[uint16]LeaseGrant) (map[uint16]int, error) {
+	applied := make(map[uint16]int, len(grants))
+	if len(grants) == 0 {
+		return applied, nil
+	}
+	err := b.updateTokenSets(ctx, instanceID, func(r *batchRunner, live *LiveFamilyState) error {
 		leaseSet := live.Sets[setLease]
+		dropSet := live.Sets[setDrop]
 		if leaseSet == nil {
 			return nil
 		}
+		r.commitSlack = b.effectiveCommitSlack()
+		r.beforeLeaseFlush = b.beforeLeaseFlush
+		r.afterLeaseFlush = b.afterLeaseFlush
 		var delElems []nftables.SetElement
-		var addElems []nftables.SetElement
-		for tok, sec := range tokens {
-			if !live.BaseChainsOK || !live.TokensPresent[tok] || !live.Owned[tok] || sec <= 0 || live.Drops[tok] {
+		var addGrants []LeaseElemKV
+		for tok, g := range grants {
+			if !live.BaseChainsOK || !live.TokensPresent[tok] || !live.Owned[tok] || live.Drops[tok] {
+				continue
+			}
+			if g.MonoDeadline.IsZero() && g.Seconds <= 0 {
 				continue
 			}
 			k := encodeMarkBytes(tok)
 			if _, exists := live.Leases[tok]; exists {
 				delElems = append(delElems, nftables.SetElement{Key: k})
 			}
-			addElems = append(addElems, nftables.SetElement{
-				Key:     k,
-				Timeout: time.Duration(sec) * time.Second,
-			})
+			addGrants = append(addGrants, LeaseElemKV{Token: tok, Seconds: g.Seconds, Grant: g})
 		}
-		return r.updateLeases(leaseSet, delElems, addElems)
+		err := r.updateLeaseGrants(leaseSet, dropSet, delElems, addGrants)
+		for tok, sec := range r.appliedLeases {
+			applied[tok] = sec
+		}
+		return err
 	})
+	return applied, err
 }
 
 func (b *LinuxNetlinkBackend) FenceTokens(ctx context.Context, instanceID string, tokens []uint16, unfence []uint16) error {

@@ -30,7 +30,11 @@ func TestExitSharesOnlyMatchingSingleProtocolProbe(t *testing.T) {
 			check.UDPMode = "echo_fixed"
 		}
 		a, b := pair()
-		groups := healthGroups(map[string]PersistedItem{"a": {State: "active", LeaseUntil: 2, Item: a}, "b": {State: "active", LeaseUntil: 2, Item: b}}, 1)
+		coord := &Coordinator{state: LocalState{Items: map[string]PersistedItem{
+			"tcp": {State: "active", LeaseUntil: 2, Item: a},
+			"udp": {State: "active", LeaseUntil: 2, Item: b},
+		}}}
+		groups := coord.healthGroupsLocked(1, time.Now())
 		if len(groups) != 1 || healthProtocol(a) != proto || healthProtocol(b) != proto {
 			t.Fatalf("exit pair did not share %s probe", proto)
 		}

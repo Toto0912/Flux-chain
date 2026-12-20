@@ -70,7 +70,8 @@ type LiveFamilyState struct {
 	Masq               map[uint16]bool
 	PeerEnforced       map[uint16]bool
 	PeerAllow          map[string]bool
-	Leases             map[uint16]int // remaining seconds
+	Leases             map[uint16]int           // remaining seconds (rounded down)
+	LeaseExpires       map[uint16]time.Duration // exact kernel remaining expiry duration
 	Drops              map[uint16]bool
 	Acct               map[string]string // binary key -> counter name
 }
@@ -104,6 +105,7 @@ func newLiveFamilyState(tableName string, family int, nftFam nftables.TableFamil
 		PeerEnforced:    make(map[uint16]bool),
 		PeerAllow:       make(map[string]bool),
 		Leases:          make(map[uint16]int),
+		LeaseExpires:    make(map[uint16]time.Duration),
 		Drops:           make(map[uint16]bool),
 		Acct:            make(map[string]string),
 	}
@@ -276,11 +278,16 @@ func readFamilyState(conn *nftables.Conn, nl *netlink.Conn, instanceID string, f
 		for _, el := range elems {
 			if len(el.Key) == 4 {
 				if tok := DecodeMarkValue(binaryutil.NativeEndian.Uint32(el.Key)); tok > 0 {
-					sec := int(el.Expires / time.Second)
-					if sec <= 0 && el.Expires > 0 {
+					exp := el.Expires
+					if exp == 0 && el.Timeout > 0 {
+						exp = el.Timeout
+					}
+					sec := int(exp / time.Second)
+					if sec <= 0 && exp > 0 {
 						sec = 1
 					}
 					live.Leases[tok] = sec
+					live.LeaseExpires[tok] = exp
 				}
 			}
 		}

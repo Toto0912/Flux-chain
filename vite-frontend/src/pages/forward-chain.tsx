@@ -207,7 +207,7 @@ type ChainCardProps = {
   onProbe: () => void;
   onToggle: () => void;
   onDelete: () => void;
-  onOpenEngineOp?: () => void;
+  onOpenEngineOp: () => void;
 };
 
 function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTargets, onTopology, onEdit, onProbe, onToggle, onDelete, onOpenEngineOp }: ChainCardProps) {
@@ -331,9 +331,7 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
           </dl>
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="flat" color="primary" className="self-start" onPress={onTopology}>延迟拓扑</Button>
-            {chain.engineOperationId && onOpenEngineOp && (
-              <Button size="sm" variant="flat" color="secondary" onPress={onOpenEngineOp}>引擎进度</Button>
-            )}
+            <Button size="sm" variant="flat" color="secondary" onPress={onOpenEngineOp}>引擎进度</Button>
           </div>
           {selected?.probeWarning && <p role="status" className="text-xs text-warning">{selected.probeWarning}</p>}
           <details className="min-w-0 border-t border-divider pt-2">
@@ -423,7 +421,8 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
   const [topologyId, showTopology] = useState<number | null>(null);
   const topologyChain = chains.find(c => c.id === topologyId);
   const [targetModal, setTargetModal] = useState<{ title: string; targets: string[] } | null>(null);
-  const [engineOpModalId, setEngineOpModalId] = useState<string | null>(null);
+  const [engineChainId, setEngineChainId] = useState<number | null>(null);
+  const engineChain = chains.find(c => c.id === engineChainId);
   const preflight = useMemo(() => {
     const lines = parseTargetLines(form.remoteAddr);
     if (!open || form.protocol !== "udp" || form.chainEngine !== "nftables" || !form.inNodeId ||
@@ -647,7 +646,7 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
           onShowTargets={(title, targets) => setTargetModal({ title, targets })}
           onTopology={() => showTopology(chain.id)} onEdit={() => edit(chain)} onProbe={() => void probe(chain)} onToggle={() => void toggle(chain)}
           onDelete={() => void remove(chain)}
-          onOpenEngineOp={chain.engineOperationId ? () => setEngineOpModalId(chain.engineOperationId!) : undefined} />)}
+          onOpenEngineOp={() => setEngineChainId(chain.id)} />)}
       </div>
     </SortableContext>
   );
@@ -886,16 +885,12 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
     <Layout>{content}</Layout>
     {topologyChain && <ChainTopology key={topologyChain.id} chain={topologyChain} leaseAlert={leaseWarning(topologyChain.nftLeaseIssue)?.label} close={() => showTopology(null)} />}
     <EngineOperationModal
-      operationId={engineOpModalId}
-      desiredEngine={
-        chains.find(c => c.engineOperationId === engineOpModalId)?.chainEngine ||
-        chains.find(c => c.engineOperationId === engineOpModalId)?.effectiveEngine
-      }
-      effectiveEngine={
-        chains.find(c => c.engineOperationId === engineOpModalId)?.effectiveEngine
-      }
+      isOpen={!!engineChain}
+      operationId={engineChain?.engineOperationId}
+      desiredEngine={engineChain?.chainEngine || engineChain?.effectiveEngine}
+      effectiveEngine={engineChain?.effectiveEngine}
       nodeNames={Object.fromEntries(nodes.map(n => [n.id, n.name]))}
-      onClose={() => setEngineOpModalId(null)}
+      onClose={() => setEngineChainId(null)}
       onCompleted={() => void reload()}
     />
   </>;

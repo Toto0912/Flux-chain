@@ -15,6 +15,7 @@ import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
 import javax.annotation.Resource;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -378,6 +379,9 @@ public class WebSocketServer extends TextWebSocketHandler {
         if (removed && nftCapabilityRegistry != null) {
             nftCapabilityRegistry.clearNode(id, session.getId());
         }
+        if (nodeClockSync != null) {
+            nodeClockSync.clearSession(session.getId());
+        }
     }
 
     private void broadcast(Long id, String kind, Object data, WebSocketSession source) {
@@ -502,6 +506,10 @@ public class WebSocketServer extends TextWebSocketHandler {
         return supportsProbe(nodeId, "nftPlanV2");
     }
 
+    public static boolean supportsNftLeaseV2(Long nodeId) {
+        return supportsProbe(nodeId, "nftLeaseV2");
+    }
+
     public static boolean supportsNftProbeV1(Long nodeId) {
         return supportsProbe(nodeId, "nftProbeV1");
     }
@@ -527,6 +535,49 @@ public class WebSocketServer extends TextWebSocketHandler {
 
     private static com.admin.service.nft.NodeNftCapabilityRegistry nftCapabilityRegistry;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setNodeClockSync(com.admin.service.nft.NodeClockSync clockSync) {
+        WebSocketServer.nodeClockSync = clockSync;
+    }
+
+    private static com.admin.service.nft.NodeClockSync nodeClockSync;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setLeaseRecoveryService(com.admin.service.nft.EngineLeaseRecoveryService recoveryService) {
+        WebSocketServer.leaseRecoveryService = recoveryService;
+    }
+
+    private static com.admin.service.nft.EngineLeaseRecoveryService leaseRecoveryService;
+
+    public static GostDto sendClockSync(long nodeId, String expectedWsSession, String nftSessionId, String syncId) {
+        WebSocketSession session = nodeSessions.get(nodeId);
+        if (session == null || !session.isOpen()
+                || (expectedWsSession != null && !expectedWsSession.equals(session.getId()))
+                || !java.util.Objects.equals(nftSessionId, activeNftSessionId(nodeId))) {
+            GostDto stale = new GostDto();
+            stale.setMsg("节点连接已更换或离线");
+            stale.setTransportStatus("PRE_SEND_SESSION_MISMATCH");
+            return stale;
+        }
+        if (!Boolean.TRUE.equals(session.getAttributes().get("nftLeaseV2"))) {
+            GostDto unsupported = new GostDto();
+            unsupported.setMsg("节点不支持 V2 时钟同步");
+            unsupported.setTransportStatus("PRE_SEND_UNSUPPORTED");
+            return unsupported;
+        }
+        JSONObject payload = JSONObject.of(
+                "schema", 2,
+                "kind", "ClockSync",
+                "nodeId", nodeId,
+                "sessionId", nftSessionId,
+                "syncId", syncId
+        );
+        Long activeBudget = cleanupDeadline.get();
+        long clockBudget = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        long deadline = activeBudget == null ? clockBudget : Math.min(activeBudget, clockBudget);
+        return send(nodeId, session, payload, "NftClockSync", deadline);
+    }
+
     private void receiveNftCapability(Long nodeId, WebSocketSession session, JSONObject nftCap) {
         if (nftCapabilityRegistry == null || nodeId == null || session == null || nodeSessions.get(nodeId) != session
                 || !java.util.Objects.equals(nftCap.getLong("nodeId"), nodeId)
@@ -534,6 +585,25 @@ public class WebSocketServer extends TextWebSocketHandler {
             return;
         }
         var snap = recordCapability(nodeId, session.getId(), nftCap, nodeService, nftCapabilityRegistry, false);
+        if (snap != null && nodeClockSync != null && Boolean.TRUE.equals(session.getAttributes().get("nftLeaseV2"))
+                && snap.getInstanceId() != null && !snap.getInstanceId().isBlank()) {
+            String instance = snap.getInstanceId();
+            String nftSid = activeNftSessionId(nodeId);
+            Map<String, Object> attrs = session.getAttributes();
+            if (!instance.equals(attrs.get("clockSyncWarm"))
+                    && !instance.equals(attrs.put("clockSyncWarm", instance))) {
+                // Do not synchronously wait for a write from its own executor.
+                Thread.ofVirtual().name("nft-clock-warm-" + nodeId).start(() -> {
+                    try {
+                        if (nodeSessions.get(nodeId) == session && session.isOpen()
+                                && nodeClockSync.sync(nodeId, session.getId(), nftSid, instance) != null) return;
+                    } catch (RuntimeException failed) {
+                        log.debug("Clock warm-up deferred for node {}", nodeId, failed);
+                    }
+                    attrs.remove("clockSyncWarm", instance);
+                });
+            }
+        }
         if (snap != null && !snap.isActiveVerified() && supportsProbe(nodeId, "nftCapV1")
                 && session.getAttributes().putIfAbsent("autoVerify", true) == null) {
             try {
@@ -596,7 +666,21 @@ public class WebSocketServer extends TextWebSocketHandler {
                         + state + "',nft_admin_state)");
             }
             nodes.update(update);
-            return nodeSessions.get(id) == session ? snap : null;
+            boolean stillCurrent = nodeSessions.get(id) == session;
+            if (stillCurrent && snap.isActiveVerified() && leaseRecoveryService != null
+                    && Boolean.TRUE.equals(session.getAttributes().get("nftLeaseV2"))) {
+                try {
+                    capabilityChecks.execute(() -> {
+                        try {
+                            leaseRecoveryService.onNodeReady(id);
+                        } catch (RuntimeException ex) {
+                            log.warn("Failed to enqueue auto-recovery after node {} capability ready", id, ex);
+                        }
+                    });
+                } catch (RejectedExecutionException ignored) {
+                }
+            }
+            return stillCurrent ? snap : null;
         }
     }
 
@@ -640,6 +724,47 @@ public class WebSocketServer extends TextWebSocketHandler {
             Thread.ofPlatform().daemon().name("segment-ws-write-",0).factory());
     static { segmentWriters.allowCoreThreadTimeOut(true); }
 
+    // Clock handshakes must not queue behind renewal writers or consume fence capacity.
+    private static final ThreadPoolExecutor leaseWriters = new ThreadPoolExecutor(
+            4, 8, 30, TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(64),
+            Thread.ofPlatform().daemon().name("lease-ws-write-", 0).factory());
+    static { leaseWriters.allowCoreThreadTimeOut(true); }
+
+    private static final ThreadPoolExecutor clockWriters = new ThreadPoolExecutor(
+            4, 4, 30, TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(64),
+            Thread.ofPlatform().daemon().name("clock-ws-write-", 0).factory());
+    static { clockWriters.allowCoreThreadTimeOut(true); }
+
+    // Dedicated priority pool for revocation/fence commands so active撤权 can never
+    // be starved behind lease renewals or probe traffic.
+    private static final ThreadPoolExecutor fenceWriters = new ThreadPoolExecutor(
+            4, 8, 30, TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(64),
+            Thread.ofPlatform().daemon().name("fence-ws-write-", 0).factory());
+    static { fenceWriters.allowCoreThreadTimeOut(true); }
+
+    private static final java.util.concurrent.atomic.AtomicLong leaseQueueRejects = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong fenceQueueRejects = new java.util.concurrent.atomic.AtomicLong();
+
+    public static long leaseWriterRejectCount() {
+        return leaseQueueRejects.get();
+    }
+
+    public static long fenceWriterRejectCount() {
+        return fenceQueueRejects.get();
+    }
+
+    private static ThreadPoolExecutor selectBoundedPool(String type) {
+        if ("NftFenceService".equals(type) || "PauseService".equals(type) || "DeleteService".equals(type)) {
+            return fenceWriters;
+        }
+        if ("NftClockSync".equals(type)) return clockWriters;
+        if ("NftRenewLease".equals(type)) return leaseWriters;
+        boolean probe = type.endsWith("ChainSegmentV1") || "TcpPing".equals(type)
+                || "NftProbeTcpSegment".equals(type) || "NftProbeTcpChain".equals(type)
+                || "UdpStunProbe".equals(type) || "QuicUdpProbe".equals(type);
+        return probe ? segmentWriters : boundedWriters;
+    }
+
     private static GostDto limiterError(String message) {
         GostDto result = new GostDto();
         result.setCode(422);
@@ -671,9 +796,17 @@ public class WebSocketServer extends TextWebSocketHandler {
         return withBudget(System.nanoTime() + TimeUnit.SECONDS.toNanos(3), cleanup);
     }
     public static boolean withBudget(long deadline, java.util.function.BooleanSupplier cleanup) {
-        cleanupDeadline.set(deadline);
-        try { return cleanup.getAsBoolean(); }
-        finally { cleanupDeadline.remove(); }
+        return withRpcBudget(deadline, cleanup::getAsBoolean);
+    }
+
+    public static <T> T withRpcBudget(long deadline, java.util.function.Supplier<T> action) {
+        Long outer = cleanupDeadline.get();
+        cleanupDeadline.set(outer == null ? deadline : Math.min(outer, deadline));
+        try { return action.get(); }
+        finally {
+            if (outer == null) cleanupDeadline.remove();
+            else cleanupDeadline.set(outer);
+        }
     }
 
     public static GostDto send_msg(Long node_id, Object msg, String type) {
@@ -781,19 +914,31 @@ public class WebSocketServer extends TextWebSocketHandler {
                     return busy;
                 }
                 try {
-                    boolean probe = type.endsWith("ChainSegmentV1") || "TcpPing".equals(type)
-                            || "NftProbeTcpSegment".equals(type) || "NftProbeTcpChain".equals(type)
-                            || "UdpStunProbe".equals(type) || "QuicUdpProbe".equals(type);
+                    ThreadPoolExecutor pool = selectBoundedPool(type);
+                    long queuedAtNs = System.nanoTime();
                     // Once accepted the task may start even if the caller is interrupted.
                     sendAttempted.set(true);
-                    (probe ? segmentWriters : boundedWriters).execute(() -> {
+                    pool.execute(() -> {
+                        long startedWriteNs = System.nanoTime();
                         try {
                             sendToUser(nodeSession, message, nodeSecret, until);
+                            long doneWriteNs = System.nanoTime();
+                            long queueWaitMs = TimeUnit.NANOSECONDS.toMillis(startedWriteNs - queuedAtNs);
+                            long writeMs = TimeUnit.NANOSECONDS.toMillis(doneWriteNs - startedWriteNs);
+                            if ((pool == leaseWriters || pool == clockWriters || pool == fenceWriters) && (queueWaitMs > 500L || writeMs > 500L)) {
+                                log.warn("节点 {} {} 发送延迟偏高: queueWaitMs={} writeMs={} active={}",
+                                        node_id, type, queueWaitMs, writeMs, pool.getActiveCount());
+                            }
                         } catch (Exception failure) {
                             future.completeExceptionally(failure);
                         }
                     });
                 } catch (RejectedExecutionException busy) {
+                    if ("NftRenewLease".equals(type) || "NftClockSync".equals(type)) {
+                        leaseQueueRejects.incrementAndGet();
+                    } else if ("NftFenceService".equals(type) || "PauseService".equals(type) || "DeleteService".equals(type)) {
+                        fenceQueueRejects.incrementAndGet();
+                    }
                     GostDto rejected = new GostDto();
                     rejected.setMsg("发送队列繁忙");
                     rejected.setTransportStatus("PRE_SEND_BUSY");

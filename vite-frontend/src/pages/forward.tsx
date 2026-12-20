@@ -183,6 +183,10 @@ const SortableForwardCard = ({ forward, render }: { forward: Forward, render: (f
   );
 };
 
+const isAutoRecovering = (rule: Forward) =>
+  rule.status === -3 && rule.operationType === 'deploy' && rule.effectiveEngine === 'nftables' &&
+  rule.nftLeaseIssue === 'RECOVERING';
+
 export default function ForwardPage() {
   const [loading, setLoading] = useState(true);
   const [cleanupRows,setCleanupRows] = useState<{id:number; retirableNodes:number[]}[] | null>(null);
@@ -225,7 +229,8 @@ export default function ForwardPage() {
   
   // 模态框状态
   const [modalOpen, setModalOpen] = useState(false);
-  const [engineOpModalId, setEngineOpModalId] = useState<string | null>(null);
+  const [engineForwardId, setEngineForwardId] = useState<number | null>(null);
+  const engineForward = forwards.find(f => f.id === engineForwardId);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [addressModalOpen, setAddressModalOpen] = useState(false);
   const [diagnosisModalOpen, setDiagnosisModalOpen] = useState(false);
@@ -741,20 +746,22 @@ export default function ForwardPage() {
   const [toggling, setToggling] = useState<Set<number>>(new Set());
   const handleServiceToggle = async (forward: Forward) => {
     if (toggling.has(forward.id)) return;
-    if (forward.status !== 1 && forward.status !== 0) {
+    const recovering = isAutoRecovering(forward);
+    if (!recovering && forward.status !== 1 && forward.status !== 0) {
       toast.error('转发状态异常，无法操作');
       return;
     }
 
-    const targetState = !forward.serviceRunning;
+    const targetState = !recovering && !forward.serviceRunning;
     
     setToggling(prev => new Set(prev).add(forward.id));
     try {
       const res = targetState ? await resumeForwardService(forward.id) : await pauseForwardService(forward.id);
       if (res.code === 0) {
-        toast.success(targetState ? '服务已启动' : '服务已暂停');
+        toast.success(recovering ? '已受理暂停，正在同步节点' : targetState ? '服务已启动' : '服务已暂停');
+        const status = recovering ? -2 : targetState ? 1 : 0;
         setForwards(prev => prev.map(f => f.id === forward.id
-          ? { ...f, serviceRunning: targetState, status: targetState ? 1 : 0, nftLeaseIssue: undefined } : f));
+          ? { ...f, serviceRunning: targetState, status, nftLeaseIssue: undefined } : f));
       } else if (res.code === 202) {
         toast(res.msg || '等待节点确认');
       } else {
@@ -1297,8 +1304,9 @@ export default function ForwardPage() {
 
   // 渲染转发卡片
   const renderForwardCard = (forward: Forward, listeners?: any) => {
-    const warning = forward.serviceRunning && leaseWarning(forward.nftLeaseIssue);
-    const statusDisplay = warning ? { color: "danger", text: warning.label } : getStatusDisplay(forward.status);
+    const recovering = isAutoRecovering(forward) && !pendingDeletes.includes(forward.id);
+    const warning = (forward.serviceRunning || recovering) && leaseWarning(forward.nftLeaseIssue);
+    const statusDisplay = warning ? { color: recovering ? "warning" : "danger", text: warning.label } : getStatusDisplay(forward.status);
     if (forward.status === -3 && pendingDeletes.includes(forward.id)) statusDisplay.text = "删除待确认";
     const strategyDisplay = getStrategyDisplay(forward.strategy);
     const healthEnabled = forward.targetHealth?.enabled;
@@ -1329,12 +1337,19 @@ export default function ForwardPage() {
                   </svg>
                 </div>
               )}
-              <Switch
-                size="sm"
-                isSelected={forward.serviceRunning}
-                onValueChange={() => handleServiceToggle(forward)}
-                isDisabled={toggling.has(forward.id) || (forward.status !== 1 && forward.status !== 0)}
-              />
+              {recovering ? (
+                <Button size="sm" variant="flat" color="warning" className="min-w-0"
+                  isDisabled={toggling.has(forward.id)} onPress={() => handleServiceToggle(forward)}>
+                  暂停
+                </Button>
+              ) : (
+                <Switch
+                  size="sm"
+                  isSelected={forward.serviceRunning}
+                  onValueChange={() => handleServiceToggle(forward)}
+                  isDisabled={toggling.has(forward.id) || (forward.status !== 1 && forward.status !== 0)}
+                />
+              )}
               <Chip 
                 title={warning ? warning.hint : forward.pendingReason ?? statusDisplay.text}
                 color={statusDisplay.color as any} 
@@ -1349,13 +1364,13 @@ export default function ForwardPage() {
                 const response = await forceDeleteForward(forward.id);
                 if (response.code === 0) await loadData(false); else toast.error(response.msg || "恢复操作失败");
               }}>处理待删除规则</Button>}
-              {forward.pendingReason && <span className="text-xs text-warning-600">{forward.pendingReason}</span>}
+              {!recovering && forward.pendingReason && <span className="text-xs text-warning-600">{forward.pendingReason}</span>}
             </div>
           </div>
         </CardHeader>
         
         <CardBody className="pt-0 pb-3">
-          {warning && <p className="mb-2 text-xs text-danger" role="status">{warning.hint}</p>}
+          {warning && <p className={recovering ? "mb-2 text-xs text-warning-700" : "mb-2 text-xs text-danger"} role="status">{warning.hint}</p>}
           <div className="space-y-2">
             {/* 地址信息 */}
             <div className="space-y-1">
@@ -1421,17 +1436,15 @@ export default function ForwardPage() {
                 {engineProgress(forward.engineOperationPhase) && (
                   <Chip size="sm" variant="flat" color="warning">{engineProgress(forward.engineOperationPhase)}</Chip>
                 )}
-                {forward.engineOperationId && (
-                  <Button
-                    size="sm"
-                    variant="light"
-                    color="secondary"
-                    className="h-6 min-w-0 px-1.5 text-xs"
-                    onPress={() => setEngineOpModalId(forward.engineOperationId!)}
-                  >
-                    引擎进度
-                  </Button>
-                )}
+                <Button
+                  size="sm"
+                  variant="light"
+                  color="secondary"
+                  className="h-6 min-w-0 px-1.5 text-xs"
+                  onPress={() => setEngineForwardId(forward.id)}
+                >
+                  引擎进度
+                </Button>
               </div>
               <div className="flex items-center gap-1.5">
                 <Chip variant="flat" size="sm" className="text-xs" color="primary">
@@ -2457,15 +2470,11 @@ export default function ForwardPage() {
           </ModalContent>
         </Modal>
         <EngineOperationModal
-          operationId={engineOpModalId}
-          desiredEngine={
-            forwards.find(f => f.engineOperationId === engineOpModalId)?.forwardEngine ||
-            forwards.find(f => f.engineOperationId === engineOpModalId)?.effectiveEngine
-          }
-          effectiveEngine={
-            forwards.find(f => f.engineOperationId === engineOpModalId)?.effectiveEngine
-          }
-          onClose={() => setEngineOpModalId(null)}
+          isOpen={!!engineForward}
+          operationId={engineForward?.engineOperationId}
+          desiredEngine={engineForward?.forwardEngine || engineForward?.effectiveEngine}
+          effectiveEngine={engineForward?.effectiveEngine}
+          onClose={() => setEngineForwardId(null)}
           onCompleted={() => loadData(false)}
         />
       </div>

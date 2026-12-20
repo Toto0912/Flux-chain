@@ -37,12 +37,17 @@ type ApplyStats struct {
 }
 
 type batchRunner struct {
-	conn     *nftables.Conn
-	nl       *netlink.Conn
-	budget   BatchBudget
-	curMsgs  int
-	curBytes int
-	stats    ApplyStats
+	conn             *nftables.Conn
+	nl               *netlink.Conn
+	budget           BatchBudget
+	curMsgs          int
+	curBytes         int
+	stats            ApplyStats
+	commitSlack      time.Duration
+	beforeLeaseFlush func()
+	afterLeaseFlush  func()
+	appliedLeases    map[uint16]int
+	overrunDrops     []uint16
 }
 
 func newBatchRunner(conn *nftables.Conn, nl *netlink.Conn, budget BatchBudget) *batchRunner {
@@ -55,7 +60,13 @@ func newBatchRunner(conn *nftables.Conn, nl *netlink.Conn, budget BatchBudget) *
 	if budget.MaxElemsPerMsg <= 0 {
 		budget.MaxElemsPerMsg = DefaultBatchBudget.MaxElemsPerMsg
 	}
-	return &batchRunner{conn: conn, nl: nl, budget: budget}
+	return &batchRunner{
+		conn:          conn,
+		nl:            nl,
+		budget:        budget,
+		commitSlack:   defaultCommitSlack,
+		appliedLeases: make(map[uint16]int),
+	}
 }
 
 func (r *batchRunner) flush() error {
@@ -174,6 +185,162 @@ func (r *batchRunner) updateLeases(s *nftables.Set, del, add []nftables.SetEleme
 	return apply()
 }
 
+// updateLeaseGrants recomputes monotonic lease TTLs immediately before each
+// netlink chunk flush (deducting commitSlack once), and fences any token whose
+// single flush syscall overran its monotonic deadline.
+func (r *batchRunner) updateLeaseGrants(s, dropSet *nftables.Set, del []nftables.SetElement, adds []LeaseElemKV) error {
+	if len(del) == 0 && len(adds) == 0 {
+		return nil
+	}
+	if err := r.flush(); err != nil {
+		return err
+	}
+	apply := func() error {
+		old := map[string]nftables.SetElement{}
+		for _, el := range del {
+			old[string(el.Key)] = el
+		}
+		limit := min(r.budget.MaxElemsPerMsg*(r.budget.MaxMsgs/2), r.budget.MaxBytes/112)
+		for limit > 0 && 112*limit+256*((limit+r.budget.MaxElemsPerMsg-1)/r.budget.MaxElemsPerMsg) > r.budget.MaxBytes {
+			limit--
+		}
+		if limit == 0 && len(adds) > 0 {
+			return fmt.Errorf("%s: no room for atomic lease replacement", ErrCodeInvalidPlan)
+		}
+		for i := 0; i < len(adds); i += limit {
+			chunk := adds[i:min(i+limit, len(adds))]
+			if r.beforeLeaseFlush != nil {
+				r.beforeLeaseFlush()
+			}
+			now := time.Now()
+			var remove []nftables.SetElement
+			var addElems []nftables.SetElement
+			var exhaustedFence []nftables.SetElement
+			chunkWritten := make(map[uint16]int, len(chunk))
+			chunkGrants := make(map[uint16]LeaseGrant, len(chunk))
+			for _, la := range chunk {
+				k := encodeMarkBytes(la.Token)
+				if before, ok := old[string(k)]; ok {
+					remove = append(remove, before)
+					delete(old, string(k))
+				}
+				sec := la.Seconds
+				if !la.Grant.MonoDeadline.IsZero() {
+					rem := la.Grant.MonoDeadline.Sub(now) - r.commitSlack
+					sec = int(rem / time.Second)
+					if la.Grant.MaxSec > 0 && sec > la.Grant.MaxSec {
+						sec = la.Grant.MaxSec
+					}
+					if sec < 1 {
+						r.appliedLeases[la.Token] = 0
+						r.overrunDrops = append(r.overrunDrops, la.Token)
+						exhaustedFence = append(exhaustedFence, nftables.SetElement{Key: k})
+						continue
+					}
+					chunkGrants[la.Token] = la.Grant
+				} else if sec < 1 {
+					r.appliedLeases[la.Token] = 0
+					continue
+				}
+				addElems = append(addElems, nftables.SetElement{
+					Key:     k,
+					Timeout: time.Duration(sec) * time.Second,
+				})
+				chunkWritten[la.Token] = sec
+				r.appliedLeases[la.Token] = sec
+			}
+			if len(remove) > 0 {
+				if err := r.delSetElems(s, remove); err != nil {
+					return err
+				}
+			}
+			if len(exhaustedFence) > 0 && dropSet != nil {
+				if err := r.addSetElems(dropSet, exhaustedFence); err != nil {
+					return err
+				}
+			}
+			if len(addElems) > 0 {
+				if err := r.addSetElems(s, addElems); err != nil {
+					return err
+				}
+			}
+			if len(remove) > 0 || len(addElems) > 0 || (len(exhaustedFence) > 0 && dropSet != nil) {
+				if err := r.flush(); err != nil {
+					return err
+				}
+			}
+			if r.afterLeaseFlush != nil {
+				r.afterLeaseFlush()
+			}
+			// Post-flush overrun verification: if the single flush stalled past commitSlack,
+			// immediately compensate by deleting from lease_set and adding to drop_set.
+			afterFlush := time.Now()
+			var overrunDel []nftables.SetElement
+			var overrunFence []nftables.SetElement
+			for tok, sec := range chunkWritten {
+				g, bounded := chunkGrants[tok]
+				if !bounded || sec <= 0 {
+					continue
+				}
+				if afterFlush.Add(time.Duration(sec) * time.Second).After(g.MonoDeadline) {
+					k := encodeMarkBytes(tok)
+					overrunDel = append(overrunDel, nftables.SetElement{Key: k})
+					overrunFence = append(overrunFence, nftables.SetElement{Key: k})
+					r.appliedLeases[tok] = 0
+					r.overrunDrops = append(r.overrunDrops, tok)
+				}
+			}
+			if len(overrunDel) > 0 {
+				if err := r.delSetElems(s, overrunDel); err != nil {
+					return err
+				}
+				if dropSet != nil {
+					if err := r.addSetElems(dropSet, overrunFence); err != nil {
+						return err
+					}
+				}
+				if err := r.flush(); err != nil {
+					return err
+				}
+			}
+		}
+		var remove []nftables.SetElement
+		for _, el := range old {
+			remove = append(remove, el)
+		}
+		if len(remove) > 0 {
+			if err := r.delSetElems(s, remove); err != nil {
+				return err
+			}
+			return r.flush()
+		}
+		return nil
+	}
+	err := apply()
+	if !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	elems, readErr := r.conn.GetSetElements(&nftables.Set{Table: s.Table, Name: s.Name})
+	if readErr != nil {
+		return readErr
+	}
+	present := make(map[string]bool, len(elems))
+	for _, e := range elems {
+		present[string(e.Key)] = true
+	}
+	remaining := make([]nftables.SetElement, 0, len(del))
+	for _, e := range del {
+		if present[string(e.Key)] {
+			remaining = append(remaining, e)
+		}
+	}
+	if len(remaining) == len(del) {
+		return err
+	}
+	del = remaining
+	return apply()
+}
+
 func (r *batchRunner) writeChunks(s *nftables.Set, elems []nftables.SetElement, bytesPerElem int, write func(*nftables.Set, []nftables.SetElement) error) error {
 	limit := min(r.budget.MaxElemsPerMsg, (r.budget.MaxBytes-128)/bytesPerElem)
 	if len(elems) > 0 && limit < 1 {
@@ -234,30 +401,50 @@ func (r *batchRunner) execRawMsgs(msgs []netlink.Message) error {
 }
 
 func applyFamilyDiff(conn *nftables.Conn, nl *netlink.Conn, live *LiveFamilyState, diff *FamilyDiff, budget BatchBudget, guard func() error) (ApplyStats, error) {
+	st, _, err := applyFamilyDiffWithOptions(conn, nl, live, diff, budget, defaultCommitSlack, nil, nil, guard)
+	return st, err
+}
+
+func applyFamilyDiffWithOptions(
+	conn *nftables.Conn,
+	nl *netlink.Conn,
+	live *LiveFamilyState,
+	diff *FamilyDiff,
+	budget BatchBudget,
+	commitSlack time.Duration,
+	beforeLeaseFlush func(),
+	afterLeaseFlush func(),
+	guard func() error,
+) (ApplyStats, map[uint16]int, error) {
 	if diff.IsEmpty() {
-		return ApplyStats{NoOp: true}, guard()
+		return ApplyStats{NoOp: true}, nil, guard()
 	}
 	r := newBatchRunner(conn, nl, budget)
+	if commitSlack >= 0 {
+		r.commitSlack = commitSlack
+	}
+	r.beforeLeaseFlush = beforeLeaseFlush
+	r.afterLeaseFlush = afterLeaseFlush
 	if err := r.initializeFamily(live, diff); err != nil {
-		return r.stats, err
+		return r.stats, r.appliedLeases, err
 	}
 	if err := guard(); err != nil {
-		return r.stats, err
+		return r.stats, r.appliedLeases, err
 	}
 	if err := r.createObjects(live, diff); err != nil {
-		return r.stats, err
+		return r.stats, r.appliedLeases, err
 	}
 	if err := r.prepareMappings(live, diff); err != nil {
-		return r.stats, err
+		return r.stats, r.appliedLeases, err
 	}
 	if err := r.publish(live.Sets, diff); err != nil {
-		return r.stats, err
+		return r.stats, r.appliedLeases, err
 	}
 	err := r.collect(live, diff)
 	if err != nil && isEBUSY(err) {
 		err = fmt.Errorf("%s: %w", ErrCodeCleanupPending, err)
 	}
-	return r.stats, err
+	return r.stats, r.appliedLeases, err
 }
 
 func (r *batchRunner) deleteChain(ch *nftables.Chain) error {
@@ -536,14 +723,7 @@ func (r *batchRunner) prepareMappings(live *LiveFamilyState, diff *FamilyDiff) e
 			return err
 		}
 	}
-	leases := make([]nftables.SetElement, 0, len(diff.LeaseAdd))
-	for _, la := range diff.LeaseAdd {
-		leases = append(leases, nftables.SetElement{
-			Key:     encodeMarkBytes(la.Token),
-			Timeout: time.Duration(la.Seconds) * time.Second,
-		})
-	}
-	if err := r.updateLeases(sets[setLease], keysToSetElems(diff.LeaseDel), leases); err != nil {
+	if err := r.updateLeaseGrants(sets[setLease], sets[setDrop], keysToSetElems(diff.LeaseDel), diff.LeaseAdd); err != nil {
 		return err
 	}
 	if err := r.delSetElems(sets[setDrop], keysToSetElems(diff.DropDel)); err != nil {
@@ -551,6 +731,15 @@ func (r *batchRunner) prepareMappings(live *LiveFamilyState, diff *FamilyDiff) e
 	}
 	if err := r.addSetElems(sets[setDrop], keysToSetElems(diff.DropAdd)); err != nil {
 		return err
+	}
+	if len(r.overrunDrops) > 0 {
+		overrunElems := make([]nftables.SetElement, 0, len(r.overrunDrops))
+		for _, tok := range r.overrunDrops {
+			overrunElems = append(overrunElems, nftables.SetElement{Key: encodeMarkBytes(tok)})
+		}
+		if err := r.addSetElems(sets[setDrop], overrunElems); err != nil {
+			return err
+		}
 	}
 	if err := r.addSetElems(sets[setManagedIP], keysToSetElems(diff.ManagedIPAdd)); err != nil {
 		return err

@@ -26,6 +26,8 @@ public class QuotaPauseService {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.admin.service.nft.EngineDeploymentService engineDeploymentService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineLeaseScheduler leaseScheduler;
     @Resource private org.springframework.jdbc.core.JdbcTemplate db;
     private final java.util.concurrent.ThreadPoolExecutor workers=new java.util.concurrent.ThreadPoolExecutor(6,6,0,java.util.concurrent.TimeUnit.SECONDS,new java.util.concurrent.ArrayBlockingQueue<>(32),
         r->{Thread t=new Thread(r,"quota-pause"); t.setDaemon(true);return t;});
@@ -66,6 +68,16 @@ public class QuotaPauseService {
         long now = System.currentTimeMillis();
         Object[] args = tunnel == null ? new Object[]{owner, now} : new Object[]{owner,tunnel,now};
         if (db.queryForObject(query, Integer.class, args) > 0) mark(owner,tunnel);
+        if (leaseScheduler != null) {
+            if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                        new org.springframework.transaction.support.TransactionSynchronization() {
+                            @Override public void afterCommit() { leaseScheduler.limitsChanged(); }
+                        });
+            } else {
+                leaseScheduler.limitsChanged();
+            }
+        }
         return true;
     }
 
@@ -96,7 +108,9 @@ public class QuotaPauseService {
         if(rule!=null && !List.of(-2,-3).contains(rule.getStatus()))return;
         ForwardIntentService.Operation op=intents.operation(id);
         if (rule != null && Objects.equals(rule.getStatus(), -3) && op != null && "deploy".equals(op.type())
-                && engineDeploymentService != null && engineDeploymentService.awaitingConfirmation("forward",id)) {
+                && engineDeploymentService != null
+                && (engineDeploymentService.awaitingConfirmation("forward", id)
+                    || (op.engineOpId() != null && engineDeploymentService.isEngineOpProtectedFromPauseCleanup(op.engineOpId())))) {
             postpone(id);
             return;
         }

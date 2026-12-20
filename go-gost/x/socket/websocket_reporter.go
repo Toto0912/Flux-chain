@@ -526,7 +526,7 @@ func (w *WebSocketReporter) dispatchCommand(cmd CommandMessage) {
 		cmd.protocolSession = w.protocolSession
 		w.connMutex.Unlock()
 		worker = w.nftChanges
-	case "NftRenewLease", "NftFenceService":
+	case "NftRenewLease", "NftFenceService", "NftClockSync":
 		worker = w.nftControl
 	case "NftPreparePlan", "NftActivatePlan", "NftRetirePlan", "NftInspectPlan", "NftAbortPlan":
 		worker = w.nftChanges
@@ -683,6 +683,9 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 		if err == nil {
 			_ = w.sendReport(map[string]any{"nftCapability": rep})
 		}
+	case "NftClockSync":
+		response.Type = "NftClockSyncResponse"
+		response.Data, err = w.handleNftClockSync(cmd.Data)
 	case "NftPreparePlan", "NftActivatePlan", "NftInspectPlan", "NftAbortPlan", "NftRetirePlan", "NftFenceService", "NftRenewLease":
 		response.Type = cmd.Type + "Response"
 		response.Data, err = w.handleNftPlanCommand(cmd.Type, cmd.Data)
@@ -1203,7 +1206,7 @@ func StartWebSocketReporterWithConfig(addr string, secret string, http int, tls 
 	return reporter
 }
 
-const probeCapabilities = "&protocolStateV1=1&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1&chainSegmentProbeV1=1&localAck=1&targetProbe=1&segment_tcp=1&segment_udp=1&segment_tls=1&segment_quic=1&nftPlanV1=1&nftPlanV2=1&nftUsageV1=1&nftProbeV1=1&nftCapV1=1"
+const probeCapabilities = "&protocolStateV1=1&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1&chainSegmentProbeV1=1&localAck=1&targetProbe=1&segment_tcp=1&segment_udp=1&segment_tls=1&segment_quic=1&nftPlanV1=1&nftPlanV2=1&nftUsageV1=1&nftProbeV1=1&nftCapV1=1&nftLeaseV2=1"
 
 func (w *WebSocketReporter) handleUdpStunProbe(data interface{}) (interface{}, error) {
 	var request struct {
@@ -1493,6 +1496,26 @@ func (w *WebSocketReporter) processDurationInData(data interface{}) interface{} 
 	default:
 		return v
 	}
+}
+
+func (w *WebSocketReporter) handleNftClockSync(data interface{}) (interface{}, error) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	var req nftforward.PlanRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, fmt.Errorf("invalid nft clock sync request: %w", err)
+	}
+	receipt := nftforward.DefaultCoordinator().ClockSync(req)
+	if !receipt.Success {
+		msg := receipt.Message
+		if msg == "" {
+			msg = "clock sync rejected"
+		}
+		return receipt, errors.New(msg)
+	}
+	return receipt, nil
 }
 
 func (w *WebSocketReporter) handleNftPlanCommand(cmdType string, data interface{}) (interface{}, error) {

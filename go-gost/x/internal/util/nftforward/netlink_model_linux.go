@@ -92,6 +92,7 @@ type CompiledFamily struct {
 	PeerEnforced map[uint16]bool
 	PeerAllow    map[string]bool
 	Leases       map[uint16]int
+	LeaseGrants  map[uint16]LeaseGrant
 	Drops        map[uint16]bool
 	Acct         map[string]string // binary key -> counter name
 }
@@ -102,6 +103,18 @@ func compileFamily(
 	allItems []AppliedItem,
 	fencedTokens []uint16,
 	leaseRemaining map[uint16]int,
+	existingTokens map[uint16]bool,
+) (*CompiledFamily, error) {
+	return compileFamilyWithGrants(instanceID, family, allItems, fencedTokens, leaseRemaining, nil, existingTokens)
+}
+
+func compileFamilyWithGrants(
+	instanceID string,
+	family int,
+	allItems []AppliedItem,
+	fencedTokens []uint16,
+	leaseRemaining map[uint16]int,
+	leaseGrants map[uint16]LeaseGrant,
 	existingTokens map[uint16]bool,
 ) (*CompiledFamily, error) {
 	nftFam := nftables.TableFamilyIPv4
@@ -131,6 +144,7 @@ func compileFamily(
 		PeerEnforced: make(map[uint16]bool),
 		PeerAllow:    make(map[string]bool),
 		Leases:       make(map[uint16]int),
+		LeaseGrants:  make(map[uint16]LeaseGrant),
 		Drops:        make(map[uint16]bool),
 		Acct:         make(map[string]string),
 	}
@@ -208,6 +222,14 @@ func compileFamily(
 
 		if it.Paused || fencedSet[tok] {
 			cf.Drops[tok] = true
+		} else if g, hasGrant := leaseGrants[tok]; hasGrant {
+			if !g.MonoDeadline.IsZero() {
+				cf.LeaseGrants[tok] = g
+				cf.Leases[tok] = g.Seconds
+			} else if g.Seconds > 0 {
+				cf.LeaseGrants[tok] = g
+				cf.Leases[tok] = g.Seconds
+			}
 		} else {
 			sec, hasLease := leaseRemaining[tok]
 			if !hasLease {
@@ -215,6 +237,7 @@ func compileFamily(
 			}
 			if sec > 0 {
 				cf.Leases[tok] = sec
+				cf.LeaseGrants[tok] = LeaseGrant{Seconds: sec, MaxSec: sec}
 			}
 		}
 

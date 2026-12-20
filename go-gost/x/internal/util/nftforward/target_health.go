@@ -41,10 +41,10 @@ func healthKey(it PlanItem) string {
 	return ComputePlanDigest([]PlanItem{it})
 }
 
-func healthGroups(items map[string]PersistedItem, now int64) map[string][]string {
+func (c *Coordinator) healthGroupsLocked(now int64, mono time.Time) map[string][]string {
 	groups := make(map[string][]string)
-	for rid, pi := range items {
-		if pi.State != "active" || pi.LeaseUntil <= now || pi.Item.TargetHealth == nil || len(pi.Item.Targets) < 2 {
+	for rid, pi := range c.state.Items {
+		if pi.State != "active" || c.leaseLeftLocked(pi, now, mono) <= 0 || pi.Item.TargetHealth == nil || len(pi.Item.Targets) < 2 {
 			continue
 		}
 		key := healthKey(pi.Item)
@@ -101,7 +101,7 @@ func (c *Coordinator) TargetStatus(name string) map[string]forwardhealth.Snapsho
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, pi := range c.state.Items {
-		if pi.State == "active" && pi.Item.ServiceName == name && pi.LeaseUntil > time.Now().UnixMilli() {
+		if pi.State == "active" && pi.Item.ServiceName == name && c.leaseLeftLocked(pi, c.wallNowMs(), c.monoNow()) > 0 {
 			if h := c.health[healthKey(pi.Item)]; h != nil {
 				return h.monitor.Status()
 			}
@@ -119,8 +119,8 @@ func (c *Coordinator) refreshTargets(ctx context.Context) {
 	if c.health == nil {
 		c.health = make(map[string]*targetMonitor)
 	}
-	now := time.Now().UnixMilli()
-	groups := healthGroups(c.state.Items, now)
+	now, mono := c.wallNowMs(), c.monoNow()
+	groups := c.healthGroupsLocked(now, mono)
 	for key, h := range c.health {
 		if len(groups[key]) == 0 {
 			h.cancel()
@@ -150,7 +150,7 @@ func (c *Coordinator) refreshTargets(ctx context.Context) {
 		versions[key] = s.LastProbeAt
 		for _, rid := range ids {
 			pi := c.state.Items[rid]
-			if pi.LeaseUntil < now+1000 || !applyHealth(&pi.Item, s) {
+			if c.leaseLeftLocked(pi, now, mono) < time.Second || !applyHealth(&pi.Item, s) {
 				continue
 			}
 			if next == nil {
@@ -162,8 +162,7 @@ func (c *Coordinator) refreshTargets(ctx context.Context) {
 		}
 	}
 	if next != nil {
-		active, leases := next.kernelPlan(now, "")
-		if err := c.backend.Apply(ctx, next.InstanceID, active, next.FencedTokens, leases); err != nil {
+		if _, err := c.applyStateLocked(ctx, *next, now, "", nil); err != nil {
 			return
 		}
 		snap, err := c.backend.Inspect(ctx, next.InstanceID)
