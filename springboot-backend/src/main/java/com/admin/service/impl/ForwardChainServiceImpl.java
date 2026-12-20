@@ -1,5 +1,6 @@
 package com.admin.service.impl;
 
+import com.admin.common.utils.DisplayNames;
 import com.admin.common.dto.ForwardChainDto;
 import com.admin.common.dto.ForwardChainProbeStatus;
 import com.admin.common.dto.ForwardChainProbeStatus.State;
@@ -520,9 +521,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             for (Long nodeId : hop.getNodeIds()) {
                 if (nodeId == null || !seenInHop.add(nodeId)) return "同一跳中不能重复选择节点";
                 if (Objects.equals(nodeId, dto.getInNodeId())) return "候选跳点不能与入口节点相同";
-                if (!seenAcrossHops.add(nodeId)) return "同一节点不能在不同跳中重复使用：" + nodeId;
                 Node candidate = nftNodes == null ? nodeService.getById(nodeId) : nftNodes.get(nodeId);
-                if (!usableNode(candidate)) return "存在不存在或未连接的候选节点：" + nodeId;
+                if (!seenAcrossHops.add(nodeId)) return DisplayNames.node(candidate) + "不能在不同跳中重复使用";
+                if (!usableNode(candidate)) return candidate == null ? "所选候选节点已不存在" : DisplayNames.node(candidate) + "未连接";
                 if (quicProbe && exitHop && !WebSocketServer.supportsProbe(nodeId, "quicUdpProbe")) return "请更新出口节点 " + candidate.getName() + " 以支持 QUIC 路径 UDP 探测";
                 if (udpProbe && !quicProbe && !supportsUdpProbe(candidate, probeMode)) return udpProbeUpgradeMessage(candidate, probeMode);
                 if (exitHop && multiTarget && !WebSocketServer.supportsChainMultiTarget(nodeId)) {
@@ -1683,7 +1684,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             if (offline || intents.blocksDeployment(node)) {
                 if (pendingId != null && switches != null)
                     switches.waiting("chain", pendingId, node, offline ? "OFFLINE" : "UNCONFIRMED");
-                return "节点 " + node + (offline ? " 离线" : " 有未确认的资源清理");
+                return DisplayNames.node(nodeService.getById(node)) + (offline ? "离线" : "有未确认的资源清理");
             }
         }
         return null;
@@ -1784,7 +1785,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         return refs.isEmpty();
     }
     private R pending(ForwardChain chain,String reason) {
-        return R.err(202,reason+"，链 "+chain.getId()+" 保留记录及端口");
+        return R.err(202,reason + "，" + DisplayNames.chain(chain.getName()) + "保留记录及端口");
     }
     private void finishRemoval(long id) {
         transactions.executeWithoutResult(tx->{removeById(id);clearJournal(id);});
@@ -2653,7 +2654,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             long hopNodeId = hop.getLongValue("nodeId");
             int probePort = resolveHopProbePort(chain, hop);
             if (probePort <= 0) {
-                out.setMsg("节点 #" + hopNodeId + " 缺少 TCP 探测端口");
+                out.setMsg(DisplayNames.nodeLabel(hop.getString("nodeName")) + "缺少 TCP 探测端口");
                 return out;
             }
             JSONObject issueReq = new JSONObject();

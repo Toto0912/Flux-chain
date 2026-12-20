@@ -1,5 +1,6 @@
 package com.admin.service.impl;
 
+import com.admin.common.utils.DisplayNames;
 import com.admin.common.dto.UserTunnelDto;
 import com.admin.common.dto.UserTunnelQueryDto;
 import com.admin.common.dto.UserTunnelUpdateDto;
@@ -308,7 +309,7 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
             
         } catch (Exception e) {
             // 服务删除失败，记录错误
-            throw new RuntimeException("删除转发服务失败，转发ID：" + forward.getId() + "，错误：" + e.getMessage(), e);
+            throw new RuntimeException("删除转发服务失败，" + DisplayNames.rule(forward.getName()) + "，错误：" + e.getMessage(), e);
         }
     }
     
@@ -344,14 +345,15 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
         var pending = new java.util.ArrayList<Long>();
         var paused = new java.util.ArrayList<Long>();
         // The scoped query enforces ownership; continuation order puts untouched rules first.
-        var query = new QueryWrapper<Forward>().select("id").eq("user_id", grant.getUserId())
+        var query = new QueryWrapper<Forward>().select("id", "name").eq("user_id", grant.getUserId())
                 .eq("tunnel_id", grant.getTunnelId()).orderByAsc("id");
         if (ruleIds != null && !ruleIds.isEmpty()) query.in("id", ruleIds);
-        var allowed = new java.util.LinkedHashSet<Long>();
-        if (ruleIds == null || !ruleIds.isEmpty()) forwardService.list(query).forEach(rule -> allowed.add(rule.getId()));
-        var order = ruleIds == null ? allowed : new java.util.LinkedHashSet<>(ruleIds);
+        var ruleNames = new java.util.LinkedHashMap<Long, String>();
+        if (ruleIds == null || !ruleIds.isEmpty())
+            forwardService.list(query).forEach(rule -> ruleNames.put(rule.getId(), rule.getName()));
+        var order = ruleIds == null ? ruleNames.keySet() : new java.util.LinkedHashSet<>(ruleIds);
         for (Long id : order) {
-            if (!allowed.contains(id)) continue;
+            if (!ruleNames.containsKey(id)) continue;
             if (System.nanoTime() >= deadline) {
                 deferred.add(id);
                 continue;
@@ -386,7 +388,7 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
             }
         }
         pending.addAll(0, deferred);
-        R result = R.ok(Map.of("synced", synced, "pending", pending, "paused", paused));
+        R result = R.ok(Map.of("synced", synced, "pending", pending, "paused", paused, "ruleNames", ruleNames));
         if (!pending.isEmpty()) {
             result.setCode(1);
             result.setMsg("面板已保存，部分规则限速待同步");

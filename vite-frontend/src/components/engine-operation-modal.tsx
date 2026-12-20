@@ -16,6 +16,7 @@ import { writeClipboard } from '@/utils/clipboard';
 interface EngineOperationModalProps {
   isOpen: boolean;
   operationId?: string;
+  ruleName?: string;
   switchTask?: SwitchTask;
   desiredEngine?: string;
   effectiveEngine?: string;
@@ -97,6 +98,7 @@ const PHASE_COLOR: Record<string, 'success' | 'warning' | 'danger' | 'primary' |
 export function EngineOperationModal({
   isOpen,
   operationId: initialId,
+  ruleName,
   switchTask,
   desiredEngine,
   effectiveEngine,
@@ -240,6 +242,16 @@ export function EngineOperationModal({
     }
   };
 
+  // Older engine receipts stored the numeric node reference inside the error text.
+  // Match only the panel's prefixes so ports and numbers in real names stay intact.
+  const displayError = (message: string) => {
+    if (message.startsWith('节点回读未完整确认资源 ')) return '节点回读未完整确认所有资源';
+    return message.replace(/(^|[；，]|PORT_IN_USE: )节点 #?(\d+)(?=[ ：:]|$)/g, (_, prefix, id) => {
+      const name = nodeNames?.[Number(id)] || nodes.find(n => n.nodeId === Number(id))?.nodeName;
+      return prefix + (name ? '节点「' + name + '」' : '节点名称未记录');
+    });
+  };
+
   const handleCopyDiag = async () => {
     const diag = {
       operationId,
@@ -259,7 +271,7 @@ export function EngineOperationModal({
       })),
     };
     try {
-      await writeClipboard(JSON.stringify(diag, null, 2));
+      await writeClipboard(JSON.stringify(diag, (key, value) => key === 'nodeName' ? undefined : value, 2));
       toast.success('已复制脱敏诊断摘要');
     } catch {
       toast.error('复制失败');
@@ -272,10 +284,10 @@ export function EngineOperationModal({
       <ModalContent>
         <ModalHeader className="flex flex-col gap-1">
           <span>{task ? '引擎切换详情' : '引擎部署操作详情'}</span>
-          {operationId && !task && <span className="text-xs font-mono text-default-500">{operationId}</span>}
+          {ruleName && <span className="break-all text-sm font-normal text-default-500">{ruleName}</span>}
         </ModalHeader>
         <ModalBody className="space-y-4">
-          <SwitchProgress task={task} detail />
+          <SwitchProgress task={task} nodeNames={nodeNames} detail />
           {task?.pending ? (
             <div className="text-xs text-default-600">切换正在进行，入口可能短暂中断。面板将自动更新结果。</div>
           ) : !operationId ? (
@@ -291,7 +303,7 @@ export function EngineOperationModal({
             <div className="text-sm text-danger">{error}</div>
           ) : opData ? (
             <>
-              {task && <p className="break-all text-xs text-default-500">关联的 nftables 部署记录 · {operationId}</p>}
+              {task && <p className="text-xs text-default-500">关联的 nftables 部署记录</p>}
               <div className="grid grid-cols-2 gap-3 rounded-lg border border-divider bg-default-50 dark:bg-default-100/40 p-3 text-xs">
                 <div>
                   <span className="text-default-500">{task ? '部署记录' : '当前阶段'}</span>
@@ -347,8 +359,8 @@ export function EngineOperationModal({
               )}
 
               {opData.error && (
-                <div className="rounded-lg border border-danger-200 bg-danger-50 dark:bg-danger-900/20 p-3 text-xs text-danger">
-                  {opData.error}
+                <div className="break-all rounded-lg border border-danger-200 bg-danger-50 dark:bg-danger-900/20 p-3 text-xs text-danger">
+                  {displayError(opData.error)}
                 </div>
               )}
 
@@ -360,8 +372,8 @@ export function EngineOperationModal({
                     className="flex flex-col gap-1 rounded-lg border border-divider px-3 py-2 text-xs"
                   >
                     <div className="flex items-center justify-between">
-                      <span className="font-medium text-foreground">
-                        {n.nodeName || nodeNames?.[n.nodeId] || `节点 #${n.nodeId}`}
+                      <span className="min-w-0 break-all font-medium text-foreground">
+                        {nodeNames?.[n.nodeId] || n.nodeName || '节点名称未记录'}
                       </span>
                       <div className="flex items-center gap-2">
                         <Chip size="sm" variant="flat" color={n.ack ? 'success' : 'warning'}>
@@ -379,7 +391,7 @@ export function EngineOperationModal({
                         </div>
                       </details>
                     )}
-                    {n.error && <div className="text-danger">{n.error}</div>}
+                    {n.error && <div className="break-all text-danger">{displayError(n.error)}</div>}
                   </div>
                 ))}
               </div>

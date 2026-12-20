@@ -1,5 +1,6 @@
 package com.admin.service.impl;
 
+import com.admin.common.utils.DisplayNames;
 import cn.hutool.core.util.StrUtil;
 import com.admin.common.dto.*;
 
@@ -231,7 +232,11 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
     @Override
     @com.admin.common.annotation.SerializeNodePorts(boundedWait=true)
     public R retryListeners(long tunnelId, String generation) {
-        var pending = intentDb.queryForList("SELECT forward_id,generation FROM tunnel_sync WHERE tunnel_id=? ORDER BY last_attempt,forward_id",tunnelId);
+        var pending = intentDb.queryForList("""
+                SELECT s.forward_id, s.generation, f.name FROM tunnel_sync s
+                LEFT JOIN forward f ON f.id=s.forward_id AND f.tunnel_id=s.tunnel_id
+                WHERE s.tunnel_id=? ORDER BY s.last_attempt,s.forward_id
+                """, tunnelId);
         if (pending.isEmpty()) return R.ok("隧道配置已同步");
         String current = pending.get(0).get("generation").toString();
         if (generation != null && !current.equals(generation)) return R.err(409,"目标配置已更新，请刷新");
@@ -255,7 +260,10 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
             intentDb.update("DELETE FROM tunnel_sync WHERE tunnel_id=? AND forward_id=? AND generation=?",tunnelId,id,current);
         }
         if (failed.isEmpty()) return R.ok("隧道配置已同步");
-        R result = R.err(1,"隧道已保存，以下规则待同步：" + failed);
+        var failedIds = new java.util.HashSet<>(failed);
+        var labels = pending.stream().filter(row -> failedIds.contains(((Number) row.get("forward_id")).longValue()))
+                .map(row -> DisplayNames.rule((String) row.get("name"))).toList();
+        R result = R.err(1, "隧道已保存，以下规则待同步：" + String.join("、", labels));
         result.setData(java.util.Map.of("generation",current,"pending",failed));
         return result;
     }
@@ -276,8 +284,8 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
         }
 
         // 2. 检查隧道使用情况
-        var definitions = intentDb.queryForList("SELECT id FROM speed_limit WHERE tunnel_id=? ORDER BY id",Long.class,id);
-        if (!definitions.isEmpty()) return R.err("隧道仍有限速定义 " + definitions);
+        var definitions = intentDb.queryForList("SELECT name FROM speed_limit WHERE tunnel_id=? ORDER BY id", String.class, id);
+        if (!definitions.isEmpty()) return R.err("隧道仍有限速规则：" + String.join("、", definitions));
         R usageCheckResult = checkTunnelUsage(id);
         if (usageCheckResult.getCode() != 0) {
             return usageCheckResult;

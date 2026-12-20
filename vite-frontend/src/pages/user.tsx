@@ -156,6 +156,10 @@ export default function UserPage() {
   const editSession = useRef<{id: number} | null>(null);
   useEffect(() => () => { editSession.current = null; }, []);
   const [speedSync, setSpeedSync] = useState<GrantSpeedSync | null>(null);
+  const ruleLabels = (ids: number[]) => ids.map(id => {
+    const name = speedSync?.ruleNames?.[id]?.trim();
+    return name ? `「${name}」` : "名称未记录";
+  }).join("、");
   const [editTunnelLoading, setEditTunnelLoading] = useState(false);
 
   // 删除确认相关状态
@@ -1206,10 +1210,10 @@ export default function UserPage() {
                 </RadioGroup>
               </>
             )}
-            {speedSync && <div role="status" className="text-sm space-y-1">
-              <p>面板已保存。本批节点已确认的规则：{speedSync.synced.join('、') || '无'}</p>
-              {speedSync.pending.length > 0 && <p>待同步规则：{speedSync.pending.join('、')}。节点就绪后可重试。</p>}
-              {speedSync.paused.length > 0 && <p>已暂停规则：{speedSync.paused.join('、')}，恢复时应用限速。</p>}
+            {speedSync && <div role="status" className="space-y-1 break-all text-sm">
+              <p>面板已保存。本批节点已确认的规则：{ruleLabels(speedSync.synced) || '无'}</p>
+              {speedSync.pending.length > 0 && <p>待同步规则：{ruleLabels(speedSync.pending)}。节点就绪后可重试。</p>}
+              {speedSync.paused.length > 0 && <p>已暂停规则：{ruleLabels(speedSync.paused)}，恢复时应用限速。</p>}
             </div>}
           </ModalBody>
           <ModalFooter>

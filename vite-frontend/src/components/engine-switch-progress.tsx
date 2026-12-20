@@ -1,5 +1,6 @@
-type NodeResult = {
-  nodeId: number;
+type NodeRef = { nodeId: number; nodeName?: string };
+
+type NodeResult = NodeRef & {
   retired: boolean;
   reconciled?: boolean;
   problem?: string;
@@ -13,7 +14,7 @@ export type SwitchTask = {
   target: 'gost' | 'nftables';
   pending: boolean;
   nodes: NodeResult[];
-  waiting?: { nodeId: number; problem: string };
+  waiting?: NodeRef & { problem: string };
   updatedAt: number;
 };
 
@@ -43,6 +44,8 @@ const problems: Record<string, string> = {
   TIMEOUT: '回执超时或连接中断',
   CLEANUP_FAILED: '节点清理失败',
   UNCONFIRMED: '回执不完整',
+  ACTIVE_FLOWS_REMAINING: '正在排空旧连接',
+  USAGE_PENDING: '等待计量确认',
 };
 
 function reasons(row: NodeResult) {
@@ -55,7 +58,14 @@ function reasons(row: NodeResult) {
   return result.join('，') || (row.retired ? '已回收' : '等待回执');
 }
 
-export function SwitchProgress({ task, detail = false }: { task?: SwitchTask; detail?: boolean }) {
+function nodeLabel(ref: NodeRef, names?: Record<number, string>) {
+  const name = names?.[ref.nodeId]?.trim() || ref.nodeName?.trim();
+  return name ? `节点「${name}」` : '节点名称未记录';
+}
+
+export function SwitchProgress({ task, nodeNames, detail = false }: {
+  task?: SwitchTask; nodeNames?: Record<number, string>; detail?: boolean;
+}) {
   if (!task || (!detail && !task.pending && !['RESTORED', 'FAILED'].includes(task.phase))) return null;
   const target = task.target === 'gost' ? 'GOST' : 'nftables';
   const source = task.target === 'gost' ? 'nftables' : 'GOST';
@@ -67,17 +77,16 @@ export function SwitchProgress({ task, detail = false }: { task?: SwitchTask; de
       <div className={titleClass} role="status">
         <span className="font-medium">{source} → {target}</span> · {phases[task.phase] || '等待确认'}
       </div>
-      {detail && <div className="break-all font-mono text-[11px] text-default-500">{task.taskId}</div>}
       {task.pending && task.waiting && (
-        <div className="text-danger">节点 #{task.waiting.nodeId} · {problems[task.waiting.problem] || '等待核实'}</div>
+        <div className="text-danger">{nodeLabel(task.waiting, nodeNames)} · {problems[task.waiting.problem] || '等待核实'}</div>
       )}
       {visible.map(row => (
         <div key={row.nodeId} className={task.pending && row.problem ? 'text-danger' : 'text-default-600'}>
-          节点 #{row.nodeId} · {reasons(row)}
+          {nodeLabel(row, nodeNames)} · {reasons(row)}
           {detail && row.ackAt && <span> · 最近回执 {new Date(row.ackAt).toLocaleTimeString()}</span>}
-          {detail && row.resources.map(item => (
-            <div key={item.resourceId} className="break-all pl-2 font-mono text-[11px]">
-              {item.resourceId} · {item.reason}{item.activeFlows >= 0 && ` · 活动连接 ${item.activeFlows}`}
+          {detail && row.resources.map((item, index) => (
+            <div key={item.resourceId} className="break-all pl-2 text-[11px]">
+              资源 {index + 1} · {problems[item.reason] || '等待确认'}{item.activeFlows >= 0 && ` · 活动连接 ${item.activeFlows}`}
             </div>
           ))}
         </div>
@@ -86,12 +95,15 @@ export function SwitchProgress({ task, detail = false }: { task?: SwitchTask; de
   );
 }
 
-export function cleanupSummary(raw?: string) {
+export function cleanupSummary(raw: string | undefined, nodeNames: Record<number, string>) {
   try {
     const rows: unknown = JSON.parse(raw || '[]');
     if (Array.isArray(rows)) {
       const nodes = Array.from(new Set(rows.map(r => r?.node).filter(n => Number.isSafeInteger(n) && n > 0)));
-      if (nodes.length) return `参与清理的节点 ${nodes.join('、')}`;
+      if (nodes.length) {
+        const labels = nodes.map(id => nodeNames[id]?.trim() || '名称未记录');
+        return `参与清理的节点：${labels.join('、')}`;
+      }
     }
   } catch { /* Older journals may omit resource details. */ }
   return '等待面板完成同步';

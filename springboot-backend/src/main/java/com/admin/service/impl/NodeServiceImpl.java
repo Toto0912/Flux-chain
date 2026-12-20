@@ -1,5 +1,6 @@
 package com.admin.service.impl;
 
+import com.admin.common.utils.DisplayNames;
 import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.StrUtil;
 import com.admin.common.dto.ForwardChainDto;
@@ -155,10 +156,11 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         boolean narrowed = updateNode.getPortSta() > node.getPortSta() || updateNode.getPortEnd() < node.getPortEnd();
         if (addressChanged || narrowed) {
             Long pending = intents.pendingForNode(node.getId());
-            if (pending != null) return R.err("节点有待处理规则 " + pending);
+            if (pending != null) return R.err("节点仍有待处理的" + intents.pendingRuleLabel(pending));
             if (addressChanged) {
-                var rules = db.queryForList("SELECT f.id FROM forward f JOIN tunnel t ON t.id=f.tunnel_id WHERE t.type=2 AND t.out_node_id=?", Long.class,node.getId());
-                if (!rules.isEmpty()) return R.err("现有转发依赖节点地址 " + rules);
+                var rules = db.queryForList("SELECT f.name FROM forward f JOIN tunnel t ON t.id=f.tunnel_id WHERE t.type=2 AND t.out_node_id=? ORDER BY f.id", String.class, node.getId());
+                if (!rules.isEmpty()) return R.err("以下转发依赖当前节点地址：" +
+                        String.join("、", rules.stream().map(DisplayNames::rule).toList()));
                 R chain = checkForwardChainUsage(node.getId());
                 if (chain.getCode()!=0) return chain;
             }
@@ -319,7 +321,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
 
         // 3. 执行删除操作
         Long pending=intents.pendingForNode(id);
-        if(pending!=null)return R.err("节点仍有待处理规则 "+pending+"，请先完成同步或按端确认退役");
+        if(pending!=null)return R.err("节点仍有待处理的" + intents.pendingRuleLabel(pending) + "，请先完成同步或按端确认退役");
         boolean result = this.removeById(id);
         if (result) {
             WebSocketServer.forgetNode(id, node.getSecret());
@@ -464,10 +466,10 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
                             && hop.getNodeIds().contains(nodeId));
                 }
             }
-            if (used) references.add(chain.getName() + "（ID：" + chain.getId() + "）");
+            if (used) references.add(DisplayNames.chain(chain.getName()));
         }
         if (!references.isEmpty()) {
-            return R.err("该节点被转发链 " + String.join("、", references) + " 使用，请先修改或删除相关转发链");
+            return R.err("该节点被" + String.join("、", references) + " 使用，请先修改或删除相关转发链");
         }
         return R.ok();
     }

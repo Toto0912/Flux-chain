@@ -1,5 +1,6 @@
 package com.admin.service.nft;
 
+import com.admin.common.utils.DisplayNames;
 import com.admin.common.dto.ForwardChainDto;
 import com.admin.entity.*;
 import com.alibaba.fastjson2.JSON;
@@ -124,7 +125,7 @@ public class ChainPlanCompiler {
                 Long nodeId = combination.get(hopIndex);
                 Node node = nodes.get(nodeId);
                 if (node == null || literalFamily(node.getServerIp()) != family)
-                    throw new IllegalArgumentException("节点 #" + nodeId + " 不存在或转发地址族不匹配");
+                    throw new IllegalArgumentException(node == null ? "候选节点已不存在" : DisplayNames.node(node) + "转发地址族不匹配");
                 Node peer = hopIndex == 0 ? entry : nodes.get(combination.get(hopIndex - 1));
                 peers.computeIfAbsent(suffixKey, k -> new LinkedHashSet<>()).add(peer.getServerIp().trim());
                 JSONObject endpoint = endpoints.get(suffixKey);
@@ -177,7 +178,7 @@ public class ChainPlanCompiler {
         if (old == null) return allocateStagePort(node, used);
         int port = target < 0 ? old.getIntValue("stunPort") : ChainRules.port(old, target);
         if (port < node.getPortSta() || port > node.getPortEnd() || !used.add(port))
-            throw new IllegalArgumentException("节点 #" + node.getId() + " 的原端口 " + port + " 已不可用");
+            throw new IllegalArgumentException(DisplayNames.node(node) + "的原端口 " + port + " 已不可用");
         return port;
     }
 

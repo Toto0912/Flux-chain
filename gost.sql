@@ -392,7 +392,8 @@ CREATE TABLE IF NOT EXISTS forward_operation (
   operation_type varchar(16) NOT NULL DEFAULT 'deploy',
   engine_op_id varchar(128) NULL,
   new_targets longtext, new_health longtext,
-  switch_config LONGTEXT NULL
+  switch_config LONGTEXT NULL,
+  rule_name VARCHAR(100) NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS tunnel_sync (

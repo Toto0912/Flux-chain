@@ -1,5 +1,6 @@
 package com.admin.service.impl;
 
+import com.admin.common.utils.DisplayNames;
 import com.admin.common.dto.ForwardDto;
 import com.admin.common.dto.ForwardTargetHealthConfig;
 import com.admin.common.annotation.SerializeNodePorts;
@@ -643,7 +644,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             return R.err("节点未确认授权限速：" + entry.getMsg());
         }
         boolean rebuild = !pause && confirmedMissing(entry);
-        if (!rebuild && !isGostOperationSuccess(entry)) return R.err(operation + "入口节点 "+entryId+" 失败：" + entry.getMsg()+upgradeHint(entryId,pause));
+        if (!rebuild && !isGostOperationSuccess(entry)) return R.err(operation + "入口" + nodeLabel(entryId) + "失败：" + entry.getMsg()+upgradeHint(entryId,pause));
         if (!pause && !rebuild && !(entry.getData() instanceof Map<?, ?> ack && limiterName.equals(ack.get("limiter")))) {
             // Older nodes resume the stored config without acknowledging the requested limiter.
             GostDto configured = GostUtil.UpdateService(entryId, serviceName, forward.getInPort(),
@@ -658,7 +659,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             Long exitId = nodeInfo.getOutNode().getId();
             GostDto exit = pause ? GostUtil.PauseRemoteService(exitId, serviceName) : GostUtil.ResumeRemoteService(exitId, serviceName);
             rebuild = !pause && confirmedMissing(exit);
-            if (!rebuild && !isGostOperationSuccess(exit)) return R.err(operation + "出口节点 "+exitId+" 失败：" + exit.getMsg()+upgradeHint(exitId,pause));
+            if (!rebuild && !isGostOperationSuccess(exit)) return R.err(operation + "出口" + nodeLabel(exitId) + "失败：" + exit.getMsg()+upgradeHint(exitId,pause));
         }
         if (rebuild) {
             R restored = updateGostServicesWithTunnelChange(forward, forward, tunnel,
@@ -2088,6 +2089,10 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         nodes.add(tunnel.getInNodeId());
         if(Objects.equals(tunnel.getType(),TUNNEL_TYPE_TUNNEL_FORWARD))nodes.add(tunnel.getOutNodeId());
     }
+    private String nodeLabel(long nodeId) {
+        return DisplayNames.node(nodeService.getById(nodeId));
+    }
+
     private String preflight(Tunnel oldTunnel,Tunnel destination,boolean edit){
         return preflight(oldTunnel, destination, edit, null);
     }
@@ -2101,10 +2106,10 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         for(long node:nodes){
             if (!WebSocketServer.online(node)) {
                 if (pendingId != null && switches != null) switches.waiting("forward", pendingId, node, "OFFLINE");
-                return "节点 "+node+" 离线，请重连后重试";
+                return nodeLabel(node) + "离线，请重连后重试";
             }
-            if(deploying.contains(node) && intents.blocksDeployment(node))return "节点 "+node+" 有待清理资源，请等待确认；旧节点长期未确认时请升级该节点";
-            if(edit && !WebSocketServer.supportsProbe(node,"pauseReceipts"))return "请先升级节点 "+node+"，以支持逐项确认和取消后的恢复";
+            if(deploying.contains(node) && intents.blocksDeployment(node))return nodeLabel(node) + "有待清理资源，请等待确认；旧节点长期未确认时请升级该节点";
+            if(edit && !WebSocketServer.supportsProbe(node,"pauseReceipts"))return "请先升级" + nodeLabel(node) + "，以支持逐项确认和取消后的恢复";
         }
         return null;
     }

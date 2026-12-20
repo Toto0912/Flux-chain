@@ -23,6 +23,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -34,6 +35,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest
 @AutoConfigureMockMvc
+@DirtiesContext // Do not keep a second scheduler running against the same panel database.
 @Transactional
 @EnabledIfEnvironmentVariable(named="FLUXCHAIN_INTEGRATION_TESTS",matches="true")
 class ReportAccountingIntegrationTest {
@@ -273,7 +275,9 @@ class ReportAccountingIntegrationTest {
     @Resource com.admin.service.ForwardIntentService intents;
 
     @Test void detachedCleanupPersistsEachReceiptAndRequiresAdminForRetirement() throws Exception {
+        db.update("UPDATE node SET name='东京出口' WHERE id=7802");
         var rule=forwardMapper.selectById(7840L);
+        db.update("UPDATE forward SET name='游戏线路 🎮' WHERE id=7840");
         intents.detach(rule,java.util.Set.of());
         assertNull(forwardMapper.selectById(7840L));
         assertTrue(intents.blocksDeployment(7801));
@@ -283,7 +287,16 @@ class ReportAccountingIntegrationTest {
         assertEquals(8,remaining.remaining());
         assertFalse(intents.blocksDeployment(7801));
         assertTrue(intents.blocksDeployment(7802));
-        assertEquals(7840L,((Number)intents.detachedAfter(7839).get(0).get("id")).longValue());
+        var row = intents.detachedAfter(7839).get(0);
+        assertEquals(7840L, ((Number)row.get("id")).longValue());
+        assertEquals("游戏线路 🎮", row.get("ruleName"));
+        assertEquals(8, ((Number)row.get("remaining")).intValue());
+        assertEquals(7801L, ((Number)row.get("old_entry")).longValue());
+        assertEquals(List.of(7802L), row.get("pendingNodes"));
+        assertEquals(List.of(7802L), row.get("retirableNodes"));
+        assertEquals(Map.of(7802L, "东京出口"), row.get("nodeNames"));
+        assertTrue(pauses.pendingReason(7840).contains("东京出口"));
+        assertEquals("规则「游戏线路 🎮」", intents.pendingRuleLabel(7840));
         assertFalse(intents.finish(rule,new com.admin.entity.Tunnel(),null,remaining.token(),()->fail("late commit")));
         String body="{\"id\":7840,\"nodeId\":7802,\"confirmedRetired\":true}";
         mvc.perform(post("/api/v1/forward/confirm-retired").header("Authorization",JwtUtil.generateToken(users.getById(7810)))
@@ -292,6 +305,55 @@ class ReportAccountingIntegrationTest {
         mvc.perform(post("/api/v1/forward/confirm-retired").header("Authorization",JwtUtil.generateToken(admin))
             .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(jsonPath("$.code").value(0));
         assertNull(intents.operation(7840));
+        assertEquals(0, intents.detachedCount());
+    }
+
+    @Test void cleanupCountsRulesAcrossPagesAndOnlyAdminsCanReadThem() throws Exception {
+        var admin = JwtUtil.generateToken(users.getById(1));
+        var owner = JwtUtil.generateToken(users.getById(7810));
+        db.update("UPDATE node SET name='上海入口' WHERE id=7801");
+        String insert = """
+            INSERT INTO forward_operation(forward_id,token,target_tunnel,old_entry,old_exit,old_name,new_entry,new_exit,new_name)
+            VALUES(?, 'fixture', 7820, 7801, 7802, 'old', 7801, 7802, 'old')
+            """;
+        db.update(insert, 7841); // The attached intent must not count.
+        for (int i=0; i<101; i++) db.update(insert, 90000+i);
+        for (String endpoint : List.of("/pending-cleanup", "/pending-cleanup/count")) {
+            mvc.perform(get("/api/v1/forward" + endpoint).header("Authorization", owner))
+                    .andExpect(jsonPath("$.code").value(403));
+        }
+        mvc.perform(get("/api/v1/forward/pending-cleanup/count").header("Authorization", admin))
+                .andExpect(jsonPath("$.data").value(101));
+        mvc.perform(get("/api/v1/forward/pending-cleanup").header("Authorization", admin))
+                .andExpect(jsonPath("$.data.length()").value(100))
+                .andExpect(jsonPath("$.data[0].ruleName").isEmpty())
+                .andExpect(jsonPath("$.data[0].retirableNodes.length()").value(2))
+                .andExpect(jsonPath("$.data[0].nodeNames['7801']").value("上海入口"));
+        mvc.perform(get("/api/v1/forward/pending-cleanup").param("after","90099").header("Authorization", admin))
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].id").value(90100));
+        intents.detach(forwardMapper.selectById(7841L), java.util.Set.of());
+        assertEquals(102, intents.detachedCount());
+        assertEquals("same-display-name", intents.detachedAfter(0).get(0).get("ruleName"));
+    }
+
+    @Resource com.admin.service.nft.EngineSwitchService switchTasks;
+
+    @Test void engineReceiptsAndOfflineWarningsReferToNodeNames() throws Exception {
+        db.update("UPDATE node SET name='广州入口' WHERE id=7801");
+        db.update("UPDATE node SET name='日本出口' WHERE id=7802");
+        mvc.perform(post("/api/v1/forward/delete").header("Authorization", JwtUtil.generateToken(users.getById(7810)))
+                .contentType(MediaType.APPLICATION_JSON).content("{\"id\":7840}"))
+                .andExpect(jsonPath("$.msg").value(org.hamcrest.Matchers.containsString("节点「广州入口」离线")));
+        switchTasks.begin("forward",7840,true,1L);
+        db.update("""
+                UPDATE engine_switch SET node_details='{"7802":{"nodeId":7802,"retired":false,"resources":[]}}'
+                WHERE owner_kind='forward' AND owner_id=7840
+                """);
+        switchTasks.waiting("forward",7840,7801,"OFFLINE");
+        var task=switchTasks.list("forward",List.of(7840L)).get(7840L);
+        assertEquals("广州入口",task.getJSONObject("waiting").getString("nodeName"));
+        assertEquals("日本出口",task.getJSONArray("nodes").getJSONObject(0).getString("nodeName"));
     }
 
     @Test void candidateProtectsTunnelSettingsAndSyncReportsOnlyFailedRule() throws Exception {
@@ -313,7 +375,9 @@ class ReportAccountingIntegrationTest {
         }
         List<JSONObject> commands=new ArrayList<>();modernPeer(7801,commands);
         mvc.perform(post("/api/v1/tunnel/update").header("Authorization",jwt).contentType(MediaType.APPLICATION_JSON).content(body))
-            .andExpect(jsonPath("$.msg").value(org.hamcrest.Matchers.endsWith("[7842]")));
+            .andExpect(jsonPath("$.msg").value("隧道已保存，以下规则待同步：规则「sync」"))
+            .andExpect(jsonPath("$.data.pending.length()").value(1))
+            .andExpect(jsonPath("$.data.pending[0]").value(7842));
         for(int id:List.of(7840,7843))assertTrue(commands.stream().anyMatch(c->c.toJSONString().contains(id+"_7810_7830")));
     }
 
@@ -333,7 +397,8 @@ class ReportAccountingIntegrationTest {
         rejectCommand=c->"PauseService".equals(c.getString("type")) && c.toJSONString().contains("_tcp");
         pauses.mark(7810,null);pauses.pausePending(7840);
         assertEquals(-2,db.queryForObject("SELECT status FROM forward WHERE id=7840",Integer.class));
-        assertTrue(pauses.pendingReason(7840L).contains("7801 旧节点无法逐项确认"));
+        assertTrue(pauses.pendingReason(7840L).contains("节点「fixture」 旧节点无法逐项确认"));
+        assertFalse(pauses.pendingReason(7840L).contains("7801"));
         entry.getAttributes().put("pauseReceipts",true);
         pauses.pausePending(7840);
         assertEquals(0,db.queryForObject("SELECT status FROM forward WHERE id=7840",Integer.class));
@@ -375,7 +440,8 @@ class ReportAccountingIntegrationTest {
         } finally {busy.remove(7801L);}
         pauses.pausePending(7840);
         assertTrue(retries.get(7840L)>System.currentTimeMillis());
-        assertTrue(pauses.pendingReason(7840L).contains("7801"));
+        assertTrue(pauses.pendingReason(7840L).contains("节点「fixture」 离线"));
+        assertFalse(pauses.pendingReason(7840L).contains("7801"));
         peer(7801,new ArrayList<>());
         pauses.pausePending(7840);
         assertFalse(retries.containsKey(7840L));
@@ -1188,6 +1254,8 @@ class ReportAccountingIntegrationTest {
         var data = partial.getJSONObject("data");
         assertEquals(List.of(7840),data.getJSONArray("synced"));
         assertEquals(List.of(7841),data.getJSONArray("pending"));
+        assertEquals("same-display-name", data.getJSONObject("ruleNames").getString("7840"));
+        assertEquals("same-display-name", data.getJSONObject("ruleNames").getString("7841"));
         assertEquals(7870,db.queryForObject("SELECT speed_id FROM user_tunnel WHERE id=7830",Integer.class));
         modernPeer(7801,sent);
         var retried = adminGrant("tunnel/user/update",form,admin);

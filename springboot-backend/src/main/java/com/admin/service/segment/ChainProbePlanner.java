@@ -132,7 +132,7 @@ public final class ChainProbePlanner {
         long expected = 1;
         for (var group : groups) {
             expected *= group.getNodeIds().size();
-            for (long node : group.getNodeIds()) if (nodes.put(node, "节点 " + node) != null) invalid = true;
+            for (long node : group.getNodeIds()) if (nodes.put(node, "未命名节点") != null) invalid = true;
         }
         if (expected != routes.size() || depth == 0 || targets.isEmpty()) invalid = true;
         int current = Objects.requireNonNullElse(c.getSelectedPathIndex(), 0);
@@ -166,7 +166,7 @@ public final class ChainProbePlanner {
                 if (host != null && host.startsWith("[") && host.endsWith("]") && host.contains(":")) {
                     host = host.substring(1, host.length() - 1);
                 }
-                nodes.put(node, hop.getString("nodeName") == null ? "节点 " + node : hop.getString("nodeName"));
+                nodes.put(node, hop.getString("nodeName") == null ? "未命名节点" : hop.getString("nodeName"));
                 int port = hop.getIntValue("port");
                 String name = "fcx_" + c.getId() + "_" + node;
                 String suffix = "";

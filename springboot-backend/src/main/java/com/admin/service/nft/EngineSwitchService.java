@@ -1,5 +1,6 @@
 package com.admin.service.nft;
 
+import com.admin.common.utils.DisplayNames;
 import com.admin.common.dto.GostDto;
 import com.admin.common.utils.WebSocketServer;
 import com.alibaba.fastjson2.JSON;
@@ -167,6 +168,7 @@ public class EngineSwitchService {
     public Map<Long, JSONObject> list(String kind, Collection<Long> owners) {
         if (owners.isEmpty() || !ready(kind)) return Map.of();
         Map<Long, JSONObject> out = new HashMap<>();
+        var receipts = new ArrayList<JSONObject>();
         var ids = new ArrayList<>(owners);
         for (int i = 0; i < ids.size(); i += 500) {
             List<Object> params = new ArrayList<>();
@@ -181,6 +183,7 @@ public class EngineSwitchService {
                 nodes.remove("waiting");
                 for (String node : nodes.keySet()) {
                     JSONObject info = nodes.getJSONObject(node);
+                    receipts.add(info);
                     if (pending && !info.getBooleanValue("retired") && !WebSocketServer.online(info.getLongValue("nodeId"))) {
                         info.put("problem", "OFFLINE");
                     }
@@ -193,11 +196,17 @@ public class EngineSwitchService {
                 if (pending && waiting != null && Objects.equals(waiting.getString("phase"), task.getString("phase"))) {
                     if (!WebSocketServer.online(waiting.getLongValue("nodeId"))) waiting.put("problem", "OFFLINE");
                     else if ("OFFLINE".equals(waiting.getString("problem"))) waiting.put("problem", "UNCONFIRMED");
+                    receipts.add(waiting);
                     task.put("waiting", waiting);
                 }
                 out.put(owner, task);
             }, params.toArray());
         }
+        // Resolve only the nodes of the authorized owners, without a per-receipt lookup.
+        var nodeIds = new LinkedHashSet<Long>();
+        for (var info : receipts) nodeIds.add(info.getLongValue("nodeId"));
+        var names = DisplayNames.nodeNames(db, nodeIds);
+        for (var info : receipts) info.put("nodeName", names.get(info.getLongValue("nodeId")));
         return out;
     }
 }

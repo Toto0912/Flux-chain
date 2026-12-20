@@ -118,7 +118,8 @@ CREATE TABLE IF NOT EXISTS forward_operation (
   operation_type varchar(16) NOT NULL DEFAULT 'deploy',
   engine_op_id varchar(128) NULL,
   new_targets longtext, new_health longtext,
-  switch_config LONGTEXT NULL
+  switch_config LONGTEXT NULL,
+  rule_name VARCHAR(100) NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- Earlier intents cannot distinguish a removal from an interrupted deployment.
@@ -134,6 +135,11 @@ PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 -- Hold the GOST candidate while the last nftables usage batch is in flight.
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_operation' AND column_name='switch_config'),
  'SELECT 1','ALTER TABLE forward_operation ADD COLUMN switch_config LONGTEXT NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+-- old_name/new_name identify node services. Keep the user-facing name after detaching a rule.
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_operation' AND column_name='rule_name'),
+ 'SELECT 1','ALTER TABLE forward_operation ADD COLUMN rule_name VARCHAR(100) CHARACTER SET utf8mb4 NULL');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 -- Existing 1.1.7 development installations may already have the intent table.

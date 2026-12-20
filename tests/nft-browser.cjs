@@ -82,6 +82,34 @@ const start = require("./segmented-topology.cjs");
     await page.getByText(/协议设置不完整/).first().waitFor();
     assert(await page.getByLabel("屏蔽 HTTP").isDisabled());
     console.log("protocol switches, themes, missing settings, offline and unconfirmed response passed");
+    // The badge counts detached rules, including those beyond the first page.
+    const ok = (route, data) => route.fulfill({ json: { code: 0, data } });
+    let count = 0;
+    await page.route("**/forward/list", route => ok(route, []));
+    await page.route("**/tunnel/user/tunnel", route => ok(route, []));
+    await page.route("**/forward/pending-cleanup/count", route => ok(route, count));
+    await page.route("**/forward/pending-cleanup?after=*", route => ok(route, [{
+      id: 93200, ruleName: "广州游戏专线", pendingNodes: [7801, 7802], retirableNodes: [7801],
+      nodeNames: { 7801: "广州入口", 7802: "东京出口" },
+    }]));
+    const cleanup = page.getByRole("button", { name: /^节点清理记录/ });
+    const badge = cleanup.locator("..").locator(":scope > span");
+    await page.goto(new URL("/forward", url).href);
+    await cleanup.waitFor();
+    assert.equal(await badge.count(), 0);
+    for (const [total, expected] of [[1, "1"], [99, "99"], [100, "99+"], [101, "99+"]]) {
+      count = total;
+      await page.reload();
+      await page.getByRole("button", { name: `节点清理记录，共 ${total} 条` }).waitFor();
+      assert.equal(await badge.textContent(), expected);
+    }
+    await cleanup.click();
+    await page.getByText("节点清理记录（101 条）").waitFor();
+    await page.getByText("规则「广州游戏专线」 · 等待节点清理").waitFor();
+    await page.getByRole("button", { name: "确认节点「广州入口」退役" }).waitFor();
+    await page.getByText("节点「东京出口」", { exact: true }).waitFor();
+    assert.doesNotMatch(await page.locator("body").innerText(), /93200|7801|7802/);
+    console.log("cleanup badge boundaries, exact total and named confirmations passed");
     assert.deepEqual(errors, []);
     console.log("DRAINING badge and recovery action passed");
   } finally {

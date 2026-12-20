@@ -1,5 +1,6 @@
 package com.admin.service;
 
+import com.admin.common.utils.DisplayNames;
 import com.admin.common.annotation.SerializeNodePorts;
 import com.admin.common.lang.R;
 import com.admin.entity.Forward;
@@ -8,6 +9,8 @@ import com.admin.entity.UserTunnel;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
 import com.admin.mapper.ForwardMapper;
 import com.admin.common.exception.ForwardValidationException;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -17,6 +20,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
+import org.springframework.jdbc.core.ColumnMapRowMapper;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -52,9 +56,13 @@ public class ForwardIntentService {
     public record ResourceKey(long node,String name,boolean chain) {}
     public record CleanupResource(int bit, ResourceKey key) {}
     public List<CleanupResource> resources(Operation op) {
+        return resources(op.previous(), op.candidate());
+    }
+
+    private List<CleanupResource> resources(End previous, End candidate) {
         var keys = new LinkedHashMap<ResourceKey,Integer>();
         int shift = 0;
-        for (End end : List.of(op.previous(),op.candidate())) {
+        for (End end : List.of(previous, candidate)) {
             keys.putIfAbsent(new ResourceKey(end.entry(),end.name()+"_tcp",false),1 << shift);
             keys.putIfAbsent(new ResourceKey(end.entry(),end.name()+"_udp",false),2 << shift);
             if (end.exit()!=null) {
@@ -66,16 +74,64 @@ public class ForwardIntentService {
         return keys.entrySet().stream().map(e->new CleanupResource(e.getValue(),e.getKey())).toList();
     }
 
-    public List<Long> offlineRemaining(long id) {
-        Operation op = operation(id);
-        if (op == null) return List.of();
-        return resources(op).stream().filter(r -> (r.bit() & op.remaining()) != 0).map(r -> r.key().node()).distinct()
-                .filter(n -> !com.admin.common.utils.WebSocketServer.online(n)).toList();
+    private List<Long> remainingNodes(End previous, End candidate, int mask) {
+        return resources(previous, candidate).stream().filter(r -> (r.bit() & mask) != 0)
+                .map(r -> r.key().node()).distinct().toList();
     }
 
-    public List<java.util.Map<String,Object>> detachedAfter(long after) {
-        return db.queryForList("SELECT op.forward_id AS id, op.old_entry,op.old_exit,op.old_name,op.new_entry,op.new_exit,op.new_name,op.remaining "+
-            "FROM forward_operation op LEFT JOIN forward f ON f.id=op.forward_id WHERE f.id IS NULL AND op.forward_id>? ORDER BY op.forward_id LIMIT 100",after);
+    private List<Long> offline(List<Long> nodes) {
+        return nodes.stream().filter(n -> !com.admin.common.utils.WebSocketServer.online(n)).toList();
+    }
+
+    public List<Long> offlineRemaining(long id) {
+        Operation op = operation(id);
+        return op == null ? List.of() : offline(remainingNodes(op.previous(), op.candidate(), op.remaining()));
+    }
+
+    public long detachedCount() {
+        return db.queryForObject("""
+                SELECT COUNT(*) FROM forward_operation op LEFT JOIN forward f ON f.id=op.forward_id
+                WHERE f.id IS NULL
+                """, Long.class);
+    }
+
+    public List<Map<String, Object>> detachedAfter(long after) {
+        // Read endpoints and mask in one snapshot. Keep the original API fields for older clients.
+        record Pending(Map<String, Object> row, List<Long> nodes) {}
+        var columns = new ColumnMapRowMapper();
+        var ids = new LinkedHashSet<Long>();
+        var page = db.query("""
+                SELECT op.forward_id AS id, op.rule_name AS ruleName, t.name AS tunnelName, op.remaining,
+                       op.old_entry, op.old_exit, op.old_name, op.new_entry, op.new_exit, op.new_name
+                FROM forward_operation op LEFT JOIN forward f ON f.id=op.forward_id
+                LEFT JOIN tunnel t ON t.id=op.target_tunnel
+                WHERE f.id IS NULL AND op.forward_id>? ORDER BY op.forward_id LIMIT 100
+                """, (rs, i) -> {
+            End previous = new End(rs.getLong("old_entry"), rs.getObject("old_exit", Long.class), rs.getString("old_name"));
+            End candidate = new End(rs.getLong("new_entry"), rs.getObject("new_exit", Long.class), rs.getString("new_name"));
+            var nodes = remainingNodes(previous, candidate, rs.getInt("remaining"));
+            ids.addAll(nodes);
+            return new Pending(columns.mapRow(rs, i), nodes);
+        }, after);
+        var names = DisplayNames.nodeNames(db, ids);
+        for (var pending : page) {
+            var labels = new LinkedHashMap<Long, String>();
+            for (Long id : pending.nodes()) {
+                if (names.containsKey(id)) labels.put(id, names.get(id));
+            }
+            pending.row().put("nodeNames", labels);
+            pending.row().put("pendingNodes", pending.nodes());
+            pending.row().put("retirableNodes", offline(pending.nodes()));
+        }
+        return page.stream().map(Pending::row).toList();
+    }
+
+    public String pendingRuleLabel(long id) {
+        var names = db.queryForList("""
+                SELECT COALESCE(f.name, op.rule_name) FROM forward_operation op
+                LEFT JOIN forward f ON f.id=op.forward_id WHERE op.forward_id=?
+                """, String.class, id);
+        return DisplayNames.rule(names.isEmpty() ? null : names.get(0));
     }
     public boolean ownerExists(long owner){
         return db.queryForObject("SELECT EXISTS(SELECT 1 FROM user WHERE id=?)",Integer.class,owner)!=0;
@@ -156,7 +212,11 @@ public class ForwardIntentService {
         }
         int mask=0;
         for(CleanupResource r:resources(op)) if(!retired.contains(r.key().node())) mask |= r.bit() & op.remaining();
-        db.update("UPDATE forward_operation SET remaining=? WHERE forward_id=? AND token=?",mask,rule.getId(),op.token());
+        // Snapshot the locked row, including when an earlier deployment already owns the intent.
+        db.update("""
+                UPDATE forward_operation op JOIN forward f ON f.id=op.forward_id
+                SET op.remaining=?, op.rule_name=f.name WHERE op.forward_id=? AND op.token=?
+                """, mask, rule.getId(), op.token());
         if(forwards.deleteById(rule.getId())!=1)throw new IllegalStateException("forward deletion lost");
         if(mask==0)forgetDetached(rule.getId(),op.token());
     }

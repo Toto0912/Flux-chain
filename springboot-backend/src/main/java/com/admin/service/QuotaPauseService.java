@@ -1,5 +1,6 @@
 package com.admin.service;
 
+import com.admin.common.utils.DisplayNames;
 import com.admin.common.dto.GostDto;
 import com.admin.common.utils.GostUtil;
 import com.admin.entity.*;
@@ -204,7 +205,8 @@ public class QuotaPauseService {
     private Result unconfirmed(long node,GostDto ack,java.util.Set<String> issues){
         boolean online=com.admin.common.utils.WebSocketServer.online(node);
         boolean legacy=online && !com.admin.common.utils.WebSocketServer.supportsProbe(node,"pauseReceipts");
-        issues.add("节点 "+node+(online?(legacy?" 旧节点无法逐项确认":" 未确认"):" 离线")+"，应答码 "+(ack==null || ack.getCode()==null?"无":ack.getCode()));
+        String label = DisplayNames.nodeLabel(DisplayNames.nodeNames(db, List.of(node)).get(node));
+        issues.add(label + (online?(legacy?" 旧节点无法逐项确认":" 未确认"):" 离线")+"，应答码 "+(ack==null || ack.getCode()==null?"无":ack.getCode()));
         if(!online)return Result.FAILED;
         return com.admin.common.utils.WebSocketServer.supportsProbe(node,"pauseReceipts")?Result.FAILED:Result.LEGACY;
     }

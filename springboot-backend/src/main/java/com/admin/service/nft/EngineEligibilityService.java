@@ -1,5 +1,6 @@
 package com.admin.service.nft;
 
+import com.admin.common.utils.DisplayNames;
 import com.alibaba.fastjson2.JSONObject;
 import com.admin.common.dto.ForwardChainDto;
 import com.admin.common.dto.ForwardDto;
@@ -325,12 +326,12 @@ public class EngineEligibilityService {
             String role = (i == hopCount - 1) ? "exit" : "relay";
             for (Long nid : dto.getHops().get(i).getNodeIds()) {
                 if (!seen.add(nid)) {
-                    res.reject("POLICY_CONFLICT", "节点 #" + nid + " 在入口或跳点中重复出现，禁止环路");
+                    res.reject("POLICY_CONFLICT", DisplayNames.node(nodes.get(nid)) + "在入口或跳点中重复出现，禁止环路");
                     continue;
                 }
                 Node n = nodes.get(nid);
                 if (n != null && ChainPlanCompiler.literalFamily(n.getServerIp()) != family) {
-                    res.reject("FAMILY_MISMATCH", "节点 #" + nid + " 需要同地址族的转发 IP");
+                    res.reject("FAMILY_MISMATCH", DisplayNames.node(n) + "需要同地址族的转发 IP");
                 }
                 NodeCheckDetail nd = checkNodeForNft(n, role, family, dto.getStrategy(), bizPorts, prbPorts, occupied);
                 if (tcpProbe) requireNftProbe(nd, n);

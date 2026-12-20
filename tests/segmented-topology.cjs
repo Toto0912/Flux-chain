@@ -168,7 +168,7 @@ function start(port = 0) {
             res.end(JSON.stringify(data == null ? { code: -1, msg: "只读验收环境" } : { code: 0, data }));
             return;
         }
-        if (route === "/forward-chain" || route === "/node" || route === "/") {
+        if (route === "/forward-chain" || route === "/forward" || route === "/node" || route === "/") {
             const html = fs.readFileSync(path.join(dist, "index.html"), "utf8");
             // Local fixture identity has no valid signature. It is accepted only by this static preview.
             const payload = Buffer.from(

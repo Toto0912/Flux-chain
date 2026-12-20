@@ -361,7 +361,7 @@ export default function TunnelPage() {
   const getNodeName = (nodeId?: number): string => {
     if (!nodeId) return '-';
     const node = nodes.find(n => n.id === nodeId);
-    return node ? node.name : `节点${nodeId}`;
+    return node?.name || "节点名称未记录";
   };
 
   // 获取状态显示

@@ -1,5 +1,6 @@
 package com.admin.service.nft;
 
+import com.admin.common.utils.DisplayNames;
 import com.admin.common.dto.GostDto;
 import com.admin.common.lang.R;
 import com.admin.common.utils.WebSocketServer;
@@ -519,7 +520,7 @@ public class EngineDeploymentService {
             }
             if (!reservationService.reservePorts("forward", forward.getId(), opId,
                     Map.of(inNode.getId(), List.of(forward.getInPort())), "PREPARING")) {
-                throw new PreparationConflict("PORT_IN_USE: 节点 #" + inNode.getId() + " 端口 " + forward.getInPort() + " 已被预留");
+                throw new PreparationConflict("PORT_IN_USE: " + DisplayNames.node(inNode) + "端口 " + forward.getInPort() + " 已被预留");
             }
             if (forwardMapper != null && forwardMapper.update(null, new UpdateWrapper<Forward>()
                     .eq("id", forward.getId()).eq("status", -3)
@@ -774,7 +775,7 @@ public class EngineDeploymentService {
             if (reservationService != null) {
                 Map<Long, Collection<Integer>> portMap = Map.of(inNode.getId(), List.of(forward.getInPort()));
                 if (!reservationService.reservePorts("forward", forward.getId(), opId, portMap, "PREPARING")) {
-                    throw new PreparationConflict("PORT_IN_USE: 节点 #" + inNode.getId() + " 端口 " + forward.getInPort() + " 已被预留");
+                    throw new PreparationConflict("PORT_IN_USE: " + DisplayNames.node(inNode) + "端口 " + forward.getInPort() + " 已被预留");
                 }
             }
             if (forwardMapper != null && forwardMapper.update(null, new UpdateWrapper<Forward>()
@@ -868,7 +869,7 @@ public class EngineDeploymentService {
             }
             if (switches != null && "migrate_to_nft".equals(opKind))
                 switches.missingReply("forward", forward.getId(), inNode.getId(), resp);
-            return R.err(202, "节点 #" + inNode.getId() + " 下发结果待核实，请勿重复保存：" + errMsg);
+            return R.err(202, DisplayNames.node(inNode) + "下发结果待核实，请勿重复保存：" + errMsg);
         }
 
         if (outcome.status == OutcomeStatus.FAILED) {
@@ -1045,22 +1046,22 @@ public class EngineDeploymentService {
             bumpOwnerFloor("forward",id,revision,epoch+1,System.currentTimeMillis());
         }
         if (accountingService != null) accountingService.freezeBindingsForOwner("forward",id);
-        List<String> pending = new ArrayList<>();
+        Map<Long, String> pending = new LinkedHashMap<>();
         for (var node : byNode.entrySet()) {
             List<String> ids = node.getValue().stream().distinct().toList();
             if (!draining) {
                 GostDto fence = fenceForIds(node.getKey(), "forward", id, ids, revision, epoch + 1);
                 if (!confirmedFence(fence, ids)) {
-                    pending.add("节点 #" + node.getKey() + " 等待阻断确认");
+                    pending.put(node.getKey(), "等待阻断确认");
                     if (switching && switches != null)
                         switches.receipt("forward", id, node.getKey(), inspectRetireResponse(fence, List.of()));
                     continue;
                 }
             }
             R result = retireForwardResources(id, node.getKey(), ids, true, false);
-            if (result.getCode() != 0) pending.add("节点 #" + node.getKey() + " " + result.getMsg());
+            if (result.getCode() != 0) pending.put(node.getKey(), result.getMsg());
         }
-        if (!pending.isEmpty()) return R.err(202, String.join("；", pending));
+        if (!pending.isEmpty()) return R.err(202, nodeMessages(pending));
         if (resourceMapper.selectCount(new QueryWrapper<EngineResource>()
                 .eq("owner_kind","forward").eq("owner_id",id)) != 0) return R.err(202,"等待全部节点确认回收");
         if (operationMapper != null) operationMapper.update(null,new UpdateWrapper<EngineOperation>()
@@ -1069,6 +1070,27 @@ public class EngineDeploymentService {
                 .set("phase",PHASE_ROLLED_BACK).set("updated_at",System.currentTimeMillis()));
         if (reservationService != null) reservationService.releaseByOwner("forward",id);
         return R.ok();
+    }
+
+    private Map<Long, String> nodeNames(Collection<Long> ids) {
+        Map<Long, String> names = new HashMap<>();
+        if (nodeMapper != null && !ids.isEmpty()) {
+            for (Node node : nodeMapper.selectBatchIds(ids)) {
+                names.put(node.getId(), node.getName());
+            }
+        }
+        return names;
+    }
+
+    private String nodeLabel(long id) {
+        return DisplayNames.nodeLabel(nodeNames(List.of(id)).get(id));
+    }
+
+    private String nodeMessages(Map<Long, String> pending) {
+        var names = nodeNames(pending.keySet());
+        var text = new StringJoiner("；");
+        pending.forEach((id, reason) -> text.add(DisplayNames.nodeLabel(names.get(id)) + "：" + reason));
+        return text.toString();
     }
 
     public R retireForward(long forwardId, long nodeId, boolean deleteConntrack) {
@@ -1199,29 +1221,11 @@ public class EngineDeploymentService {
         List<EngineOperationNode> nodes = operationNodeMapper != null
                 ? operationNodeMapper.selectList(new QueryWrapper<EngineOperationNode>().eq("op_id", opId))
                 : Collections.emptyList();
-        if (nodeMapper != null && nodes != null && !nodes.isEmpty()) {
-            Set<Long> nodeIds = new LinkedHashSet<>();
-            for (EngineOperationNode n : nodes) {
-                if (n != null && n.getNodeId() != null) {
-                    nodeIds.add(n.getNodeId());
-                }
-            }
-            if (!nodeIds.isEmpty()) {
-                List<Node> foundNodes = nodeMapper.selectBatchIds(nodeIds);
-                Map<Long, String> namesById = new HashMap<>();
-                if (foundNodes != null) {
-                    for (Node nd : foundNodes) {
-                        if (nd != null && nd.getId() != null) {
-                            namesById.put(nd.getId(), nd.getName());
-                        }
-                    }
-                }
-                for (EngineOperationNode n : nodes) {
-                    if (n != null && n.getNodeId() != null) {
-                        n.setNodeName(namesById.get(n.getNodeId()));
-                    }
-                }
-            }
+        if (nodes != null && !nodes.isEmpty()) {
+            var ids = new LinkedHashSet<Long>();
+            for (var node : nodes) if (node != null && node.getNodeId() != null) ids.add(node.getNodeId());
+            var names = nodeNames(ids);
+            for (var node : nodes) if (node != null) node.setNodeName(names.get(node.getNodeId()));
         }
         String desiredEngine = null;
         String effectiveEngine = null;
@@ -1657,7 +1661,7 @@ public class EngineDeploymentService {
                     reservationService.updatePhaseByReservationId(opId, "UNCONFIRMED");
                 }
                 if (switches != null) switches.missingReply("chain", chain.getId(), nid, resp);
-                return R.err(202, "节点 #" + nid + " 结果待核实，系统正在自动对账：" + outcome.message);
+                return R.err(202, nodeLabel(nid) + "结果待核实，系统正在自动对账：" + outcome.message);
             }
 
             if (outcome.status == OutcomeStatus.FAILED) {
@@ -1683,7 +1687,7 @@ public class EngineDeploymentService {
                 } else {
                     updateParentOperation(opId, PHASE_APPLY_UNCONFIRMED, CAT_CLEANUP_PENDING,
                             outcome.message + "（部分候选清理待确认）", now + 1000L, 1, now);
-                    return R.err(202, "节点 #" + nid + " 失败，部分下游候选待核实清理");
+                    return R.err(202, nodeLabel(nid) + "部署失败，部分下游候选待核实清理");
                 }
             }
 
@@ -1787,7 +1791,7 @@ public class EngineDeploymentService {
             GostDto resp = sendLifecycle(nid, req, "NftFenceService");
             if (!confirmedFence(resp,byNode.get(nid))) {
                 if (switches != null) switches.receipt("chain", chain.getId(), nid, inspectRetireResponse(resp, List.of()));
-                return R.err(202, "节点 " + nid + " 等待阻断确认");
+                return R.err(202, nodeLabel(nid) + "等待阻断确认");
             }
             resourceMapper.update(null, new UpdateWrapper<EngineResource>()
                     .eq("owner_kind", "chain").eq("owner_id", chain.getId()).eq("node_id", nid)
@@ -1837,7 +1841,7 @@ public class EngineDeploymentService {
         Collections.sort(rest);
         order.addAll(rest);
 
-        List<String> pendingMessages = new ArrayList<>();
+        Map<Long, String> pendingMessages = new LinkedHashMap<>();
         long now = System.currentTimeMillis();
         for (Long nid : order) {
             List<String> rids = byNode.get(nid);
@@ -1866,11 +1870,11 @@ public class EngineDeploymentService {
                         .set("state", "draining").set("updated_at", now));
             }
             if (!check.allConfirmed) {
-                pendingMessages.add("节点 #" + nid + ": " + check.message);
+                pendingMessages.put(nid, check.message);
             }
         }
         if (!pendingMessages.isEmpty()) {
-            return R.err(202, String.join("；", pendingMessages));
+            return R.err(202, nodeMessages(pendingMessages));
         }
         Integer remaining = resourceMapper.selectCount(new QueryWrapper<EngineResource>()
                 .eq("owner_kind", "chain").eq("owner_id", chainId));
@@ -2091,7 +2095,7 @@ public class EngineDeploymentService {
             else {
                 failed++;
                 if (firstProblem == null && result != null)
-                    firstProblem = "转发 #" + f.getId() + " " + result.getMsg();
+                    firstProblem = DisplayNames.rule(f.getName()) + "：" + result.getMsg();
             }
         }
         for (ForwardChain chain : affectedChains(nodeId)) {
@@ -2103,7 +2107,7 @@ public class EngineDeploymentService {
             else if (result != null && result.getCode() == 202) waiting++;
             else {
                 failed++;
-                if (firstProblem == null && result != null) firstProblem = "转发链 #" + chain.getId() + " " + result.getMsg();
+                if (firstProblem == null && result != null) firstProblem = DisplayNames.chain(chain.getName()) + "：" + result.getMsg();
             }
         }
         if (waiting > 0 && failed == 0) return R.err(202, "已有 " + waiting + " 条规则正在迁回 GOST，完成后请再次确认关闭");
@@ -2511,7 +2515,7 @@ public class EngineDeploymentService {
                 if (items.isEmpty() || !sendFenceForIds(Long.parseLong(key),"chain",op.getOwnerId(),
                         extractResourceIds(items),op.getRev(),chain==null ? op.getPolicyEpoch(): Math.max(chain.getPolicyEpoch(),op.getPolicyEpoch()))
                         || !abortChainNode(op.getOwnerId(), Long.parseLong(key), items))
-                    throw new IllegalStateException("等待清理失败候选，节点 " + key);
+                    throw new IllegalStateException(nodeLabel(Long.parseLong(key)) + "等待清理失败的候选资源");
             }
             if (reservationService != null) reservationService.releaseByReservationId(op.getOpId());
             if (accountingService!=null && plan.getString("entryBindingId")!=null)
@@ -2557,7 +2561,7 @@ public class EngineDeploymentService {
             InspectCheck check = inspectNodeResources(node,"chain",chain.getId(),op.getOpId(),ids,op.getRev(),op.getPolicyEpoch());
             if (!check.allPresent && !check.prepared && !check.nonePresent && check.replayAction == null
                     && !(automatic && check.allStopped && !check.forbiddenStop))
-                throw new IllegalStateException("节点 " + node + " 等待完整回读");
+                throw new IllegalStateException(nodeLabel(node) + "等待完整回读");
             observed.put(node,check);
         }
         if (automatic) {
@@ -2612,7 +2616,7 @@ public class EngineDeploymentService {
                                 "节点明确拒绝重放，等待回收",System.currentTimeMillis()+1000,attempt,now);
                         return R.err(202,"等待清理失败候选");
                     }
-                    if (result.status!=OutcomeStatus.CONFIRMED) throw new IllegalStateException("节点 " + node + " 等待确认");
+                    if (result.status!=OutcomeStatus.CONFIRMED) throw new IllegalStateException(nodeLabel(node) + "等待确认");
                     check.actualDigest = result.actualDigest;
                     recordCommand(command,op.getOpId(),node,action,"0",session,digest,PHASE_CONFIRMED,null,null,attempt,0,resp,now);
                 }
@@ -3046,7 +3050,7 @@ public class EngineDeploymentService {
                             || st.getBooleanValue("fenced") == expectActive
                             || (expectActive && (st.getLongValue("leaseRemaining") <= 0 || st.getLongValue("leaseRemaining") > maxLeaseSec))) {
                         return new Outcome(OutcomeStatus.UNCONFIRMED, "READBACK_MISMATCH",
-                                "节点回读未完整确认资源 " + rid, digest);
+                                "节点回读未完整确认所有资源", digest);
                     }
                 }
             }

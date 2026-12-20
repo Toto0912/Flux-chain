@@ -1,5 +1,6 @@
 import { SwitchProgress, checkedSwitch, type SwitchTask } from "@/components/engine-switch-progress";
 import { isAdmin } from "@/utils/auth";
+import { useForwardCleanup } from "@/components/forward-cleanup";
 import { writeClipboard } from '@/utils/clipboard';
 import { normalizeTarget, validTarget } from '@/utils/fields';
 import { useState, useEffect, useMemo, useRef } from "react";
@@ -42,8 +43,6 @@ import {
   updateForward, 
   deleteForward,
   forceDeleteForward,
-  detachedForwards,
-  retireForwardNode,
   userTunnel, 
   pauseForwardService,
   resumeForwardService,
@@ -191,12 +190,7 @@ const isAutoRecovering = (rule: Forward) =>
 
 export default function ForwardPage() {
   const [loading, setLoading] = useState(true);
-  const [cleanupRows,setCleanupRows] = useState<{id:number; retirableNodes:number[]}[] | null>(null);
-  const loadCleanup = async (after=0) => {
-    const res = await detachedForwards(after);
-    if (res.code !== 0) { toast.error(res.msg || '读取清理进度失败'); return; }
-    setCleanupRows(previous => after ? [...(previous||[]),...(res.data||[])] : res.data||[]);
-  };
+  const cleanup = useForwardCleanup(isAdmin());
   const latestListRequest = useRef(0);
   const [pendingDeletes, setPendingDeletes] = useState<number[]>([]);
   const [forwards, setForwards] = useState<Forward[]>([]);
@@ -644,10 +638,11 @@ export default function ForwardPage() {
           toast.error(res.msg || '删除失败');
           return;
         }
-        const confirmed = window.confirm(`常规删除失败：${res.msg || '删除失败'}\n\n是否需要强制删除？\n\n⚠️ 注意：规则会从列表移除，面板将继续清理尚未确认的节点资源。`);
+        const confirmed = window.confirm(`常规删除失败：${res.msg || '删除失败'}\n\n是否强制删除规则「${forwardToDelete.name}」？\n\n⚠️ 注意：规则会从列表移除，面板将继续清理尚未确认的节点资源。`);
         if (confirmed) {
           const forceRes = await forceDeleteForward(forwardToDelete.id);
           if (forceRes.code === 0) {
+            cleanup.refresh();
             toast.success(typeof forceRes.data === 'string' ? forceRes.data : '规则已移除');
             setDeleteModalOpen(false);
             loadData();
@@ -1374,9 +1369,12 @@ export default function ForwardPage() {
                 {statusDisplay.text}
               </Chip>
               {forward.recoveryEligible && isAdmin() && <Button size="sm" onPress={async () => {
-                if (!window.confirm("移除面板记录并保留未确认节点的后台清理任务？")) return;
+                if (!window.confirm(`移除规则「${forward.name}」并保留未确认节点的后台清理任务？`)) return;
                 const response = await forceDeleteForward(forward.id);
-                if (response.code === 0) await loadData(false); else toast.error(response.msg || "恢复操作失败");
+                if (response.code === 0) {
+                  cleanup.refresh();
+                  await loadData(false);
+                } else toast.error(response.msg || "恢复操作失败");
               }}>处理待删除规则</Button>}
             </div>
           </div>
@@ -1571,32 +1569,14 @@ export default function ForwardPage() {
               )}
             </Button>
 
-            {isAdmin() && (
-              <div className="relative inline-flex group">
-                <Button
-                  size="sm"
-                  variant="solid"
-                  color="primary"
-                  aria-describedby="node-cleanup-tooltip"
-                  onPress={() => cleanupRows ? setCleanupRows(null) : loadCleanup()}
-                >
-                  节点清理记录
-                </Button>
-                <div
-                  id="node-cleanup-tooltip"
-                  role="tooltip"
-                  className="pointer-events-none invisible opacity-0 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 transition-opacity duration-150 absolute right-0 top-full mt-2 z-50 w-72 rounded-lg border border-divider bg-content1 px-3 py-2 text-xs leading-relaxed text-foreground shadow-medium"
-                >
-                  查看已从面板移除但远端节点尚未确认清理的遗留转发规则；若离线节点已永久退役或销毁，可在此手动确认退役以解除节点阻塞。
-                </div>
-              </div>
-            )}
+            {cleanup.button}
 
             {/* 导入按钮 */}
             <Button
               size="sm"
               variant="flat"
               color="warning"
+              className="min-w-12 sm:min-w-16"
               onPress={handleImport}
             >
               导入
@@ -1607,6 +1587,7 @@ export default function ForwardPage() {
               size="sm"
               variant="flat"
               color="success"
+              className="min-w-12 sm:min-w-16"
               onPress={handleExport}
               isLoading={exportLoading}
           
@@ -1618,6 +1599,7 @@ export default function ForwardPage() {
               size="sm"
               variant="flat"
               color="primary"
+              className="min-w-12 sm:min-w-16"
               onPress={handleAdd}
              
             >
@@ -1628,40 +1610,7 @@ export default function ForwardPage() {
           </div>
         </div>
 
-        {isAdmin() && cleanupRows && (
-          <Card className="mb-6 border border-divider shadow-sm">
-            <CardBody className="space-y-2 py-3 text-sm">
-              {cleanupRows.length === 0 && <p className="text-default-500">当前没有遗留清理记录</p>}
-              {cleanupRows.map(row => (
-                <div key={row.id} className="flex flex-wrap items-center gap-2">
-                  <span>规则 {row.id} · 等待节点清理</span>
-                  {(row.retirableNodes || []).map(node => (
-                    <Button
-                      key={node}
-                      size="sm"
-                      variant="flat"
-                      color="warning"
-                      onPress={async () => {
-                        if (!window.confirm(`仅在节点 ${node} 已永久退役且已清除其旧配置后确认。继续？`)) return;
-                        const res = await retireForwardNode(row.id, node);
-                        if (res.code !== 0) toast.error(res.msg);
-                        await loadCleanup();
-                      }}
-                    >
-                      确认节点 {node} 退役
-                    </Button>
-                  ))}
-                </div>
-              ))}
-              {cleanupRows.length > 0 && cleanupRows.length % 100 === 0 && (
-                <Button size="sm" variant="flat" onPress={() => loadCleanup(cleanupRows[cleanupRows.length - 1].id)}>
-                  读取更多
-                </Button>
-              )}
-            </CardBody>
-          </Card>
-        )}
-
+        {cleanup.records}
 
         {/* 根据显示模式渲染不同内容 */}
         {viewMode === 'grouped' ? (
@@ -2486,6 +2435,7 @@ export default function ForwardPage() {
         </Modal>
         <EngineOperationModal
           isOpen={!!engineForward}
+          ruleName={engineForward?.name}
           switchTask={engineForward?.switchTask}
           operationId={engineForward?.engineOperationId}
           desiredEngine={engineForward?.forwardEngine || engineForward?.effectiveEngine}

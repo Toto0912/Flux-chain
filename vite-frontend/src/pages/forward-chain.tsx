@@ -110,7 +110,7 @@ const formatFlow = (bytes: number): string => {
   while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
   return `${value.toFixed(2)} ${units[unit]}`;
 };
-const entryName = (id: number, node?: NodeItem) => node?.name || `节点 ${id}`;
+const entryName = (node?: NodeItem) => node?.name || "节点名称未记录";
 const formatAddress = (host: string, port: number) => {
   if (!host) return `端口 ${port}`;
   const address = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
@@ -172,7 +172,7 @@ function groupByUserAndEntry(chains: ChainItem[]) {
     const userId = chain.userId ?? null;
     let group = users.get(userId);
     if (!group) {
-      const name = chain.userName || (userId === null ? "未记录创建人" : `用户 #${userId}`);
+      const name = chain.userName || "未记录创建人";
       group = { name, entries: new Map(), chainCount: 0 };
       users.set(userId, group);
     }
@@ -201,6 +201,7 @@ const linkDescription = (protocol: string) => protocol === "udp"
 type ChainCardProps = {
   chain: ChainItem;
   entryNode?: NodeItem;
+  nodeNames: Record<number, string>;
   sortDisabled: boolean;
   requestingProbe: boolean;
   onShowTargets: (title: string, targets: string[]) => void;
@@ -212,7 +213,7 @@ type ChainCardProps = {
   onOpenEngineOp: () => void;
 };
 
-function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTargets, onTopology, onEdit, onProbe, onToggle, onDelete, onOpenEngineOp }: ChainCardProps) {
+function ChainCard({ chain, entryNode, nodeNames, sortDisabled, requestingProbe, onShowTargets, onTopology, onEdit, onProbe, onToggle, onDelete, onOpenEngineOp }: ChainCardProps) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } =
     useSortable({ id: chain.id, disabled: sortDisabled });
   const saved = parseJson<ChainPath[] | null>(chain.pathsJson, null);
@@ -269,7 +270,7 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
         <CardHeader className="flex-wrap items-start justify-between gap-2 px-3 pb-2 pt-3 sm:px-4">
           <div className="min-w-0">
             <h3 className="break-words text-sm font-semibold text-foreground">{chain.name}</h3>
-            <p className="break-words text-xs text-default-500">{entryName(chain.inNodeId, entryNode)}</p>
+            <p className="break-words text-xs text-default-500">{entryName(entryNode)}</p>
           </div>
           <div className="flex max-w-full flex-wrap items-center gap-1.5">
             <button ref={setActivatorNodeRef} type="button" {...attributes} {...listeners}
@@ -287,9 +288,9 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
           </div>
         </CardHeader>
         <CardBody className="min-w-0 gap-3 px-3 pb-3 pt-0 sm:px-4">
-        <SwitchProgress task={chain.switchTask} />
+        <SwitchProgress task={chain.switchTask} nodeNames={nodeNames} />
         {chain.pendingOperation && <p role="status" className="break-words text-xs text-default-600">
-          {recoveryStep ?? <>{!switching && "同步中 · "}{cleanupSummary(chain.pendingResources)}</>}
+          {recoveryStep ?? <>{!switching && "同步中 · "}{cleanupSummary(chain.pendingResources, nodeNames)}</>}
         </p>}
         {warning && <p className="text-xs text-danger" role="status">{warning.hint}</p>}
           <dl className="grid gap-1 rounded-md border border-default-200 bg-default-50 px-2.5 py-2 text-xs dark:bg-default-100/50">
@@ -660,6 +661,7 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
     return nodes.filter(n => !unavailable.has(n.id) && (n.status === 1 || form.hops[index].nodeIds.includes(n.id)));
   };
   const nodesById = new Map(nodes.map(node => [node.id, node]));
+  const nodeNames = Object.fromEntries(nodes.map(node => [node.id, node.name]));
   const formTargets = parseTargetLines(form.remoteAddr);
   const hasMultipleTargets = formTargets.length > 1;
   const effectiveProbeMode: ProbeMode = supportsUdpProbe(form.protocol) ? form.probeMode : "tcp";
@@ -668,7 +670,7 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
   const renderGrid = (items: ChainItem[]) => (
     <SortableContext items={items.map(chain => chain.id)} strategy={rectSortingStrategy}>
       <div className="grid items-start gap-4 md:grid-cols-2 2xl:grid-cols-3">
-        {items.map(chain => <ChainCard key={chain.id} chain={chain} entryNode={nodesById.get(chain.inNodeId)}
+        {items.map(chain => <ChainCard key={chain.id} chain={chain} nodeNames={nodeNames} entryNode={nodesById.get(chain.inNodeId)}
           sortDisabled={savingOrder || items.length < 2} requestingProbe={requestingProbes.has(chain.id)}
           onShowTargets={(title, targets) => setTargetModal({ title, targets })}
           onTopology={() => showTopology(chain.id)} onEdit={() => edit(chain)} onProbe={() => void probe(chain)} onToggle={() => void toggle(chain)}
@@ -718,7 +720,7 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
                 <CardBody className="pt-0">
                   <Accordion selectionMode="multiple" variant="splitted" className="px-0">
                     {Array.from(group.entries, ([nodeId, items]) => {
-                      const name = entryName(nodeId, nodesById.get(nodeId));
+                      const name = entryName(nodesById.get(nodeId));
                       const running = items.filter(chain => chain.status === 1 && !chain.nftLeaseIssue && !chain.switchTask?.pending).length;
                       return <AccordionItem key={nodeId} aria-label={name} className="border border-divider shadow-none"
                         title={<div className="flex min-w-0 items-center justify-between gap-3 pr-2">
@@ -913,11 +915,12 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
     {topologyChain && <ChainTopology key={topologyChain.id} chain={topologyChain} leaseAlert={leaseWarning(topologyChain.nftLeaseIssue, 'chain')?.label} close={() => showTopology(null)} />}
     <EngineOperationModal
       isOpen={!!engineChain}
+      ruleName={engineChain?.name}
       switchTask={engineChain?.switchTask}
       operationId={engineChain?.engineOperationId}
       desiredEngine={engineChain?.chainEngine || engineChain?.effectiveEngine}
       effectiveEngine={engineChain?.effectiveEngine}
-      nodeNames={Object.fromEntries(nodes.map(n => [n.id, n.name]))}
+      nodeNames={nodeNames}
       onClose={() => setEngineChainId(null)}
       onCompleted={() => void reload()}
     />

@@ -50,7 +50,7 @@ export const diagnoseTunnel = (tunnelId: number) => Network.post("/tunnel/diagno
 export const assignUserTunnel = (data: any) => Network.post("/tunnel/user/assign", data);
 export const getUserTunnelList = (queryData: any = {}) => Network.post("/tunnel/user/list", queryData);
 export const removeUserTunnel = (params: any) => Network.post("/tunnel/user/remove", params);
-export type GrantSpeedSync = { synced: number[]; pending: number[]; paused: number[] };
+export type GrantSpeedSync = { synced: number[]; pending: number[]; paused: number[]; ruleNames?: Record<number, string> };
 export const retryGrantSpeed = (id: number, ruleIds?: number[]) => Network.post<GrantSpeedSync>("/tunnel/user/retry-speed", { id, ruleIds });
 export const updateUserTunnel = (data: any) => Network.post("/tunnel/user/update", data);
 export const userTunnel = () => Network.post("/tunnel/user/tunnel");
@@ -60,7 +60,16 @@ export const createForward = (data: any) => Network.post("/forward/create", data
 export const getForwardList = () => Network.post("/forward/list");
 export const updateForward = (data: any) => Network.post("/forward/update", data);
 export const deleteForward = (id: number) => Network.post("/forward/delete", { id });
-export const detachedForwards = (after:number) => Network.get("/forward/pending-cleanup?after="+after);
+export interface CleanupRow {
+  id: number;
+  ruleName?: string;
+  tunnelName?: string;
+  nodeNames?: Record<number, string>;
+  pendingNodes?: number[];
+  retirableNodes: number[];
+}
+export const detachedForwardCount = () => Network.get<number>("/forward/pending-cleanup/count");
+export const detachedForwards = (after: number) => Network.get<CleanupRow[]>("/forward/pending-cleanup", { after });
 export const retireForwardNode = (id:number,nodeId:number) => Network.post("/forward/confirm-retired",{id,nodeId,confirmedRetired:true});
 export const forceDeleteForward = (id: number) => Network.post("/forward/force-delete", { id });
 

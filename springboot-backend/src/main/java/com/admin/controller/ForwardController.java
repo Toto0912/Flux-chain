@@ -69,6 +69,12 @@ public class ForwardController extends BaseController {
     }
 
     @RequireRole
+    @GetMapping("/pending-cleanup/count")
+    public R pendingCleanupCount() {
+        return R.ok(intents.detachedCount());
+    }
+
+    @RequireRole
     @GetMapping("/pending-cleanup")
     public R pendingCleanup(@RequestParam(defaultValue="0") long after){
         if(after<0)return R.err("游标必须为非负整数");
@@ -76,7 +82,6 @@ public class ForwardController extends BaseController {
         for (var row: rows) {
             long id=((Number)row.get("id")).longValue();
             row.put("pendingReason",pauses.pendingReason(id));
-            row.put("retirableNodes",intents.offlineRemaining(id));
         }
         return R.ok(rows);
     }
