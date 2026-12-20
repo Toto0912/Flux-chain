@@ -219,7 +219,7 @@ public class EngineEligibilityService {
         res.setEligible(true);
         res.setEngine("nftables");
         res.setBillingBasis("仅在入口按协议与方向统计链路流量");
-        res.setReconnectRisk("全链路切换采用“新流走新路、旧流按旧路排空”或同端口维护切换。");
+        res.setReconnectRisk("同端口切换引擎可能短暂中断，原有 TCP 连接需要重连。");
 
         if (schemaHealth != null) {
             String schemaErr = schemaHealth.blockingReasonForChain();

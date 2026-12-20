@@ -29,6 +29,7 @@ public class ForwardChain extends BaseEntity {
     private Long desiredRev;
     private Long confirmedRev;
     private Long policyEpoch;
+    @TableField(exist = false) private com.alibaba.fastjson2.JSONObject switchTask;
     @TableField(exist = false) private String engineOperationId;
     @TableField(exist = false) private String engineOperationPhase;
     @TableField(exist = false) private String nftLeaseIssue;

@@ -117,7 +117,8 @@ CREATE TABLE IF NOT EXISTS forward_operation (
   remaining int NOT NULL DEFAULT -1,
   operation_type varchar(16) NOT NULL DEFAULT 'deploy',
   engine_op_id varchar(128) NULL,
-  new_targets longtext, new_health longtext
+  new_targets longtext, new_health longtext,
+  switch_config LONGTEXT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- Earlier intents cannot distinguish a removal from an interrupted deployment.
@@ -128,6 +129,11 @@ PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 -- Link forward_operation with engine_operation to eliminate crash windows during nftables auto-recovery.
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_operation' AND column_name='engine_op_id'),
  'SELECT 1','ALTER TABLE forward_operation ADD COLUMN engine_op_id VARCHAR(128) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+-- Hold the GOST candidate while the last nftables usage batch is in flight.
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_operation' AND column_name='switch_config'),
+ 'SELECT 1','ALTER TABLE forward_operation ADD COLUMN switch_config LONGTEXT NULL');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 -- Existing 1.1.7 development installations may already have the intent table.
@@ -518,6 +524,22 @@ PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='engine_operation' AND column_name='attempt_count'),
   'SELECT 1', 'ALTER TABLE engine_operation ADD COLUMN attempt_count INT NOT NULL DEFAULT 0');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+CREATE TABLE IF NOT EXISTS engine_switch (
+  owner_kind VARCHAR(16) NOT NULL,
+  owner_id BIGINT NOT NULL,
+  task_id VARCHAR(64) NOT NULL,
+  target_engine VARCHAR(16) NOT NULL,
+  phase VARCHAR(32) NOT NULL,
+  revision BIGINT NOT NULL,
+  started_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL,
+  finished_at BIGINT NULL,
+  node_details LONGTEXT NOT NULL,
+  PRIMARY KEY (owner_kind, owner_id),
+  UNIQUE KEY uk_engine_switch_task (task_id),
+  KEY idx_switch_pending (owner_kind, finished_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS `engine_operation_command` (
   `command_id` varchar(128) NOT NULL,

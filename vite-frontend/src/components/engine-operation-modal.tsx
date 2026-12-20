@@ -10,11 +10,13 @@ import {
   retryEngineOperation,
   rollbackEngineOperation,
 } from '@/api';
+import { SwitchProgress, type SwitchTask } from './engine-switch-progress';
 import { writeClipboard } from '@/utils/clipboard';
 
 interface EngineOperationModalProps {
   isOpen: boolean;
   operationId?: string;
+  switchTask?: SwitchTask;
   desiredEngine?: string;
   effectiveEngine?: string;
   nodeNames?: Record<number, string>;
@@ -30,30 +32,39 @@ const OPERATION_KIND_DESC: Record<string, string> = {
   migrate_to_nft: '从 GOST 切换并迁移至 nftables 内核转发',
   resume: '恢复已暂停的规则并重新下发',
   auto_recover: '租约过期后自动恢复下发',
+  chain_recover: '整链自动恢复',
   retry: '重新提交上次未确认或失败的下发操作',
   rollback: '回滚本次操作并恢复为 GOST 转发',
 };
 
 const PHASE_LABEL: Record<string, string> = {
-  PLANNED: '已规划', PREPARED: '已准备', DOWNSTREAM_READY: '下游已就绪',
+  SWITCHING: '切换中', PLANNED: '已规划', PREPARED: '已准备', DOWNSTREAM_READY: '下游已就绪',
   ENTRY_COMMITTED: '入口已应用', APPLY_UNCONFIRMED: '待核实', CONFIRMED: '已确认',
   DRAINING: '旧连接排空中', FAILED: '下发失败', BLOCKED: '已阻断',
   ROLLED_BACK: '已回滚', DONE: '已完成',
 };
 
-export function leaseWarning(issue?: string) {
+export function leaseWarning(issue?: string, context: 'forward' | 'chain' | 'pending' = 'forward') {
   if (!issue) return null;
   switch (issue) {
     case "USAGE_PENDING":
       return { label: "计量上报受阻", hint: "节点 /flow/usage-v2 计量上报积压导致续约受阻。请检查反向代理是否转发 /flow/usage-v2、后端日志及数据库是否完成升级迁移。" };
     case "CLOCK_ANOMALY":
       return { label: "节点时钟异常", hint: "节点检测到系统时钟回拨并已本地围栏。请先校准节点 NTP 时钟，再暂停并重新启用转发。" };
-    case "RESTART_UNVERIFIED":
-      return { label: "节点重启待核查", hint: "节点重启后原单调租约已失效并本地围栏，等待系统核查恢复或手动暂停再启用。" };
+    case "RESTART_UNVERIFIED": {
+      const hint = context === 'pending'
+        ? "节点重启后原租约已失效。请先在引擎进度中核实当前操作结果。"
+        : context === 'chain'
+          ? "节点重启后原租约已失效。当前路径中断时，面板会在全部节点上线、计量核实后尝试恢复整链。仅备用节点受影响时保留当前路径。"
+          : "节点重启后原租约已失效。面板核实授权和计量后会尝试自动恢复，也可手动暂停再启用。";
+      return { label: "节点重启待核查", hint };
+    }
     case "RECOVERING":
       return { label: "正在自动恢复", hint: "系统正在核查计量与授权并恢复转发。此时仍可暂停或删除规则。" };
     case "EXPIRED":
-      return { label: "租约已过期", hint: "部分或全部转发已中断。检查节点和计量上报，恢复后暂停再启用。" };
+      return { label: "租约已过期", hint: context === "chain"
+        ? "请检查各节点连接及计量上报。当前路径中断且满足恢复条件时，面板会尝试重建整链。"
+        : "部分或全部转发已中断。检查节点和计量上报，恢复后暂停再启用。" };
     default:
       return { label: "租约待核实", hint: "未确认全部转发资源。请检查节点连接和引擎进度。" };
   }
@@ -86,6 +97,7 @@ const PHASE_COLOR: Record<string, 'success' | 'warning' | 'danger' | 'primary' |
 export function EngineOperationModal({
   isOpen,
   operationId: initialId,
+  switchTask,
   desiredEngine,
   effectiveEngine,
   nodeNames,
@@ -96,12 +108,22 @@ export function EngineOperationModal({
   const operationId = initialId && follow?.from === initialId ? follow.to : initialId;
   const [loading, setLoading] = useState(false);
   const [acting, setActing] = useState(false);
+  const [fetchedTask, setFetchedTask] = useState<SwitchTask>();
+  const task = fetchedTask && (!switchTask || fetchedTask.updatedAt > switchTask.updatedAt) ? fetchedTask : switchTask;
   const [opData, setOpData] = useState<any>(null);
   const [nodes, setNodes] = useState<any[]>([]);
   const [resolvedEngines, setResolvedEngines] = useState<{ desired?: string; effective?: string }>({});
   const [availableActions, setAvailableActions] = useState<string[]>([]);
   const [nextRetryAt, setNextRetryAt] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
+  const closeBtn = useRef<HTMLButtonElement>(null);
+  // The action button disappears once the panel accepts a switch. Keep
+  // keyboard focus inside the dialog so Escape still reaches the modal.
+  useEffect(() => {
+    if (isOpen && task?.pending && document.activeElement === document.body) {
+      closeBtn.current?.focus({ preventScroll: true });
+    }
+  }, [isOpen, task?.pending, loading]);
   const kindBtnRef = useRef<HTMLButtonElement | null>(null);
   const [kindTipPos, setKindTipPos] = useState<{
     top: number;
@@ -135,6 +157,7 @@ export function EngineOperationModal({
       if (id !== request.current) return;
       if (res.code === 0 && res.data?.operation?.opId === operationId) {
         setOpData(res.data.operation || null);
+        setFetchedTask(res.data.switchTask);
         setNodes(Array.isArray(res.data.nodes) ? res.data.nodes : []);
         setResolvedEngines({
           desired: res.data.desiredEngine || undefined,
@@ -156,15 +179,16 @@ export function EngineOperationModal({
     setActing(false);
     setLoading(false);
     setOpData(null);
+    setFetchedTask(undefined);
     setNodes([]);
     setResolvedEngines({});
     setAvailableActions([]);
     setNextRetryAt(0);
     setError(null);
     setKindTipPos(null);
-    if (operationId) void load();
+    if (isOpen && operationId) void load();
     return () => { request.current++; actionVersion.current++; };
-  }, [operationId]);
+  }, [isOpen, operationId, switchTask?.taskId, switchTask?.pending]);
 
   const shownDesired = resolvedEngines.desired || desiredEngine || '—';
   const shownEffective = resolvedEngines.effective || effectiveEngine || '—';
@@ -197,7 +221,7 @@ export function EngineOperationModal({
         onCompleted?.();
         await load();
       } else if (res.code === 0) {
-        toast.success(rollback ? '已迁回 GOST，原暂停状态保持不变' : '已重新提交操作');
+        toast.success(rollback ? '已迁回 GOST' : '已重新提交操作');
         onCompleted?.();
         if (rollback) onClose();
         else await load();
@@ -221,7 +245,8 @@ export function EngineOperationModal({
       operationId,
       desiredEngine: shownDesired,
       effectiveEngine: shownEffective,
-      phase: opData?.phase,
+      phase: task?.pending ? task.phase : opData?.phase,
+      switchTask: task,
       rev: opData?.rev,
       error: opData?.error,
       nodes: nodes.map((n) => ({
@@ -246,14 +271,17 @@ export function EngineOperationModal({
     <Modal isOpen={isOpen} onClose={onClose} size="lg" scrollBehavior="inside">
       <ModalContent>
         <ModalHeader className="flex flex-col gap-1">
-          <span>引擎部署操作详情</span>
-          {operationId && <span className="text-xs font-mono text-default-500">{operationId}</span>}
+          <span>{task ? '引擎切换详情' : '引擎部署操作详情'}</span>
+          {operationId && !task && <span className="text-xs font-mono text-default-500">{operationId}</span>}
         </ModalHeader>
         <ModalBody className="space-y-4">
-          {!operationId ? (
+          <SwitchProgress task={task} detail />
+          {task?.pending ? (
+            <div className="text-xs text-default-600">切换正在进行，入口可能短暂中断。面板将自动更新结果。</div>
+          ) : !operationId ? (
             <div className="space-y-2 text-sm">
               <p>当前引擎：{effectiveEngine === 'nftables' ? 'nftables' : 'GOST'}</p>
-              <p className="text-default-500">暂无引擎操作记录</p>
+              {!task && <p className="text-default-500">暂无引擎操作记录</p>}
             </div>
           ) : loading ? (
             <div className="flex justify-center py-8">
@@ -263,9 +291,10 @@ export function EngineOperationModal({
             <div className="text-sm text-danger">{error}</div>
           ) : opData ? (
             <>
+              {task && <p className="break-all text-xs text-default-500">关联的 nftables 部署记录 · {operationId}</p>}
               <div className="grid grid-cols-2 gap-3 rounded-lg border border-divider bg-default-50 dark:bg-default-100/40 p-3 text-xs">
                 <div>
-                  <span className="text-default-500">当前阶段：</span>
+                  <span className="text-default-500">{task ? '部署记录' : '当前阶段'}</span>
                   <Chip size="sm" variant="flat" color={PHASE_COLOR[opData.phase] || 'default'}>
                     {PHASE_LABEL[opData.phase] || opData.phase}
                   </Chip>
@@ -360,7 +389,7 @@ export function EngineOperationModal({
         <ModalFooter className={`flex flex-wrap gap-2 ${operationId ? 'justify-between' : 'justify-end'}`}>
           {operationId && (
             <>
-              <Button size="sm" variant="flat" isDisabled={loading || acting} onPress={() => void load()}>
+              <Button size="sm" variant="flat" isDisabled={loading || acting} onPress={() => { onCompleted?.(); void load(); }}>
                 刷新状态
               </Button>
               <Button size="sm" variant="flat" onPress={() => void handleCopyDiag()} isDisabled={loading || !!error || opData?.opId !== operationId}>
@@ -369,17 +398,17 @@ export function EngineOperationModal({
             </>
           )}
           <div className="flex items-center gap-2">
-            {operationId && opData?.opId === operationId && availableActions.includes('rollback') && (
+            {!task?.pending && operationId && opData?.opId === operationId && availableActions.includes('rollback') && (
               <Button size="sm" color="warning" variant="flat" isLoading={acting} onPress={() => void handleAction(true)}>
                 回滚为 GOST
               </Button>
             )}
-            {operationId && opData?.opId === operationId && availableActions.includes('retry') && (
+            {!task?.pending && operationId && opData?.opId === operationId && availableActions.includes('retry') && (
               <Button size="sm" color="primary" isLoading={acting} onPress={() => void handleAction(false)}>
                 重试下发
               </Button>
             )}
-            <Button size="sm" variant="light" onPress={onClose}>
+            <Button ref={closeBtn} size="sm" variant="light" onPress={onClose}>
               关闭
             </Button>
           </div>

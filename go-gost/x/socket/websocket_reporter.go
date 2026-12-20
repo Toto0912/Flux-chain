@@ -101,9 +101,10 @@ type TcpPingResponse struct {
 }
 
 type WebSocketReporter struct {
-	addr          string // 保存服务器地址
-	secret        string // 保存密钥
-	version       string // 保存版本号
+	udpHandoffs   sync.Map // service name -> short-lived *nftforward.UDPHandoff
+	addr          string   // 保存服务器地址
+	secret        string   // 保存密钥
+	version       string   // 保存版本号
 	conn          *websocket.Conn
 	reconnectTime time.Duration
 	pingInterval  time.Duration
@@ -777,7 +778,20 @@ func (w *WebSocketReporter) handleDeleteService(data interface{}) error {
 		return fmt.Errorf("解析删除请求失败: %v", err)
 	}
 
-	return deleteServices(req)
+	if !req.UDPHandoff {
+		return deleteServices(req)
+	}
+	var snapshot *nftforward.UDPHandoff
+	var serviceName string
+	err = servicestate.DeleteForHandoff(req.Services, func(name string) {
+		serviceName = name
+		snapshot = nftforward.CaptureUDPHandoff(registry.ServiceRegistry().Get(name))
+	})
+	if err == nil && snapshot != nil {
+		w.udpHandoffs.Store(serviceName, snapshot)
+		time.AfterFunc(nftforward.UDPHandoffTTL, func() { w.udpHandoffs.CompareAndDelete(serviceName, snapshot) })
+	}
+	return err
 }
 
 func (w *WebSocketReporter) handlePauseService(data interface{}) error {
@@ -1550,6 +1564,21 @@ func (w *WebSocketReporter) handleNftPlanCommand(cmdType string, data interface{
 		receipt = coord.PreparePlan(w.ctx, req)
 	case "NftActivatePlan":
 		receipt = coord.ActivatePlan(w.ctx, req)
+		if receipt.Success {
+			for _, item := range req.Items {
+				if item.Transport != "udp" || item.Paused || item.Draining {
+					continue
+				}
+				if pending, ok := w.udpHandoffs.LoadAndDelete(item.ServiceName); ok {
+					_ = servicestate.WithConfigLock(func() error {
+						if registry.ServiceRegistry().Get(item.ServiceName) == nil {
+							pending.(*nftforward.UDPHandoff).Complete(w.ctx, item)
+						}
+						return nil
+					})
+				}
+			}
+		}
 	case "NftInspectPlan":
 		receipt = coord.InspectPlan(w.ctx, req)
 	case "NftAbortPlan":

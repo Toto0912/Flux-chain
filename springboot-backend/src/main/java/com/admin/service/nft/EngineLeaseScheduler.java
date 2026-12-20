@@ -54,6 +54,7 @@ public class EngineLeaseScheduler {
 
     @Autowired(required = false)
     private EngineLeaseRecoveryService recoveryService;
+    @Autowired(required = false) private ChainLeaseRecoveryService chainRecovery;
 
     private volatile NodeClockSync fallbackClockSync;
 
@@ -545,13 +546,16 @@ public class EngineLeaseScheduler {
                                 meta.getGeneration() == null ? 0L : meta.getGeneration(), meta.getProtocol(), rid,
                                 diagCode, pauseReason, failureMessage, pendingUsageCount, oldestPendingAgeMs, now);
                     }
-                    if (v2 && recoveryService != null && sameGeneration && "forward".equals(meta.getOwnerKind())
+                    if (v2 && sameGeneration
                             && !drainOnly.get(rid) && st.getBooleanValue("present") && !st.getBooleanValue("pendingIntent")
                             && Objects.equals(epochs.get(rid), st.getLong("policyEpoch"))) {
                         String signal = blank(reason) ? pauseReason : reason;
                         if (!blank(signal) && EngineLeaseRecoveryService.ALLOWED_PAUSE_REASONS.contains(signal)
                                 && (blank(pauseReason) || signal.equals(pauseReason))) {
-                            signals.put(meta.getOwnerId(), signal);
+                            if ("forward".equals(meta.getOwnerKind()) && recoveryService != null)
+                                signals.put(meta.getOwnerId(), signal);
+                            else if ("chain".equals(meta.getOwnerKind()) && chainRecovery != null)
+                                chainRecovery.signal(meta.getOwnerId(), nodeId);
                         }
                     }
                     warnRateLimited("renew-item:" + nodeId + ":" + rid + ":" + diagCode,

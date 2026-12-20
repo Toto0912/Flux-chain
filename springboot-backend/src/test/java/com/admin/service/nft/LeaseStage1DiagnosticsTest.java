@@ -90,13 +90,14 @@ class LeaseStage1DiagnosticsTest {
     @Test
     void schemaHealthPartitionsForwardAndChainDomains() {
         Set<String> tables = new HashSet<>(List.of(
-                "engine_resource", "engine_operation", "engine_operation_command",
+                "engine_resource", "engine_switch", "engine_operation", "engine_operation_command",
                 "engine_operation_node", "engine_owner_floor", "engine_usage_binding",
                 "engine_usage_cursor", "node_port_reservation",
                 "user", "user_tunnel", "forward_operation", "forward_chain"));
         Map<String, List<String>> cols = new LinkedHashMap<>();
         cols.put("engine_resource", List.of("node_id", "resource_id", "owner_kind", "owner_id",
                 "generation", "policy_epoch", "state", "lease_until", "meter_blocked", "binding_id"));
+        cols.put("engine_switch", List.of("owner_kind", "owner_id", "task_id", "target_engine", "phase", "revision", "started_at", "updated_at", "finished_at", "node_details"));
         cols.put("engine_operation", List.of("op_id", "owner_kind", "owner_id", "phase", "policy_epoch"));
         cols.put("engine_operation_command", List.of("command_id", "op_id", "node_id"));
         cols.put("engine_operation_node", List.of("op_id", "node_id", "phase"));
@@ -107,7 +108,7 @@ class LeaseStage1DiagnosticsTest {
         // Simulate missing user.settled_period while everything else (including chain) is intact!
         cols.put("user", List.of("id"));
         cols.put("user_tunnel", List.of("settled_period"));
-        cols.put("forward_operation", List.of("forward_id", "token", "operation_type", "engine_op_id"));
+        cols.put("forward_operation", List.of("forward_id", "token", "operation_type", "engine_op_id", "switch_config"));
         cols.put("forward_chain", List.of("chain_engine", "effective_engine", "desired_rev", "confirmed_rev", "policy_epoch"));
 
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
@@ -148,6 +149,11 @@ class LeaseStage1DiagnosticsTest {
         health.refresh();
         assertTrue(health.isForwardHealthy());
         assertNull(health.blockingReasonForForward());
+
+        cols.put("forward_operation", List.of("forward_id", "token", "operation_type", "engine_op_id"));
+        health.refresh();
+        assertFalse(health.isForwardHealthy());
+        assertTrue(health.isChainHealthy());
 
         // Query exception produces CHECK_ERROR distinctly from MISSING_SCHEMA.
         doThrow(new RuntimeException("access denied")).when(jdbc).query(anyString(), any(RowCallbackHandler.class));

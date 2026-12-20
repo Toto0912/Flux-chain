@@ -71,7 +71,12 @@ public class GostUtil {
     }
 
     public static GostDto DeleteService(Long node_id, String name) {
+        return DeleteService(node_id, name, false);
+    }
+
+    public static GostDto DeleteService(Long node_id, String name, boolean udpHandoff) {
         JSONObject data = new JSONObject();
+        if (udpHandoff) data.put("udpHandoff", true);
         JSONArray services = new JSONArray();
         services.add(name + "_tcp");
         services.add(name + "_udp");
@@ -551,7 +556,12 @@ public class GostUtil {
     }
 
     public static GostDto DeleteNamedService(Long nodeId, String serviceName) {
+        return DeleteNamedService(nodeId, serviceName, false);
+    }
+
+    public static GostDto DeleteNamedService(Long nodeId, String serviceName, boolean udpHandoff) {
         JSONObject data = new JSONObject();
+        if (udpHandoff) data.put("udpHandoff", true);
         JSONArray names = new JSONArray();
         names.add(serviceName);
         data.put("services", names);

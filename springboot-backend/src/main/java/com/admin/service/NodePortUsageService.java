@@ -28,7 +28,13 @@ public class NodePortUsageService {
         Map<Long, Set<Integer>> used = new HashMap<>();
         Map<Long, Tunnel> tunnels = new HashMap<>();
         for (Tunnel tunnel : tunnelMapper.selectList(new QueryWrapper<Tunnel>())) tunnels.put(tunnel.getId(), tunnel);
-        for (Forward forward : forwardMapper.selectList(new QueryWrapper<Forward>())) {
+        List<Forward> forwards = new ArrayList<>(forwardMapper.selectList(new QueryWrapper<Forward>()));
+        if (forwards.stream().anyMatch(rule -> Objects.equals(rule.getStatus(), -3))) {
+            for (String config : forwardMapper.pendingGostConfigs()) {
+                forwards.add(JSON.parseObject(config, Forward.class));
+            }
+        }
+        for (Forward forward : forwards) {
             if (excludeForwardId != null && Objects.equals(forward.getId(), excludeForwardId)) continue;
             if (forward.getTunnelId() == null) continue;
             Tunnel tunnel = tunnels.get(forward.getTunnelId().longValue());

@@ -109,6 +109,26 @@ func Change(op string, configs []config.ServiceConfig, names []string, persist b
 	return changeLocked(op, configs, names, persist)
 }
 
+// DeleteForHandoff snapshots the same running listeners that changeLocked
+// will remove. Callers must discard the snapshot on any persistence failure.
+func DeleteForHandoff(names []string, capture func(string)) error {
+	serviceMu.Lock()
+	defer serviceMu.Unlock()
+	for _, cfg := range config.Global().Services {
+		if cfg == nil || !(config.IsManagedForward(cfg.Name) || config.IsChainIngress(cfg.Name)) ||
+			!strings.HasSuffix(cfg.Name, "_udp") {
+			continue
+		}
+		for _, name := range names {
+			if name == cfg.Name && cfg.IsNativeUDPForward() {
+				capture(name)
+				break
+			}
+		}
+	}
+	return changeLocked("delete", nil, names, true)
+}
+
 func ConfirmPause(names []string) (map[string]string, error) {
 	serviceMu.Lock()
 	defer serviceMu.Unlock()

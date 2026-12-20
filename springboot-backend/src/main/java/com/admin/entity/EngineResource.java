@@ -28,6 +28,8 @@ public class EngineResource {
     private String engine;
     private String state;
     private Long leaseUntil;
+    @com.baomidou.mybatisplus.annotation.TableField(exist = false)
+    private Long earliestActiveLease;
     private Integer meterBlocked;
     private Long meterEpoch;
     private String bindingId;

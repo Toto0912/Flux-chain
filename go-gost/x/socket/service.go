@@ -44,7 +44,8 @@ type pauseServicesRequest struct {
 }
 
 type deleteServicesRequest struct {
-	Services []string `json:"services"`
+	UDPHandoff bool     `json:"udpHandoff,omitempty"`
+	Services   []string `json:"services"`
 }
 
 type updateServicesRequest struct {

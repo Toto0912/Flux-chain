@@ -36,7 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * generations' metering batches are fully settled (proven via SampleBeforeInspect),
  * and full eligibility/quota checks pass.
  *
- * Forward chains are intentionally out of scope for auto-recovery in v1.2.5.
+ * Chain recovery uses the same owner audit in {@link ChainLeaseRecoveryService}.
  */
 @Slf4j
 @Service
@@ -234,14 +234,33 @@ public class EngineLeaseRecoveryService {
                         }
                     }
                 } finally {
-                    nq.draining.set(false);
-                    if (!nq.queue.isEmpty() && !workers.isShutdown()) {
-                        scheduleDrain(nodeId, nq);
-                    }
+                    releaseQueue(nodeId, nq);
                 }
             });
         } catch (RejectedExecutionException ignored) {
             nq.draining.set(false);
+        }
+    }
+
+    private void releaseQueue(long node, NodeQueue q) {
+        q.draining.set(false);
+        if (!q.queue.isEmpty() && !workers.isShutdown()) scheduleDrain(node, q);
+    }
+
+    // NftInspectPlan and plan changes share one worker on a node. Avoid sending two
+    // automatic recoveries there at once. Never hold a partial set while waiting.
+    boolean withIdleNodes(Set<Long> nodes, Runnable action) {
+        Map<Long, NodeQueue> acquired = new HashMap<>();
+        try {
+            for (long node : nodes) {
+                NodeQueue q = nodeQueues.computeIfAbsent(node, k -> new NodeQueue());
+                if (!q.draining.compareAndSet(false, true)) return false;
+                acquired.put(node, q);
+            }
+            action.run();
+            return true;
+        } finally {
+            acquired.forEach(this::releaseQueue);
         }
     }
 

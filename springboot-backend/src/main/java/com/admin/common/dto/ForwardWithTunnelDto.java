@@ -118,6 +118,7 @@ public class ForwardWithTunnelDto {
 
     private Long policyEpoch;
 
+    private com.alibaba.fastjson2.JSONObject switchTask;
     private String engineOperationId;
 
     private String engineOperationPhase;

@@ -1,6 +1,7 @@
 package com.admin.service.nft;
 
 import com.admin.entity.NodePortReservation;
+import com.admin.entity.EngineResource;
 import com.admin.mapper.NodePortReservationMapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
@@ -126,6 +127,35 @@ public class NodePortReservationService {
                 .eq("reservation_id", reservationId)
                 .set("phase", phase)
                 .set("updated_at", System.currentTimeMillis()));
+    }
+
+    public static final long CHAIN_PORT_GRACE_MS = 60_000L;
+
+    // The protection interval starts at the last confirmed retirement, not at allocation.
+    public void protectRetiredPorts(List<EngineResource> rows) {
+        if (reservationMapper == null || rows.isEmpty()) return;
+        Map<Long, Set<Integer>> ports = new HashMap<>();
+        for (var row : rows) {
+            if (!"chain".equals(row.getOwnerKind())) continue;
+            var set = ports.computeIfAbsent(row.getNodeId(), ignored -> new HashSet<>());
+            set.add(row.getPort());
+            if (row.getProbePort() != null && row.getProbePort() > 0) set.add(row.getProbePort());
+        }
+        ports.forEach((node, retired) -> reservationMapper.update(null, new UpdateWrapper<NodePortReservation>()
+                .eq("owner_kind", "chain").eq("node_id", node).in("port", retired)
+                .eq("phase", "ACTIVE").set("updated_at", System.currentTimeMillis())));
+    }
+
+    public List<NodePortReservation> unusedChainPorts(long owner, long node) {
+        return reservationMapper == null ? List.of() :
+                reservationMapper.unusedChainPorts(owner, node, System.currentTimeMillis() - CHAIN_PORT_GRACE_MS);
+    }
+
+    @com.admin.common.annotation.SerializeNodePorts
+    @Transactional
+    public void releaseUnusedChainPorts(List<NodePortReservation> ports, long revision) {
+        long before = System.currentTimeMillis() - CHAIN_PORT_GRACE_MS;
+        for (var port : ports) reservationMapper.releaseUnusedChainPort(port, revision, before);
     }
 
     public void releaseUnusedForwardPorts(long id) {

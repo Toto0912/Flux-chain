@@ -93,6 +93,12 @@ func (l *udpListener) Addr() net.Addr {
 	return l.ln.Addr()
 }
 
+func (l *udpListener) RangeUDPPeers(visit func(net.Addr) bool) {
+	if source, ok := l.ln.(interface{ RangeUDPPeers(func(net.Addr) bool) }); ok {
+		source.RangeUDPPeers(visit)
+	}
+}
+
 func (l *udpListener) Close() error {
 	return l.ln.Close()
 }

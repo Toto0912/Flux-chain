@@ -93,6 +93,21 @@ public class ChainPlanCompiler {
     // sets are built once, while each complete route retains its own hops.
     public static ChainLayout layout(ForwardChain chain, List<List<Long>> combinations, Map<Long, Node> nodes,
                                      Map<Long, Set<Integer>> usedPorts, int family, int targetCount) {
+        return layout(chain, combinations, nodes, usedPorts, family, targetCount, false);
+    }
+
+    // Auto-recovery must not move a live chain to lower ports freed by another owner.
+    // Rebuild addresses and peer sets from current nodes, retaining the confirmed suffix/port map.
+    public static ChainLayout layout(ForwardChain chain, List<List<Long>> combinations, Map<Long, Node> nodes,
+                                     Map<Long, Set<Integer>> usedPorts, int family, int targetCount, boolean restore) {
+        Map<String, JSONObject> prior = new HashMap<>();
+        if (restore) {
+            var saved = JSON.parseObject(chain.getEndpointPortsJson());
+            if (saved == null || saved.getIntValue("format") != FORMAT_NFT_V3 || saved.getJSONArray("endpoints") == null)
+                throw new IllegalArgumentException("缺少已确认的转发链端口清单");
+            for (var ep : saved.getJSONArray("endpoints").toJavaList(JSONObject.class))
+                if (prior.put(ep.getString("suffixKey"), ep) != null) throw new IllegalArgumentException("重复的转发链后缀");
+        }
         Node entry = nodes.get(chain.getInNodeId());
         LinkedHashMap<String, JSONObject> endpoints = new LinkedHashMap<>();
         JSONArray paths = new JSONArray();
@@ -115,9 +130,14 @@ public class ChainPlanCompiler {
                 JSONObject endpoint = endpoints.get(suffixKey);
                 if (endpoint == null) {
                     Set<Integer> used = usedPorts.computeIfAbsent(nodeId, k -> new HashSet<>());
-                    Integer port = allocateStagePort(node, used);
+                    var old = prior.remove(suffixKey);
+                    if (restore && (old == null || !nodeId.equals(old.getLong("nodeId"))
+                            || (width > 1 && (old.getJSONArray("targetPorts") == null
+                            || old.getJSONArray("targetPorts").size() != width))))
+                        throw new IllegalArgumentException("已确认的转发链端口清单与配置不符");
+                    Integer port = stagePort(node, used, old, 0);
                     if (port == null) throw new IllegalArgumentException("候选节点端口范围已用尽");
-                    Integer probePort = allocateStagePort(node, used);
+                    Integer probePort = stagePort(node, used, old, -1);
                     if (probePort == null) throw new IllegalArgumentException("候选节点探测端口范围已用尽");
                     reservedPorts.computeIfAbsent(nodeId, k -> new ArrayList<>()).add(port);
                     reservedPorts.get(nodeId).add(probePort);
@@ -133,7 +153,7 @@ public class ChainPlanCompiler {
                         JSONArray ports = new JSONArray();
                         ports.add(port);
                         for (int t = 1; t < width; t++) {
-                            Integer p = allocateStagePort(node, used);
+                            Integer p = stagePort(node, used, old, t);
                             if (p == null) throw new IllegalArgumentException("节点 " + node.getName() + " 缺少目标独立转发端口");
                             reservedPorts.get(nodeId).add(p);
                             ports.add(p);
@@ -149,7 +169,16 @@ public class ChainPlanCompiler {
             }
             paths.add(path(chain.getId(), pathIndex, pathHops));
         }
+        if (!prior.isEmpty()) throw new IllegalArgumentException("转发链后缀已变化");
         return new ChainLayout(endpoints, paths, reservedPorts, peers);
+    }
+
+    private static Integer stagePort(Node node, Set<Integer> used, JSONObject old, int target) {
+        if (old == null) return allocateStagePort(node, used);
+        int port = target < 0 ? old.getIntValue("stunPort") : ChainRules.port(old, target);
+        if (port < node.getPortSta() || port > node.getPortEnd() || !used.add(port))
+            throw new IllegalArgumentException("节点 #" + node.getId() + " 的原端口 " + port + " 已不可用");
+        return port;
     }
 
     static String resourceId(long chainId, long rev, String key, String transport) {
@@ -281,7 +310,7 @@ public class ChainPlanCompiler {
             return items;
         }
 
-        private int port(JSONObject ep, int target) {
+        private static int port(JSONObject ep, int target) {
             return target == 0 ? ep.getIntValue("port") : ep.getJSONArray("targetPorts").getIntValue(target);
         }
     }

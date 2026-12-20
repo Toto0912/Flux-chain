@@ -24,6 +24,9 @@ import org.springframework.transaction.annotation.Transactional;
 /** Persist the endpoints before RPC so a failed deployment can be quiesced after restart. */
 @Service
 public class ForwardIntentService {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.EngineSwitchService switches;
+
     private final JdbcTemplate db;
     @javax.annotation.Resource private ForwardMapper forwards;
     // The deployment contract is one panel process. A persisted token fences commits after restart.
@@ -31,8 +34,16 @@ public class ForwardIntentService {
     public ForwardIntentService(JdbcTemplate db){this.db=db;}
     public boolean claim(long id){return active.add(id);}
     public void release(long id){active.remove(id);}
+    public static final String TO_GOST = "switch_gost";
+    public static final String OPEN_GOST = "open_gost";
+    public static final String RESTORE_GOST = "restore_gost";
+
     public record End(long entry,Long exit,String name) {}
     public record Operation(String token, End previous, End candidate, int remaining, String type, String engineOpId) {
+        public boolean switchesEngine() {
+            return TO_GOST.equals(type) || OPEN_GOST.equals(type) || RESTORE_GOST.equals(type);
+        }
+
         public Operation(String token, End previous, End candidate, int remaining, String type) {
             this(token, previous, candidate, remaining, type, null);
         }
@@ -153,7 +164,7 @@ public class ForwardIntentService {
     public String create(Forward rule,Tunnel tunnel,UserTunnel grant) {
         lockOwner(rule.getUserId());
         if(!eligible(rule,tunnel,grant))return null;
-        if (!hasCreationCapacity(rule,tunnel,grant,1)) return null;
+        if (!hasCreationCapacity(rule, grant, 1)) return null;
         rule.setStatus(-3);
         if(forwards.insert(rule)!=1)throw new IllegalStateException("forward insert");
         if(!claim(rule.getId()))throw new IllegalStateException("new forward already claimed");
@@ -179,17 +190,59 @@ public class ForwardIntentService {
           "AND CAST(u.in_flow AS DECIMAL(32))+u.out_flow < CAST(u.flow AS DECIMAL(32))*1073741824 "+
           "AND CAST(g.in_flow AS DECIMAL(32))+g.out_flow < CAST(g.flow AS DECIMAL(32))*1073741824))",
           Integer.class,dest.getId(),rule.getUserId(),grant==null?0:grant.getId(),grant==null?0:grant.getId(),System.currentTimeMillis(),System.currentTimeMillis());
-        return n==1;
+        return n == 1 && (rule.getId() == null || Objects.equals(rule.getTunnelId(), dest.getId().intValue())
+                || hasTargetSlot(rule, grant));
     }
+
     @Transactional
     public String begin(Forward rule,Tunnel dest,UserTunnel grant,End oldEnd,Forward candidate){
         lockOwner(rule.getUserId());
         if(!eligible(rule,dest,grant))return null;
-        int changed=db.update("UPDATE forward SET status=-3 WHERE id=? AND status=? AND tunnel_id=?",rule.getId(),rule.getStatus(),rule.getTunnelId());
+        int changed = forwards.beginDeployment(rule);
         if(changed!=1)return null;
         End next=end(rule,dest,grant);
         return record(rule,dest.getId().intValue(),oldEnd,next,candidate);
     }
+    // Persist intent before stopping the old listener. The forward row keeps the last
+    // committed settings. Only the migration worker may open a new GOST listener.
+    @Transactional
+    public String beginSwitch(Forward rule, Tunnel dest, UserTunnel grant, End previous, Forward candidate,
+                              boolean leavingGost) {
+        String token = begin(rule, dest, grant, previous, candidate);
+        if (token == null) return null;
+        Forward target = leavingGost ? rule : candidate;
+        String type = leavingGost ? RESTORE_GOST : TO_GOST;
+        if (db.update("UPDATE forward_operation SET operation_type=?,switch_config=? WHERE forward_id=? AND token=?",
+                type, com.alibaba.fastjson2.JSON.toJSONString(target), rule.getId(), token) != 1)
+            throw new IllegalStateException("无法保存引擎切换配置");
+        if (switches != null) switches.begin("forward", rule.getId(), !leavingGost, rule.getDesiredRev());
+        return token;
+    }
+
+    public Forward switchTarget(long id, Operation op) {
+        List<String> rows = db.queryForList("SELECT switch_config FROM forward_operation WHERE forward_id=? AND token=? AND operation_type=?",
+                String.class, id, op.token(), op.type());
+        return rows.isEmpty() ? null : com.alibaba.fastjson2.JSON.parseObject(rows.get(0), Forward.class);
+    }
+
+    @Transactional
+    public boolean advanceSwitch(Forward rule, Operation op, String next) {
+        lockOwner(rule.getUserId());
+        if (!lockRule(rule)) return false;
+        return db.update("UPDATE forward_operation o JOIN forward f ON o.forward_id=f.id SET o.operation_type=? " +
+                "WHERE f.id=? AND f.status=-3 AND o.token=? AND o.operation_type=?",
+                next, rule.getId(), op.token(), op.type()) == 1;
+    }
+
+    @Transactional
+    public boolean cancelSwitch(Forward rule, Operation op, boolean remove) {
+        if (op == null || !op.switchesEngine()) return false;
+        if (!advanceSwitch(rule, op, remove ? "remove" : "deploy")) return false;
+        if (!remove) forwards.cancelDeployment(rule.getId());
+        if (switches != null) switches.cancelForward(rule.getId());
+        return true;
+    }
+
     // The port lock covers T1 only. Its caller keeps the per-forward claim
     // through RPC and completion, so unrelated decisions cannot wait on I/O.
     @SerializeNodePorts(boundedWait = true)
@@ -338,18 +391,32 @@ public class ForwardIntentService {
         }
         return token;
     }
-    private boolean hasCreationCapacity(Forward rule,Tunnel dest,UserTunnel grant,int additional) {
-        if (grant==null) return true;
-        return db.queryForObject("SELECT EXISTS(SELECT 1 FROM user u JOIN user_tunnel g ON g.user_id=u.id "+
-            "WHERE u.id=? AND g.id=? AND g.tunnel_id=? AND (SELECT COUNT(*) FROM forward WHERE user_id=u.id)+? <= u.num "+
-            "AND (SELECT COUNT(*) FROM forward WHERE user_id=u.id AND tunnel_id=g.tunnel_id)+? <= g.num)",
-            Integer.class,rule.getUserId(),grant.getId(),dest.getId(),additional,additional)==1;
+    // The current tunnel remains reserved until commit. A pending move must
+    // also occupy one slot at the destination. Exclude itself on continuation.
+    // All admission and completion decisions recheck this under the owner lock.
+    public boolean hasTargetSlot(Forward rule, UserTunnel grant) {
+        if (grant == null) return true;
+        return db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM user_tunnel g WHERE g.id=? AND g.user_id=?
+                AND (SELECT COUNT(*) FROM forward f LEFT JOIN forward_operation op ON op.forward_id=f.id
+                     WHERE f.user_id=g.user_id AND f.id<>?
+                       AND (f.tunnel_id=g.tunnel_id OR op.target_tunnel=g.tunnel_id)) < g.num)
+                """, Integer.class, grant.getId(), rule.getUserId(), Objects.requireNonNullElse(rule.getId(), 0L)) == 1;
     }
+
+    private boolean hasCreationCapacity(Forward rule, UserTunnel grant, int additional) {
+        if (grant == null) return true;
+        return hasTargetSlot(rule, grant) && db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM user u WHERE u.id=?
+                  AND (SELECT COUNT(*) FROM forward WHERE user_id=u.id)+? <= u.num)
+                """, Integer.class, rule.getUserId(), additional) == 1;
+    }
+
     @Transactional
     public boolean finishCreation(Forward rule,Tunnel dest,UserTunnel grant,String token,BooleanSupplier persist){
         return finish(rule,dest,grant,token,()->{
-            if (hasCreationCapacity(rule,dest,grant,0)) return persist.getAsBoolean();
-            db.update("UPDATE forward SET status=-2 WHERE id=? AND status=-3",rule.getId());
+            if (hasCreationCapacity(rule, grant, 0)) return persist.getAsBoolean();
+            forwards.cancelDeployment(rule.getId());
             return false;
         });
     }
@@ -363,11 +430,12 @@ public class ForwardIntentService {
         lockOwner(rule.getUserId());
         if(!lockRule(rule) || !Objects.equals(token,currentToken(rule.getId())))return false;
         if(!eligible(rule,dest,grant)){
-            db.update("UPDATE forward SET status=-2 WHERE id=? AND status=-3",rule.getId());
+            forwards.cancelDeployment(rule.getId());
             return false;
         }
         if(!persist.getAsBoolean())return false;
         db.update("DELETE FROM forward_operation WHERE forward_id=? AND token=?",rule.getId(),token);
+        if (switches != null) switches.finish("forward", rule.getId());
         return true;
     }
     private String currentToken(long id){
@@ -411,6 +479,7 @@ public class ForwardIntentService {
         int changed = removed ? 1 : db.update("UPDATE forward SET status=IF(status=-2,0,-1) WHERE id=? AND status IN (-3,-2)", id);
         if (changed == 1 && current != null) {
             db.update("DELETE FROM forward_operation WHERE forward_id=? AND token=?", id, current.token());
+            if (!removed && switches != null) switches.cancelForward(id);
         }
         return removed;
     }

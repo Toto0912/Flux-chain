@@ -195,6 +195,12 @@ func NewService(name string, ln listener.Listener, h handler.Handler, opts ...Op
 	return s
 }
 
+func (s *defaultService) RangeUDPPeers(visit func(net.Addr) bool) {
+	if source, ok := s.listener.(interface{ RangeUDPPeers(func(net.Addr) bool) }); ok {
+		source.RangeUDPPeers(visit)
+	}
+}
+
 func (s *defaultService) Addr() net.Addr {
 	return s.listener.Addr()
 }

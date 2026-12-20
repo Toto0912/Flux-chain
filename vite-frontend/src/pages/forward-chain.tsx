@@ -1,3 +1,4 @@
+import { SwitchProgress, checkedSwitch, cleanupSummary, type SwitchTask } from "@/components/engine-switch-progress";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Accordion, AccordionItem } from "@heroui/accordion";
 import { Card, CardBody, CardFooter, CardHeader } from "@heroui/card";
@@ -61,6 +62,7 @@ type ChainItem = {
   manualProbe?: ForwardChainProbeStatus | null;
   chainEngine?: ForwardEngine;
   effectiveEngine?: ForwardEngine;
+  switchTask?: SwitchTask;
   engineOperationId?: string;
   engineOperationPhase?: string;
   nftLeaseIssue?: string;
@@ -244,8 +246,13 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
         ? `TCP 建连耗时至 ${benchmarkTarget}`
         : "TCP 建连耗时至业务目标";
   const running = chain.status === 1;
-  const warning = running && leaseWarning(chain.nftLeaseIssue);
-  const progress = engineProgress(chain.engineOperationPhase);
+  const recoveryStep = chain.pendingOperation === "lease_fence" ? "正在阻断旧规则"
+    : chain.pendingOperation === "lease_settle" ? "等待入口计量结清"
+    : chain.pendingOperation === "lease_retire" ? "正在回收旧规则"
+    : chain.pendingOperation === "lease_deploy" ? "正在重新部署并核实各节点" : null;
+  const switching = chain.switchTask?.pending;
+  const warning = running && leaseWarning(chain.nftLeaseIssue, switching || chain.pendingOperation ? 'pending' : 'chain');
+  const progress = switching ? "切换中" : engineProgress(chain.engineOperationPhase);
   const probeState = chain.manualProbe?.state;
   const probePending = probeState === "QUEUED" || probeState === "RUNNING";
   const flow = formatFlow((chain.inFlow || 0) + (chain.outFlow || 0));
@@ -259,13 +266,12 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
     <article ref={setNodeRef} aria-label={chain.name} className={isDragging ? "relative z-10 min-w-0 opacity-80" : "min-w-0"}
       style={{ transform: CSS.Transform.toString(transform), transition }}>
       <Card className="min-w-0 border border-divider shadow-sm">
-        <CardHeader className="items-start justify-between gap-2 px-3 pb-2 pt-3 sm:px-4">
+        <CardHeader className="flex-wrap items-start justify-between gap-2 px-3 pb-2 pt-3 sm:px-4">
           <div className="min-w-0">
-            {chain.pendingOperation && <p role="status">同步待确认 · 节点 {Array.from(new Set((JSON.parse(chain.pendingResources || "[]") as {node: number}[]).map(ref => ref.node))).join("、") || "等待面板完成"}</p>}
             <h3 className="break-words text-sm font-semibold text-foreground">{chain.name}</h3>
             <p className="break-words text-xs text-default-500">{entryName(chain.inNodeId, entryNode)}</p>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex max-w-full flex-wrap items-center gap-1.5">
             <button ref={setActivatorNodeRef} type="button" {...attributes} {...listeners}
               aria-label={`拖拽排序 ${chain.name}`} title="拖拽排序" disabled={sortDisabled}
               className="inline-flex h-8 w-8 touch-none items-center justify-center rounded-md text-default-500 hover:bg-default-100 hover:text-foreground focus-visible:outline focus-visible:outline-primary active:cursor-grabbing cursor-grab disabled:cursor-default disabled:opacity-50">
@@ -273,15 +279,19 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
                 <path d="M7 2a2 2 0 1 1 .001 4.001A2 2 0 0 1 7 2zm0 6a2 2 0 1 1 .001 4.001A2 2 0 0 1 7 8zm0 6a2 2 0 1 1 .001 4.001A2 2 0 0 1 7 14zm6-8a2 2 0 1 1-.001-4.001A2 2 0 0 1 13 6zm0 2a2 2 0 1 1 .001 4.001A2 2 0 0 1 13 8zm0 6a2 2 0 1 1 .001 4.001A2 2 0 0 1 13 14z" />
               </svg>
             </button>
-            <Switch size="sm" isDisabled={!!chain.pendingOperation} isSelected={running} aria-label={`${running ? "暂停" : "启用"} ${chain.name}`} onValueChange={onToggle} />
+            <Switch size="sm" isDisabled={!!chain.pendingOperation && !(running && recoveryStep)} isSelected={running} aria-label={`${running ? "暂停" : "启用"} ${chain.name}`} onValueChange={onToggle} />
             <Chip size="sm" color={chain.effectiveEngine === "nftables" ? "secondary" : "default"} variant="flat">
-              {pendingEngine(chain.engineOperationPhase) ? "引擎待确认" : chain.effectiveEngine === "nftables" ? "全链路 nftables" : "GOST"}
+              {switching ? (chain.switchTask?.target === "gost" ? "目标 GOST" : "目标 nftables") : pendingEngine(chain.engineOperationPhase) ? "引擎待确认" : chain.effectiveEngine === "nftables" ? "全链路 nftables" : "GOST"}
             </Chip>
-            <Chip size="sm" color={warning ? "danger" : progress ? "warning" : running ? "success" : "danger"} variant="flat">{(warning && warning.label) || progress || (running ? "运行中" : "已暂停")}</Chip>
+            <Chip size="sm" color={warning ? "danger" : switching ? "primary" : progress ? "warning" : running ? "success" : "danger"} variant="flat">{(warning && warning.label) || progress || (running ? "运行中" : "已暂停")}</Chip>
           </div>
         </CardHeader>
         <CardBody className="min-w-0 gap-3 px-3 pb-3 pt-0 sm:px-4">
-          {warning && <p className="text-xs text-danger" role="status">{warning.hint}</p>}
+        <SwitchProgress task={chain.switchTask} />
+        {chain.pendingOperation && <p role="status" className="break-words text-xs text-default-600">
+          {recoveryStep ?? <>{!switching && "同步中 · "}{cleanupSummary(chain.pendingResources)}</>}
+        </p>}
+        {warning && <p className="text-xs text-danger" role="status">{warning.hint}</p>}
           <dl className="grid gap-1 rounded-md border border-default-200 bg-default-50 px-2.5 py-2 text-xs dark:bg-default-100/50">
             <div className="flex items-start gap-2"><dt className="shrink-0 text-default-500">入口</dt><dd className="min-w-0 break-all font-mono">{formatAddress(entryNode?.serverIp || "", chain.inPort)}</dd></div>
             <div className="flex items-start justify-between gap-2">
@@ -362,6 +372,7 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
             variant="flat"
             color="primary"
             className="flex-1 min-h-8"
+            isDisabled={!!recoveryStep}
             onPress={onEdit}
             startContent={
               <svg aria-hidden="true" className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
@@ -376,7 +387,7 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTarg
             variant="flat"
             color="warning"
             className="flex-1 min-h-8"
-            isDisabled={!running || requestingProbe || probePending}
+            isDisabled={!running || !!chain.pendingOperation || requestingProbe || probePending}
             isLoading={requestingProbe || probeState === "RUNNING"}
             onPress={onProbe}
             startContent={
@@ -453,19 +464,27 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
       if (request !== lastLoad.current) return;
       if (chainRes.code === 0) setChains(chainRes.data || []); else toast.error(chainRes.msg || "读取转发链失败");
       if (nodeRes.code === 0) setNodes(nodeRes.data || []); else toast.error(nodeRes.msg || "读取节点失败");
+      if (chainRes.code === 0) return chainRes.data as ChainItem[];
     } catch {
       if (request === lastLoad.current) toast.error("读取转发链失败");
     } finally {
       if (request === lastLoad.current) setLoading(false);
     }
   };
+  const syncing = chains.some(c => c.pendingOperation || c.switchTask?.pending);
   useEffect(() => {
-    void reload();
-    const refreshVisible = () => { if (!document.hidden) void reload(); };
-    const timer = window.setInterval(refreshVisible, 5000);
+    // A slow panel response must not be invalidated by every polling tick.
+    let refreshing = false;
+    const refreshVisible = async () => {
+      if (document.hidden || refreshing) return;
+      refreshing = true;
+      try { await reload(); } finally { refreshing = false; }
+    };
+    void refreshVisible();
+    const timer = window.setInterval(refreshVisible, syncing ? 1200 : 5000);
     document.addEventListener("visibilitychange", refreshVisible);
     return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", refreshVisible); };
-  }, []);
+  }, [syncing]);
 
   const toggleViewMode = () => {
     const mode = viewMode === "direct" ? "grouped" : "direct";
@@ -598,6 +617,14 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
         else toast.success(form.id ? "转发链已更新" : "转发链已创建");
         setOpen(false);
         await reload();
+      } else if (result.transportError || result.code >= 500) {
+        const rows = await reload();
+        const before = chains.find(row => row.id === form.id);
+        const message = before && checkedSwitch(before.switchTask, rows?.find(row => row.id === form.id)?.switchTask, effectiveChainEngine);
+        if (message) {
+          setOpen(false);
+          toast(message);
+        } else toast.error("未收到保存回执，请先核对转发链列表，避免重复提交");
       } else toast.error(result.msg || "保存失败");
     } catch {
       toast.error("网络错误，请核实转发链状态");
@@ -692,7 +719,7 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
                   <Accordion selectionMode="multiple" variant="splitted" className="px-0">
                     {Array.from(group.entries, ([nodeId, items]) => {
                       const name = entryName(nodeId, nodesById.get(nodeId));
-                      const running = items.filter(chain => chain.status === 1 && !chain.nftLeaseIssue).length;
+                      const running = items.filter(chain => chain.status === 1 && !chain.nftLeaseIssue && !chain.switchTask?.pending).length;
                       return <AccordionItem key={nodeId} aria-label={name} className="border border-divider shadow-none"
                         title={<div className="flex min-w-0 items-center justify-between gap-3 pr-2">
                           <div className="flex min-w-0 items-center gap-2.5">
@@ -883,9 +910,10 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
   // 只让列表随桌面和手机布局切换，保留拓扑弹窗和选中节点。
   return <>
     <Layout>{content}</Layout>
-    {topologyChain && <ChainTopology key={topologyChain.id} chain={topologyChain} leaseAlert={leaseWarning(topologyChain.nftLeaseIssue)?.label} close={() => showTopology(null)} />}
+    {topologyChain && <ChainTopology key={topologyChain.id} chain={topologyChain} leaseAlert={leaseWarning(topologyChain.nftLeaseIssue, 'chain')?.label} close={() => showTopology(null)} />}
     <EngineOperationModal
       isOpen={!!engineChain}
+      switchTask={engineChain?.switchTask}
       operationId={engineChain?.engineOperationId}
       desiredEngine={engineChain?.chainEngine || engineChain?.effectiveEngine}
       effectiveEngine={engineChain?.effectiveEngine}

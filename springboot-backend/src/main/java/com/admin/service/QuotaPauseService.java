@@ -107,6 +107,17 @@ public class QuotaPauseService {
         Forward rule=forwards.getById(id);
         if(rule!=null && !List.of(-2,-3).contains(rule.getStatus()))return;
         ForwardIntentService.Operation op=intents.operation(id);
+        if (rule != null && Objects.equals(rule.getStatus(), -3) && op != null && op.switchesEngine()) {
+            var result = forwards.continueEngineSwitch(id, op.token());
+            if (result.getCode() == 0) {
+                retryAt.remove(id);
+                reasons.remove(id);
+            } else {
+                reasons.put(id, result.getMsg());
+                if (result.getCode() != 202) postpone(id);
+            }
+            return;
+        }
         if (rule != null && Objects.equals(rule.getStatus(), -3) && op != null && "deploy".equals(op.type())
                 && engineDeploymentService != null
                 && (engineDeploymentService.awaitingConfirmation("forward", id)

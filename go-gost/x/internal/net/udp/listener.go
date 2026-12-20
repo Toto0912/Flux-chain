@@ -97,6 +97,15 @@ func (ln *listener) Addr() net.Addr {
 	return ln.conn.LocalAddr()
 }
 
+// RangeUDPPeers takes no per-packet statistics. Only a listener handoff
+// needs to inspect the live peer pool, just before the socket is closed.
+func (ln *listener) RangeUDPPeers(visit func(net.Addr) bool) {
+	ln.connPool.m.Range(func(_, v any) bool {
+		c, ok := v.(*conn)
+		return !ok || c.isClosed() || visit(c.RemoteAddr())
+	})
+}
+
 func (ln *listener) Close() error {
 	select {
 	case <-ln.closed:

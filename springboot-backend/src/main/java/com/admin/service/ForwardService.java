@@ -83,5 +83,8 @@ public interface ForwardService extends IService<Forward> {
     R updateForwardOrder(Map<String, Object> params);
 
 
+    // Called with the per-forward claim held by the reconciliation worker.
+    R continueEngineSwitch(long id, String token);
+
     void updateForwardA(Forward forward);
 }

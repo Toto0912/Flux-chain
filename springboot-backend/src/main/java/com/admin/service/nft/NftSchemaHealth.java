@@ -54,6 +54,7 @@ public class NftSchemaHealth implements ApplicationRunner {
         COMMON_SCHEMA.put("engine_resource", List.of(
                 "node_id", "resource_id", "owner_kind", "owner_id", "generation",
                 "policy_epoch", "state", "lease_until", "meter_blocked", "binding_id"));
+        COMMON_SCHEMA.put("engine_switch", List.of("owner_kind", "owner_id", "task_id", "target_engine", "phase", "revision", "started_at", "updated_at", "finished_at", "node_details"));
         COMMON_SCHEMA.put("engine_operation", List.of("op_id", "owner_kind", "owner_id", "phase", "policy_epoch"));
         COMMON_SCHEMA.put("engine_operation_command", List.of("command_id", "op_id", "node_id"));
         COMMON_SCHEMA.put("engine_operation_node", List.of("op_id", "node_id", "phase"));
@@ -64,7 +65,7 @@ public class NftSchemaHealth implements ApplicationRunner {
 
         FORWARD_SCHEMA.put("user", List.of("settled_period"));
         FORWARD_SCHEMA.put("user_tunnel", List.of("settled_period"));
-        FORWARD_SCHEMA.put("forward_operation", List.of("forward_id", "token", "operation_type", "engine_op_id"));
+        FORWARD_SCHEMA.put("forward_operation", List.of("forward_id", "token", "operation_type", "engine_op_id", "switch_config"));
 
         CHAIN_SCHEMA.put("forward_chain", List.of(
                 "chain_engine", "effective_engine", "desired_rev", "confirmed_rev", "policy_epoch"));

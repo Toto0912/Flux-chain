@@ -391,7 +391,8 @@ CREATE TABLE IF NOT EXISTS forward_operation (
   remaining int NOT NULL DEFAULT -1,
   operation_type varchar(16) NOT NULL DEFAULT 'deploy',
   engine_op_id varchar(128) NULL,
-  new_targets longtext, new_health longtext
+  new_targets longtext, new_health longtext,
+  switch_config LONGTEXT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS tunnel_sync (
@@ -498,6 +499,22 @@ CREATE TABLE IF NOT EXISTS `engine_operation` (
   PRIMARY KEY (`op_id`),
   UNIQUE KEY `uk_engine_op_owner_rev` (`owner_kind`, `owner_id`, `rev`),
   KEY `idx_engine_op_phase_retry` (`phase`, `retry_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS engine_switch (
+  owner_kind VARCHAR(16) NOT NULL,
+  owner_id BIGINT NOT NULL,
+  task_id VARCHAR(64) NOT NULL,
+  target_engine VARCHAR(16) NOT NULL,
+  phase VARCHAR(32) NOT NULL,
+  revision BIGINT NOT NULL,
+  started_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL,
+  finished_at BIGINT NULL,
+  node_details LONGTEXT NOT NULL,
+  PRIMARY KEY (owner_kind, owner_id),
+  UNIQUE KEY uk_engine_switch_task (task_id),
+  KEY idx_switch_pending (owner_kind, finished_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS `engine_operation_command` (

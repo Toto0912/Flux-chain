@@ -1,3 +1,4 @@
+import { SwitchProgress, checkedSwitch, type SwitchTask } from "@/components/engine-switch-progress";
 import { isAdmin } from "@/utils/auth";
 import { writeClipboard } from '@/utils/clipboard';
 import { normalizeTarget, validTarget } from '@/utils/fields';
@@ -85,6 +86,7 @@ interface Forward {
   inx?: number;
   forwardEngine?: ForwardEngine;
   effectiveEngine?: ForwardEngine;
+  switchTask?: SwitchTask;
   engineOperationId?: string;
   engineOperationPhase?: string;
   nftLeaseIssue?: string;
@@ -442,6 +444,7 @@ export default function ForwardPage() {
       } else {
         console.warn('获取隧道列表失败:', tunnelsRes.msg);
       }
+      if (forwardsRes.code === 0) return forwardsRes.data as Forward[];
     } catch (error) {
       if (request !== latestListRequest.current) return;
       console.error('加载数据失败:', error);
@@ -598,14 +601,14 @@ export default function ForwardPage() {
     setDeleteModalOpen(true);
   };
 
-  const pendingDeployment = forwards.some(rule =>
+  const pendingDeployment = forwards.some(rule => rule.switchTask?.pending ||
     (rule.status === -3 || rule.status === -2) && rule.operationType !== 'remove' &&
     (rule.forwardEngine === 'nftables' || rule.effectiveEngine === 'nftables' || Boolean(rule.engineOperationId)));
   const watchLeases = forwards.some(rule => rule.status === 1 && rule.effectiveEngine === "nftables");
   useEffect(() => {
     const pending = pendingDeletes.length > 0 || pendingDeployment;
     if (!pending && (!watchLeases || loading)) return;
-    const delay = pending ? 2000 : 5000;
+    const delay = pending ? 1000 : 5000;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
@@ -730,9 +733,18 @@ export default function ForwardPage() {
         else toast.success(isEdit ? '修改成功' : '创建成功');
         setModalOpen(false);
         await loadData(false);
+      } else if (res.transportError || res.code >= 500) {
+        const rows = await loadData(false);
+        const before = isEdit && forwards.find(row => row.id === form.id);
+        const target = currentTunnelType === 2 ? 'gost' : form.forwardEngine || 'gost';
+        const message = before && checkedSwitch(before.switchTask, rows?.find(row => row.id === form.id)?.switchTask, target);
+        if (message) {
+          setModalOpen(false);
+          toast(message);
+        } else toast.error('未收到保存回执，请先核对转发列表，避免重复提交');
       } else {
         toast.error(res.msg || '操作失败');
-        if (res.transportError || res.code >= 500 || res.code === 409) await loadData(false);
+        if (res.code === 409) await loadData(false);
       }
     } catch (error) {
       console.error('提交失败:', error);
@@ -1305,14 +1317,16 @@ export default function ForwardPage() {
   // 渲染转发卡片
   const renderForwardCard = (forward: Forward, listeners?: any) => {
     const recovering = isAutoRecovering(forward) && !pendingDeletes.includes(forward.id);
-    const warning = (forward.serviceRunning || recovering) && leaseWarning(forward.nftLeaseIssue);
-    const statusDisplay = warning ? { color: recovering ? "warning" : "danger", text: warning.label } : getStatusDisplay(forward.status);
+    const switching = forward.switchTask?.pending;
+    const warning = (forward.serviceRunning || recovering || switching) && leaseWarning(forward.nftLeaseIssue, switching ? 'pending' : 'forward');
+    const statusDisplay = warning ? { color: recovering ? "warning" : "danger", text: warning.label } : switching
+      ? { color: "primary", text: "切换中" } : getStatusDisplay(forward.status);
     if (forward.status === -3 && pendingDeletes.includes(forward.id)) statusDisplay.text = "删除待确认";
     const strategyDisplay = getStrategyDisplay(forward.strategy);
     const healthEnabled = forward.targetHealth?.enabled;
     
     return (
-      <Card key={forward.id} className="group shadow-sm border border-divider hover:shadow-md transition-shadow duration-200">
+      <Card key={forward.id} className="group min-w-0 shadow-sm border border-divider hover:shadow-md transition-shadow duration-200">
         <CardHeader className="pb-2">
           <div className="flex justify-between items-start w-full">
 
@@ -1320,7 +1334,7 @@ export default function ForwardPage() {
               <h3 className="font-semibold text-foreground truncate text-sm">{forward.name}</h3>
               <p className="text-xs text-default-500 truncate">{forward.tunnelName}</p>
             </div>
-            <div className="flex items-center gap-1.5 ml-2">
+            <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 ml-2">
               {viewMode === 'direct' && (
                 <div 
                   className={`cursor-grab active:cursor-grabbing p-2 text-default-400 hover:text-default-600 transition-colors touch-manipulation ${
@@ -1364,12 +1378,13 @@ export default function ForwardPage() {
                 const response = await forceDeleteForward(forward.id);
                 if (response.code === 0) await loadData(false); else toast.error(response.msg || "恢复操作失败");
               }}>处理待删除规则</Button>}
-              {!recovering && forward.pendingReason && <span className="text-xs text-warning-600">{forward.pendingReason}</span>}
             </div>
           </div>
         </CardHeader>
         
-        <CardBody className="pt-0 pb-3">
+        <CardBody className="min-w-0 pt-0 pb-3">
+          <SwitchProgress task={forward.switchTask} />
+          {!recovering && forward.pendingReason && <p className="mb-2 break-words text-xs text-warning-600">{forward.pendingReason}</p>}
           {warning && <p className={recovering ? "mb-2 text-xs text-warning-700" : "mb-2 text-xs text-danger"} role="status">{warning.hint}</p>}
           <div className="space-y-2">
             {/* 地址信息 */}
@@ -1431,9 +1446,9 @@ export default function ForwardPage() {
                   size="sm"
                   className="text-xs"
                 >
-                  {pendingEngine(forward.engineOperationPhase) ? "引擎待确认" : forward.effectiveEngine === "nftables" ? "nftables" : "GOST"}
+                  {switching ? (forward.switchTask?.target === "gost" ? "目标 GOST" : "目标 nftables") : pendingEngine(forward.engineOperationPhase) ? "引擎待确认" : forward.effectiveEngine === "nftables" ? "nftables" : "GOST"}
                 </Chip>
-                {engineProgress(forward.engineOperationPhase) && (
+                {!switching && engineProgress(forward.engineOperationPhase) && (
                   <Chip size="sm" variant="flat" color="warning">{engineProgress(forward.engineOperationPhase)}</Chip>
                 )}
                 <Button
@@ -1457,14 +1472,14 @@ export default function ForwardPage() {
             </div>
           </div>
           
-          <div className="flex gap-1.5 mt-3">
+          <div className={forward.status === -1 ? "mt-3 grid grid-cols-2 gap-1.5" : "mt-3 flex flex-wrap gap-1.5"}>
             <Button
               size="sm"
               variant="flat"
               color="primary"
               isDisabled={forward.status !== 1 && forward.status !== -1}
               onPress={() => handleEdit(forward)}
-              className="flex-1 min-h-8"
+              className={forward.status === -1 ? "col-span-2 min-h-8 w-full" : "min-h-8 min-w-0 flex-1 px-2"}
               startContent={
                 <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
                   <path d="M13.586 3.586a2 2 0 112.828 2.828l-.793.793-2.828-2.828.793-.793zM11.379 5.793L3 14.172V17h2.828l8.38-8.379-2.83-2.828z" />
@@ -1478,7 +1493,7 @@ export default function ForwardPage() {
               variant="flat"
               color="warning"
               onPress={healthEnabled ? () => setHealthForward(forward) : () => handleDiagnose(forward)}
-              className="flex-1 min-h-8"
+              className="min-h-8 min-w-0 flex-1 px-2"
               startContent={healthEnabled ? (
                 <svg aria-hidden="true" className="w-3 h-3" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2">
                   <path d="M2 10h4l2-5 4 10 2-5h4" strokeLinecap="round" strokeLinejoin="round" />
@@ -1496,7 +1511,7 @@ export default function ForwardPage() {
               variant="flat"
               color="danger"
               onPress={() => handleDelete(forward)}
-              className="flex-1 min-h-8"
+              className="min-h-8 min-w-0 flex-1 px-2"
               startContent={
                 <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
                   <path fillRule="evenodd" d="M9 2a1 1 0 000 2h2a1 1 0 100-2H9z" clipRule="evenodd" />
@@ -2471,6 +2486,7 @@ export default function ForwardPage() {
         </Modal>
         <EngineOperationModal
           isOpen={!!engineForward}
+          switchTask={engineForward?.switchTask}
           operationId={engineForward?.engineOperationId}
           desiredEngine={engineForward?.forwardEngine || engineForward?.effectiveEngine}
           effectiveEngine={engineForward?.effectiveEngine}
