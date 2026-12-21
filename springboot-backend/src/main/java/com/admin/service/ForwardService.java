@@ -37,6 +37,8 @@ public interface ForwardService extends IService<Forward> {
      */
     R updateForward(ForwardUpdateDto forwardUpdateDto);
 
+    R syncListener(ForwardUpdateDto dto, String generation, Long revision, Long updatedAt);
+
     /**
      * 删除端口转发
      * @param id 转发ID

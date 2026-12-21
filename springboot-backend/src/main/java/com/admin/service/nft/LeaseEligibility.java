@@ -27,6 +27,12 @@ final class LeaseEligibility {
         return ends.size()==1 ? Math.min(max,ends.get(0)) : 0;
     }
 
+    long chainDeadline(int userId) {
+        var ends = db.query("SELECT exp_time FROM user WHERE id=? AND status=1 AND role_id=0",
+                (rs,i)->rs.getLong(1), userId);
+        return ends.size() == 1 ? ends.get(0) : 0;
+    }
+
     Map<Long,Long> deadlines(Set<Long> ids, boolean chain) {
         Map<Long,Long> out = new HashMap<>();
         if (ids.isEmpty()) return out;

@@ -41,6 +41,7 @@ class LeaseStage3MySqlIntegrationTest {
     @Resource ForwardIntentService intents;
     @Resource EngineDeploymentService deploymentService;
     @Resource QuotaPauseService quotaPauseService;
+    @Resource com.admin.service.nft.NftTargetStatus targetStatus;
     @Resource NftSchemaHealth schemaHealth;
     @Resource ForwardMapper forwardMapper;
     @Resource TunnelMapper tunnelMapper;
@@ -296,4 +297,55 @@ class LeaseStage3MySqlIntegrationTest {
         assertEquals(1L, ((Number) restored.get("policy_epoch")).longValue());
         assertNull(intents.operation(FWD_ID));
     }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void undeliveredDomainSwitchOnlyRestoresTheAuthorizedOriginalSnapshot() {
+        seedFixture();
+        db.update("UPDATE forward SET forward_engine='gost',effective_engine='gost', remote_addr='game.test:443' WHERE id=?", FWD_ID);
+        Forward old = forwardMapper.selectById(FWD_ID);
+        Tunnel tunnel = tunnelMapper.selectById(TUNNEL_ID);
+        UserTunnel grant = userTunnelMapper.selectById(GRANT_ID);
+        Forward next = new Forward();
+        org.springframework.beans.BeanUtils.copyProperties(old, next);
+        next.setRemoteAddr("edited.test:443");
+        next.setForwardEngine("nftables");
+        String token = intents.beginSwitch(old,tunnel,grant,intents.end(old,tunnel,grant),next,true);
+        assertNotNull(token);
+        assertEquals(1,forwardMapper.handOverToNft(FWD_ID));
+        db.update("UPDATE forward SET desired_rev=2, policy_epoch=2 WHERE id=?", FWD_ID);
+        assertFalse(intents.rollbackUnappliedDeployment(old,tunnel,grant,token,2,3,1,true,()->fail("stale epoch")));
+        assertTrue(forwards.rollbackUndelivered(forwardMapper.selectById(FWD_ID), null, 1, true, () -> true));
+        var pending = intents.operation(FWD_ID);
+        assertEquals(ForwardIntentService.RESTORE_GOST,pending.type());
+        Forward restored = intents.switchTarget(FWD_ID,pending);
+        assertEquals(2L,restored.getDesiredRev());
+        assertEquals("game.test:443",restored.getRemoteAddr());
+        assertEquals(-3,forwardMapper.selectById(FWD_ID).getStatus());
+        db.update("UPDATE user_tunnel SET status=0 WHERE id=?", GRANT_ID);
+        assertFalse(intents.canRestore(old,tunnel,grant,token));
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void failedMoveToANewNodeDoesNotHideTheConfirmedSource() {
+        seedFixture();
+        db.update("UPDATE forward SET remote_addr='game.test:443',nft_target_family=4,desired_rev=2 WHERE id=?", FWD_ID);
+        insertAutoRecoverEngineOp("FAILED");
+        db.update("UPDATE engine_operation SET operation_kind='update',expected_rev=0,failure_category='DEFINITE_NOT_APPLIED' WHERE op_id=?",OP_ID);
+        for (String protocol : java.util.List.of("tcp","udp")) {
+            db.update("INSERT INTO engine_resource(node_id,resource_id,owner_kind,owner_id,`role`,protocol,port,state,family,generation,policy_epoch,engine)" +
+                    " VALUES (?,?,'forward',?,'forward',?,29840,'active',4,1,1,'nftables')",
+                    NODE_ID,"source-"+protocol,FWD_ID,protocol);
+        }
+        // An offline source still returns a pending node. A stale policy
+        // epoch or an uncertain destination must not expose an old result.
+        assertEquals(0,targetStatus.read("forward", FWD_ID, USER_ID, 1).getCode());
+        db.update("UPDATE engine_operation SET phase='APPLY_UNCONFIRMED' WHERE op_id=?",OP_ID);
+        assertNotEquals(0,targetStatus.read("forward", FWD_ID, USER_ID, 1).getCode());
+        db.update("UPDATE engine_operation SET phase='FAILED' WHERE op_id=?",OP_ID);
+        db.update("UPDATE forward SET policy_epoch=3 WHERE id=?",FWD_ID);
+        assertNotEquals(0,targetStatus.read("forward", FWD_ID, USER_ID, 1).getCode());
+    }
+
 }

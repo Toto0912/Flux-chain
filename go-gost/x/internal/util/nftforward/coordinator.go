@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,6 +31,7 @@ type UsageSender func(ctx context.Context, batch UsageBatch) error
 // Coordinator serializes all nftables state mutations, token allocations,
 // local journal persistence, lease enforcement, and usage sampling on a node.
 type Coordinator struct {
+	dns              domainRuntime
 	protocolMask     int
 	protocolRevision int64
 	protocolFailed   map[int]bool
@@ -51,6 +51,7 @@ type Coordinator struct {
 	authNodeID       int64
 	sessionID        string
 	usageSender      UsageSender
+	usageWake        chan struct{}
 	health           map[string]*targetMonitor
 	flushMu          sync.Mutex
 	cancel           context.CancelFunc
@@ -332,6 +333,8 @@ func NewCoordinator(backend Backend, journal *JournalStore, probeSecret []byte) 
 	nowWall := time.Now().UnixMilli()
 	nowMono := time.Now()
 	c := &Coordinator{
+		usageWake:      make(chan struct{}, 1),
+		dns:            domainRuntime{wake: make(chan struct{}, 1)},
 		backend:        backend,
 		journal:        journal,
 		wal:            wal,
@@ -387,6 +390,7 @@ func (c *Coordinator) ResetSession(nodeID int64, sessionID string) {
 		c.nodeID = nodeID
 	}
 	if c.sessionID != sessionID {
+		c.dns.resetSession()
 		c.sessionV2 = false
 		c.tcpProbe.ResetSession(sessionID)
 		c.cap = CapabilityReport{}
@@ -405,12 +409,12 @@ func (c *Coordinator) TcpProbeServer() *ScopedTcpProbeServer {
 	return c.tcpProbe
 }
 
-// FindChainService looks up an active/paused persisted nftables chain item by its serviceName.
+// FindChainService looks up an active persisted nftables chain item by its serviceName.
 func (c *Coordinator) FindChainService(name string, chainID int64) (role string, listenPort int, probePort int, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, pi := range c.state.Items {
-		if pi.State == "retired" || pi.Item.OwnerKind != "chain" || pi.Item.OwnerID != chainID {
+		if c.journalCorrupt || pi.State != "active" || pi.Item.Paused || pi.Item.Draining || pi.ProtocolFenced || c.leaseLeftLocked(pi, c.wallNowMs(), c.monoNow()) <= 0 || pi.Item.OwnerKind != "chain" || pi.Item.OwnerID != chainID {
 			continue
 		}
 		if pi.Item.ServiceName == name && pi.Item.Transport == "tcp" {
@@ -447,10 +451,16 @@ func (c *Coordinator) Start(ctx context.Context) {
 		port int
 	}
 	fencedMap := make(map[uint16]bool, len(c.state.FencedTokens))
-	for _, t := range c.state.FencedTokens {
-		fencedMap[t] = true
-	}
 	expiredChanged := false
+	// Set the expected mask before inspecting existing mappings. With no
+	// families this only configures readback; it does not rewrite the guard.
+	if c.backend != nil {
+		if err := c.configureGuard(runCtx, c.protocolMask, nil); err != nil {
+			c.journalCorrupt, c.journalErr = true, err
+			c.mu.Unlock()
+			return
+		}
+	}
 	// A previous fence may have reached the kernel while the checkpoint disk was full.
 	if c.backend != nil && len(c.state.Items) > 0 {
 		snap, err := c.backend.Inspect(runCtx, c.state.InstanceID)
@@ -459,11 +469,23 @@ func (c *Coordinator) Start(ctx context.Context) {
 			c.mu.Unlock()
 			return
 		}
+		if len(c.state.PendingDNS) > 0 {
+			if err := c.recoverDNSStartLocked(runCtx, snap); err != nil {
+				c.journalCorrupt, c.journalErr = true, err
+				c.mu.Unlock()
+				return
+			}
+			expiredChanged = true
+		}
 		for tok, blocked := range snap.FencedTokens {
 			if blocked {
 				fencedMap[tok] = true
 			}
 		}
+	}
+	// Include tokens just fenced by recoverDNSStartLocked.
+	for _, t := range c.state.FencedTokens {
+		fencedMap[t] = true
 	}
 	for rid, pi := range c.state.Items {
 		if pi.State != "retired" && !pi.Item.Draining && pi.Item.ProbePort > 0 {
@@ -516,9 +538,8 @@ func (c *Coordinator) Start(ctx context.Context) {
 		restoreError = c.journal.SaveWithBackup(c.state)
 	}
 	if restoreError == nil && c.protocolMask != 0 {
-		restoreError = c.configureGuard(runCtx, c.protocolMask, nil)
 		families := c.protocolFamilies()
-		if len(families) > 0 && restoreError == nil {
+		if len(families) > 0 {
 			rep, err := c.backend.ProbeCapabilities(runCtx, c.state.InstanceID, true)
 			for _, f := range families {
 				if err != nil || !rep.ActiveVerified || !rep.Features.protocolReady(f) {
@@ -612,15 +633,16 @@ func (c *Coordinator) Stop() {
 
 func (c *Coordinator) backgroundLoop(ctx context.Context) {
 	// An HTTP sender waiting for an ACK must not delay local lease expiry.
-	go c.periodic(ctx, c.SampleAndFlushUsage)
-	c.periodic(ctx, func(ctx context.Context) {
+	go c.periodic(ctx, c.usageWake, c.SampleAndFlushUsage)
+	go c.dnsRefreshLoop(ctx)
+	c.periodic(ctx, nil, func(ctx context.Context) {
 		c.EnforceLocalLeases(ctx)
 		c.recoverSwitches(ctx)
 		c.refreshTargets(ctx)
 	})
 }
 
-func (c *Coordinator) periodic(ctx context.Context, task func(context.Context)) {
+func (c *Coordinator) periodic(ctx context.Context, wake <-chan struct{}, task func(context.Context)) {
 	ticker := time.NewTicker(usageSampleInterval)
 	defer ticker.Stop()
 	for {
@@ -628,8 +650,9 @@ func (c *Coordinator) periodic(ctx context.Context, task func(context.Context)) 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			task(ctx)
+		case <-wake:
 		}
+		task(ctx)
 	}
 }
 
@@ -715,8 +738,16 @@ func cloneLocalState(st LocalState) LocalState {
 	cp := st
 	cp.Items = make(map[string]PersistedItem, len(st.Items))
 	for k, v := range st.Items {
-		cp.Items[k] = v
+		cp.Items[k] = clonePersisted(v)
 	}
+	cp.RecoveryDNS = make(map[string]retiredDNS, len(st.RecoveryDNS))
+	for k, v := range st.RecoveryDNS {
+		cp.RecoveryDNS[k] = v
+	} // immutable recovery evidence
+	cp.PendingDNS = make(map[string]dnsChange, len(st.PendingDNS))
+	for k, v := range st.PendingDNS {
+		cp.PendingDNS[k] = v
+	} // immutable deltas
 	cp.FencedTokens = append([]uint16(nil), st.FencedTokens...)
 	cp.OwnerFloors = make(map[string]int64, len(st.OwnerFloors))
 	for k, v := range st.OwnerFloors {
@@ -793,6 +824,12 @@ func (c *Coordinator) executePlanOp(ctx context.Context, req PlanRequest, action
 		receipt.reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "unsupported lease version or grant mode")
 		return receipt
 	}
+	for _, item := range req.Items {
+		if err := wireTargetCheck(item); err != nil {
+			receipt.reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, err.Error())
+			return receipt
+		}
+	}
 	if !c.checkPlanRevision(ctx, req, &receipt) || !c.validatePlanItems(req, &receipt) {
 		return receipt
 	}
@@ -805,6 +842,9 @@ func (c *Coordinator) executePlanOp(ctx context.Context, req PlanRequest, action
 		}
 	}
 	c.sessionV2 = c.sessionV2 || req.LeaseVersion == 2
+	if !c.resolvePlanLocked(&req, activate, &receipt) {
+		return receipt
+	}
 	plan := c.stagePlan(req, activate, &receipt)
 	if plan == nil {
 		return receipt
@@ -824,6 +864,9 @@ func (c *Coordinator) executePlanOp(ctx context.Context, req PlanRequest, action
 		}
 	}
 	result := c.applyStaged(ctx, plan, receipt)
+	if result.Success && activate && req.ResolutionRef != "" {
+		c.recordDeploymentLocked(req)
+	}
 	if _, pending := c.state.PendingIntents[receipt.CommandID]; pending && !result.Success {
 		// Failure of a retry does not prove the first attempt was not applied.
 		result.ErrorCategory = ErrCatUnconfirmed
@@ -934,6 +977,10 @@ func (c *Coordinator) recheckReplay(ctx context.Context, req PlanRequest, receip
 	leases := make(map[uint16]int, len(req.Items))
 	for _, it := range req.Items {
 		pi, ok := c.state.Items[it.ResourceID]
+		if pi.DNS != nil && (!c.dns.guards[scopeFor(pi.Item)].Complete || c.blockedDomainLocked(pi)) {
+			receipt.reject(ErrCodePolicyConflict, ErrCatUnconfirmed, "domain deployment requires verification")
+			return
+		}
 		left := c.leaseLeftLocked(pi, receipt.ObservedAt, monoNow)
 		expired := left <= 0
 		if !ok || pi.Item.Generation != it.Generation || pi.Item.Draining ||
@@ -1192,8 +1239,10 @@ func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanRec
 			LeaseVersion: req.LeaseVersion,
 			LeaseUntil:   leaseUntil,
 		}
+		pi.DNS = req.resolved[it.ResourceID]
+
 		if prev, ok := prevItems[it.ResourceID]; ok {
-			pi.rememberDestinations(prev)
+			pi.rememberDestinations(c.state.withPendingDestinations(prev))
 		}
 		// Switch ingress and drain the preceding generation in one backend change.
 		if stateStr == "active" && it.OwnerID > 0 {
@@ -1298,6 +1347,9 @@ func (c *Coordinator) buildLeaseGrantsLocked(st LocalState, wallNow int64, repla
 }
 
 func (c *Coordinator) applyStateLocked(ctx context.Context, st LocalState, wallNow int64, replay string, extraMono map[string]time.Time) (map[uint16]int, error) {
+	if err := c.protectUnknownLocked(ctx, &st); err != nil {
+		return nil, err
+	}
 	applied, grants, leaseMap := c.buildLeaseGrantsLocked(st, wallNow, replay, extraMono)
 	if db, ok := c.backend.(DeadlineBackend); ok {
 		appliedSec, err := db.ApplyDeadlines(ctx, st.InstanceID, applied, st.FencedTokens, grants)
@@ -1512,6 +1564,8 @@ func (c *Coordinator) commitStaged(plan *stagedPlan, receipt PlanReceipt, digest
 	nextState, intent := plan.state, plan.intent
 	ownerKey := ownerKeyOf(intent.Owner)
 	delete(nextState.PendingIntents, intent.CommandID)
+	// An activated exit is still a candidate until the entry is published.
+	// RetirePlan owns the lifetime of the last confirmed recovery evidence.
 	nextState.Tokens = plan.tokens.Snapshot()
 	nextState.SnapshotGen++
 	if ownerKey != "" {
@@ -2106,7 +2160,7 @@ func (pi *PersistedItem) rememberDestinations(old PersistedItem) {
 		seen[EndpointAddr{IP: t.IP, Port: t.Port}] = true
 	}
 	add := func(ep EndpointAddr) {
-		if !seen[ep] {
+		if ep.IP != "" && !seen[ep] {
 			pi.PriorDestinations = append(pi.PriorDestinations, ep)
 			seen[ep] = true
 		}
@@ -2140,7 +2194,7 @@ func (c *Coordinator) cleanupFlows(ctx context.Context, req PlanRequest) (map[ui
 	items := make(map[uint16]PlanItem, len(req.ResourceIDs))
 	for _, rid := range req.ResourceIDs {
 		if pi, ok := c.state.Items[rid]; ok {
-			items[pi.Token] = pi.cleanupItem()
+			items[pi.Token] = c.state.withPendingDestinations(pi).cleanupItem()
 		}
 	}
 	if len(items) == 0 {
@@ -2211,6 +2265,7 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 		}
 	}
 	var fenceTokens []uint16
+	var settle bool
 	fencedMap := make(map[uint16]bool, len(nextState.FencedTokens))
 	for _, t := range nextState.FencedTokens {
 		fencedMap[t] = true
@@ -2222,6 +2277,7 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 			results = append(results, ResourceStatus{ResourceID: rid, Present: false, Reason: "NOT_FOUND"})
 			continue
 		}
+		settle = settle || (!pi.Item.Paused && pi.metered())
 		pi.Item.Paused = true
 		if pi.State != "prepared" {
 			pi.State = "paused"
@@ -2307,6 +2363,15 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 		receipt.Message = err.Error()
 		receipt.Retryable = true
 		return receipt
+	}
+	// A prompt resume must still wait for the final usage ACK. Wake the
+	// existing worker on the first fence instead of waiting for its next
+	// five-second tick. Never block a control command on the HTTP sender.
+	if settle {
+		select {
+		case c.usageWake <- struct{}{}:
+		default:
+		}
 	}
 	receipt.Success = true
 	return receipt
@@ -2493,6 +2558,7 @@ func (c *Coordinator) RetirePlan(ctx context.Context, req PlanRequest) PlanRecei
 		if pi.Item.ProbePort > 0 {
 			stopProbePorts = append(stopProbePorts, pi.Item.ProbePort)
 		}
+		nextState.keepRecoveryDNS(req, pi)
 		delete(nextState.Items, rid)
 		for key, meter := range nextState.MeterBaselines {
 			if meter.ResourceID == rid {
@@ -2894,6 +2960,12 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) (out Plan
 			} else {
 				st.Reason = "EXPIRED_OR_PAUSED"
 			}
+		case pi.DNS != nil && !pi.Item.Draining && !c.dns.guards[scopeFor(pi.Item)].Complete &&
+			(!isV2 || monoEnd.Sub(monoNow) >= left):
+			// A reconnect can deliver the lease batch before the new guard.
+			// Keep only the existing grant. Earlier deadlines, revocations and
+			// draining flows do not depend on configuration synchronization.
+			st.Reason = "DNS_GUARD_PENDING"
 		default:
 			if isV2 {
 				renewGrants[pi.Token] = LeaseGrant{MonoDeadline: monoEnd, MaxSec: capSec}
@@ -3290,6 +3362,10 @@ func (c *Coordinator) checkpointUsage(sent map[string]bool) bool {
 	return true
 }
 
+func (pi *PersistedItem) metered() bool {
+	return !pi.Finalized && pi.State != "prepared" && pi.Item.Billing != "" && pi.Item.Billing != "diagnostic"
+}
+
 func (c *Coordinator) sampleCountersLocked(ctx context.Context, now int64) error {
 	if c.backend == nil || len(c.state.Items) == 0 {
 		return nil
@@ -3297,7 +3373,7 @@ func (c *Coordinator) sampleCountersLocked(ctx context.Context, now int64) error
 	monoNow := c.monoNow()
 	var tokens []uint16
 	for _, pi := range c.state.Items {
-		if pi.Finalized || pi.State == "prepared" || pi.Item.Billing == "" || pi.Item.Billing == "diagnostic" {
+		if !pi.metered() {
 			continue
 		}
 		tokens = append(tokens, pi.Token)
@@ -3318,7 +3394,7 @@ func (c *Coordinator) sampleCountersLocked(ctx context.Context, now int64) error
 	var newBatchDigests []string
 	for _, rid := range sortedKeys(next.Items) {
 		pi := next.Items[rid]
-		if pi.Finalized || pi.State == "prepared" || pi.Item.Billing == "" || pi.Item.Billing == "diagnostic" {
+		if !pi.metered() {
 			continue
 		}
 		cr, ok := counters[pi.Token]
@@ -3433,7 +3509,7 @@ func (c *Coordinator) Inventory() ([]InventoryEntry, string, bool) {
 	return out, c.state.InstanceID, c.started && !c.journalCorrupt && len(c.state.PendingIntents) == 0
 }
 
-// BusinessTargets observes real conntrack destinations for exit nftables items.
+// FIFOTargets reports only the selected target for new connections.
 func (c *Coordinator) FIFOTargets() map[string]string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -3445,17 +3521,20 @@ func (c *Coordinator) FIFOTargets() map[string]string {
 			continue
 		}
 		if targets := activeTargets(it); len(targets) > 0 {
-			out[it.ServiceName] = net.JoinHostPort(targets[0].IP, strconv.Itoa(targets[0].Port))
+			if pi.DNS == nil || c.readyDNSLocked(pi) {
+				out[it.ServiceName] = configuredDestination(targets[0])
+			}
 		}
 	}
 	return out
 }
 
+// BusinessTargets reports observed conntrack destinations, including old flows.
 func (c *Coordinator) BusinessTargets(ctx context.Context) map[string]string {
 	c.mu.Lock()
 	exits := make([]PersistedItem, 0)
 	for _, pi := range c.state.Items {
-		if pi.Item.Role == "exit" && pi.Item.ServiceName != "" && pi.State == "active" && c.leaseLeftLocked(pi, c.wallNowMs(), c.monoNow()) > 0 {
+		if pi.Item.Role == "exit" && (pi.DNS == nil || c.readyDNSLocked(pi)) && pi.Item.ServiceName != "" && pi.State == "active" && c.leaseLeftLocked(pi, c.wallNowMs(), c.monoNow()) > 0 {
 			exits = append(exits, pi)
 		}
 	}
@@ -3469,18 +3548,19 @@ func (c *Coordinator) BusinessTargets(ctx context.Context) map[string]string {
 	if err != nil {
 		return out
 	}
-	services := make(map[uint16]string, len(exits))
+	services := make(map[uint16]PersistedItem, len(exits))
 	for _, pi := range exits {
-		services[pi.Token] = strings.TrimSuffix(pi.Item.ServiceName, "_udp")
+		services[pi.Token] = pi
 	}
 	ambiguous := make(map[string]bool)
 	for _, f := range flows {
-		svc := services[f.Token]
+		pi := services[f.Token]
+		svc := strings.TrimSuffix(pi.Item.ServiceName, "_udp")
 		if svc == "" || f.ReplySrc == "" || f.ReplyPort == 0 || ambiguous[svc] {
 			continue
 		}
-		dst := net.JoinHostPort(f.ReplySrc, strconv.Itoa(int(f.ReplyPort)))
-		if prior, ok := out[svc]; ok && prior != dst {
+		dst := businessDestination(pi, f)
+		if prior, ok := out[svc]; dst == "" || ok && prior != dst {
 			delete(out, svc)
 			ambiguous[svc] = true
 			continue

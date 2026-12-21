@@ -8,7 +8,7 @@ export LC_ALL=C
 
 
 # 安装和更新仅使用 Toto0912/flux-chain 的匹配版本资源。
-RELEASE_VERSION="1.2.6"
+RELEASE_VERSION="1.2.7"
 RELEASE_URL="https://github.com/Toto0912/flux-chain/releases/download/v$RELEASE_VERSION"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -243,7 +243,7 @@ check_docker() {
 # 显示菜单
 show_menu() {
   echo "==============================================="
-  echo "          FluxChain v1.2.6 面板管理脚本"
+  echo "          FluxChain v1.2.7 面板管理脚本"
   echo "==============================================="
   echo "请选择操作："
   echo "1. 安装面板"
@@ -832,6 +832,22 @@ EOF
     return 1
   fi
 
+  verify_forward_schema || return 1
+}
+
+# Both engines use the same forward mapper. Check the actual column even if
+# the migration skipped an existing column with the same name.
+verify_forward_schema() {
+  local valid
+  if ! valid=$(docker exec gost-mysql sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -BN -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "$1"' sh \
+    "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward' AND column_name='nft_target_family' AND data_type='tinyint' AND is_nullable='YES' AND column_default IS NULL"); then
+    echo "无法核验 forward.nft_target_family，已停止部署。请检查数据库连接与查询权限后重试。" >&2
+    return 1
+  fi
+  if [[ "$valid" != 1 ]]; then
+    echo "forward.nft_target_family 应为可空 TINYINT，默认 NULL。请检查现有字段与数据，修正后重新部署。" >&2
+    return 1
+  fi
 }
 
 # 只校验仍待首次改密的账户，不写入数据库或本地口令文件。
@@ -978,7 +994,10 @@ update_panel() {
   check_initial_admin_file || return 1
   $DOCKER_CMD stop backend || return 1
   export_migration_sql || { echo "备份失败，后端保持停止。" >&2; return 1; }
-  migrate_database || return 1
+  migrate_database || {
+    echo "新版服务尚未替换，旧后端已停止。请保留原卷与本次 SQL 备份，修正数据库后重新执行 update。回退前请核对备份与原版本。" >&2
+    return 1
+  }
   initialize_admin || return 1
   $DOCKER_CMD up -d --no-deps --no-build --pull never --force-recreate backend frontend || return 1
   wait_backend_healthy || return 1

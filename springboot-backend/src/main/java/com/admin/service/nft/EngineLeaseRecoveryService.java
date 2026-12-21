@@ -398,11 +398,13 @@ public class EngineLeaseRecoveryService {
     }
 
     static String ruleKey(Forward f, Tunnel t) {
-        return EngineDeploymentService.computeDigestSha256(JSON.toJSONString(Arrays.asList(
+        var fields = new ArrayList<Object>(Arrays.asList(
                 f.getId(), f.getUserId(), f.getTunnelId(), f.getInPort(), f.getOutPort(), f.getRemoteAddr(),
                 f.getStrategy(), f.getInterfaceName(), f.getProbeMode(), f.getUdpEchoPort(), f.getTargetHealthConfig(),
                 f.getForwardEngine(), f.getEffectiveEngine(), t.getId(), t.getStatus(), t.getType(), t.getInNodeId(),
-                t.getTcpListenAddr(), t.getUdpListenAddr(), t.getInterfaceName(), t.getTrafficRatio(), t.getFlow())));
+                t.getTcpListenAddr(), t.getUdpListenAddr(), t.getInterfaceName(), t.getTrafficRatio(), t.getFlow()));
+        if (f.getNftTargetFamily() != null) fields.add(f.getNftTargetFamily());
+        return EngineDeploymentService.computeDigestSha256(JSON.toJSONString(fields));
     }
 
     private boolean validCandidate(Forward f, EngineOperation op, JSONObject plan) {

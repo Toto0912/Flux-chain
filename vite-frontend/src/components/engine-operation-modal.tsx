@@ -10,10 +10,12 @@ import {
   retryEngineOperation,
   rollbackEngineOperation,
 } from '@/api';
+import { EngineDomainStatus } from "./engine-domain-status";
 import { SwitchProgress, type SwitchTask } from './engine-switch-progress';
 import { writeClipboard } from '@/utils/clipboard';
 
 interface EngineOperationModalProps {
+  domainOwner?: { kind: "forward" | "chain"; id: number };
   isOpen: boolean;
   operationId?: string;
   ruleName?: string;
@@ -48,6 +50,8 @@ const PHASE_LABEL: Record<string, string> = {
 export function leaseWarning(issue?: string, context: 'forward' | 'chain' | 'pending' = 'forward') {
   if (!issue) return null;
   switch (issue) {
+    case "DNS_GUARD_PENDING":
+      return { label: "入口保护待同步", hint: "节点重连后正在核对公开入口地址。确认前只保留原租约，保护清单同步后自动重试续租。" };
     case "USAGE_PENDING":
       return { label: "计量上报受阻", hint: "节点 /flow/usage-v2 计量上报积压导致续约受阻。请检查反向代理是否转发 /flow/usage-v2、后端日志及数据库是否完成升级迁移。" };
     case "CLOCK_ANOMALY":
@@ -96,6 +100,7 @@ const PHASE_COLOR: Record<string, 'success' | 'warning' | 'danger' | 'primary' |
 };
 
 export function EngineOperationModal({
+  domainOwner,
   isOpen,
   operationId: initialId,
   ruleName,
@@ -397,6 +402,9 @@ export function EngineOperationModal({
               </div>
             </>
           ) : null}
+          {isOpen && domainOwner && !task?.pending && shownEffective === "nftables" && (
+            <EngineDomainStatus key={`${domainOwner.kind}-${domainOwner.id}-${operationId || ""}`} {...domainOwner} />
+          )}
         </ModalBody>
         <ModalFooter className={`flex flex-wrap gap-2 ${operationId ? 'justify-between' : 'justify-end'}`}>
           {operationId && (

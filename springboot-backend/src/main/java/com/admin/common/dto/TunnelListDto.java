@@ -35,6 +35,8 @@ public class TunnelListDto {
     private String protocol;
 
     private Boolean nftEligible;
+    private java.util.List<Integer> nftAllowedFamilies;
+    private String nftFamilyReason;
 
     private String nftIneligibleReason;
 }

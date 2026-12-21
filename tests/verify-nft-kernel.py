@@ -5,6 +5,11 @@ import re
 from pathlib import Path
 
 REQUIRED = {
+    "TestDomainSystemResolver",
+    "TestLinuxDomainRefreshFlowsAndCounters",
+    "TestIngressMapLookupsArePortable",
+    "TestDomainExitActivationPreservesConfirmedCacheUntilRetire",
+    "TestDomainScopedSnapshotsAndHistory",
     "TestLinuxProtocolBlockMatrix",
     "TestLinuxProtocolBlockFlowState",
     "TestLinuxProtocolBlockIsolation",
@@ -58,6 +63,8 @@ REQUIRED = {
 suite = Path(__file__).resolve().parents[1] / "go-gost/x/internal/util/nftforward"
 for test in suite.glob("*_test.go"):
     REQUIRED.update(re.findall(r"(?m)^func (Test\w+)\(", test.read_text(encoding="utf-8")))
+if sys.argv[2:] == ["--race"]:
+    REQUIRED = {case for case in REQUIRED if case.split("/")[0] != "TestStage2Scale1000AndEditLatency"}
 
 passed, rejected = set(), set()
 with Path(sys.argv[1]).open(encoding="utf-8-sig") as events:

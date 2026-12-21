@@ -2,7 +2,7 @@ import { SwitchProgress, checkedSwitch, type SwitchTask } from "@/components/eng
 import { isAdmin } from "@/utils/auth";
 import { useForwardCleanup } from "@/components/forward-cleanup";
 import { writeClipboard } from '@/utils/clipboard';
-import { normalizeTarget, validTarget } from '@/utils/fields';
+import { normalizeTarget, validTarget, nftTargetOptions, type NftFamily } from '@/utils/fields';
 import { useState, useEffect, useMemo, useRef } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
@@ -84,6 +84,7 @@ interface Forward {
   userId?: number;
   inx?: number;
   forwardEngine?: ForwardEngine;
+  nftTargetFamily?: NftFamily;
   effectiveEngine?: ForwardEngine;
   switchTask?: SwitchTask;
   engineOperationId?: string;
@@ -92,6 +93,8 @@ interface Forward {
 }
 
 interface Tunnel {
+  nftAllowedFamilies?: NftFamily[];
+  nftFamilyReason?: string;
   id: number;
   name: string;
   type?: number;
@@ -112,6 +115,7 @@ interface ForwardForm {
   udpEchoPort: string;
   targetHealth?: TargetHealthSettings;
   forwardEngine?: ForwardEngine;
+  nftTargetFamily?: NftFamily;
 }
 
 const PROBE_MODE_LABELS: Record<ForwardProbeMode, string> = {
@@ -278,17 +282,19 @@ export default function ForwardPage() {
   const [selectedTunnel, setSelectedTunnel] = useState<Tunnel | null>(null);
 
   const currentTunnelType = selectedTunnel?.type ?? (isEdit ? forwards.find(f => f.id === form.id && f.tunnelId === form.tunnelId)?.tunnelType : undefined);
+  const targetOptions = nftTargetOptions(form.remoteAddr, selectedTunnel?.nftAllowedFamilies, form.nftTargetFamily);
+  const nftTargetFamily = form.forwardEngine === 'nftables' ? targetOptions.family : undefined;
   const preflight = useMemo(() => {
     const addresses = form.remoteAddr.split(/\r?\n/).map(a => a.trim()).filter(Boolean);
     if (!modalOpen || form.forwardEngine !== 'nftables' || !form.tunnelId || currentTunnelType !== 1 ||
         !addresses.length || !addresses.every(a => validTarget(a))) return null;
     return (signal: AbortSignal) => preflightForwardEngine({
-      tunnelId: form.tunnelId, inPort: form.inPort, remoteAddr: addresses.map(normalizeTarget).join(','),
+      tunnelId: form.tunnelId, inPort: form.inPort, remoteAddr: addresses.map(normalizeTarget).join(','), nftTargetFamily,
       interfaceName: form.interfaceName, strategy: addresses.length > 1 ? form.strategy : "fifo", forwardEngine: 'nftables',
       targetHealth: addresses.length > 1 && form.targetHealth?.enabled ? form.targetHealth : { enabled: false },
     }, isEdit ? form.id : undefined, signal);
   }, [modalOpen, currentTunnelType, isEdit, form.id, form.forwardEngine, form.tunnelId, form.inPort,
-      form.remoteAddr, form.interfaceName, form.strategy, form.targetHealth]);
+      form.remoteAddr, form.interfaceName, form.strategy, form.targetHealth, nftTargetFamily]);
 
   useEffect(() => {
     loadData();
@@ -581,6 +587,7 @@ export default function ForwardPage() {
       probeMode: forward.probeMode ?? "tcp",
       udpEchoPort: forward.udpEchoPort && forward.udpEchoPort !== UDP_ECHO_PORT ? String(forward.udpEchoPort) : '',
       targetHealth: forward.targetHealth,
+      nftTargetFamily: forward.nftTargetFamily,
       forwardEngine: forward.forwardEngine || forward.effectiveEngine || 'gost',
     });
     const tunnel = tunnels.find(t => t.id === forward.tunnelId);
@@ -670,6 +677,10 @@ export default function ForwardPage() {
   // 提交表单
   const handleSubmit = async () => {
     if (!validateForm()) return;
+    if (form.forwardEngine === 'nftables' && targetOptions.error) {
+      toast.error(selectedTunnel?.nftFamilyReason || targetOptions.error);
+      return;
+    }
     if (form.forwardEngine === 'nftables' && currentTunnelType !== 1) {
       toast.error('请先确认当前隧道类型与转发引擎');
       return;
@@ -698,6 +709,7 @@ export default function ForwardPage() {
           tunnelId: form.tunnelId,
           inPort: form.inPort,
           remoteAddr: processedRemoteAddr,
+          nftTargetFamily,
           interfaceName: form.interfaceName,
           strategy: addressCount > 1 ? form.strategy : 'fifo',
           targetHealth,
@@ -713,6 +725,7 @@ export default function ForwardPage() {
           tunnelId: form.tunnelId,
           inPort: form.inPort,
           remoteAddr: processedRemoteAddr,
+          nftTargetFamily,
           interfaceName: form.interfaceName,
           strategy: addressCount > 1 ? form.strategy : 'fifo',
           targetHealth,
@@ -1806,6 +1819,24 @@ export default function ForwardPage() {
                           <SelectItem key="gost">GOST（默认用户态转发）</SelectItem>
                           <SelectItem key="nftables">nftables（Linux 内核转发）</SelectItem>
                         </Select>
+                        {form.forwardEngine === "nftables" && targetOptions.domain && (
+                          <Select
+                            label="目标地址族"
+                            selectedKeys={nftTargetFamily ? [String(nftTargetFamily)] : []}
+                            isDisabled={targetOptions.fixed || !!targetOptions.error}
+                            description={targetOptions.fixed ? "由隧道监听地址或目标 IP 确定" : "由入口节点解析域名，默认 IPv4"}
+                            disallowEmptySelection
+                            variant="bordered"
+                            onSelectionChange={keys => {
+                              const choice = Number(Array.from(keys)[0]);
+                              if (choice === 4 || choice === 6) setForm(prev => ({ ...prev, nftTargetFamily: choice }));
+                            }}>
+                            <SelectItem key="4">IPv4（A 记录）</SelectItem>
+                            <SelectItem key="6">IPv6（AAAA 记录）</SelectItem>
+                          </Select>
+                        )}
+                        {form.forwardEngine === "nftables" && targetOptions.error &&
+                          <p className="text-xs text-danger">{selectedTunnel?.nftFamilyReason || targetOptions.error}</p>}
                         <EnginePreflight request={preflight} />
                       </div>
                     )}
@@ -2021,7 +2052,7 @@ export default function ForwardPage() {
             <ModalHeader className="flex flex-col gap-1">
               <h2 className="text-xl font-bold">导出转发数据</h2>
               <p className="text-small text-default-500">
-                每行一个 JSON 数组，依次为目标地址、名称和入口端口
+                每行一个 JSON 数组，依次为目标地址、名称和入口端口。简化导出不包含转发引擎、地址族和健康检查设置。
               </p>
             </ModalHeader>
             <ModalBody className="pb-6">
@@ -2144,10 +2175,10 @@ export default function ForwardPage() {
             <ModalHeader className="flex flex-col gap-1">
               <h2 className="text-xl font-bold">导入转发数据</h2>
               <p className="text-small text-default-500">
-                每行粘贴一条导出记录；兼容旧格式 目标地址|名称|入口端口，省略端口可自动分配。
+                每行粘贴一条导出记录。兼容旧格式 目标地址|名称|入口端口，省略端口可自动分配。
               </p>
               <p className="text-small text-default-400">
-                目标地址支持单个地址(如：example.com:8080)或多个地址用逗号分隔(如：3.3.3.3:3,4.4.4.4:4)
+                简化导入按 GOST 主备模式创建，不恢复原引擎、地址族或健康检查设置。多个目标地址用逗号分隔。
               </p>
             </ModalHeader>
             <ModalBody className="pb-6">
@@ -2435,6 +2466,11 @@ export default function ForwardPage() {
         </Modal>
         <EngineOperationModal
           isOpen={!!engineForward}
+          domainOwner={engineForward && engineForward.status === 1 && (
+            engineForward.nftTargetFamily || nftTargetOptions(engineForward.remoteAddr).domain ||
+            (engineForward.targetHealth?.enabled && engineForward.targetHealth.udpMode === "echo" &&
+              Object.values(engineForward.targetHealth.udpTargets ?? {}).some(target => nftTargetOptions(target).domain))
+          ) ? { kind: "forward", id: engineForward.id } : undefined}
           ruleName={engineForward?.name}
           switchTask={engineForward?.switchTask}
           operationId={engineForward?.engineOperationId}

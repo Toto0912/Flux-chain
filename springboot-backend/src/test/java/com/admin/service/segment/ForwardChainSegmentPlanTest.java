@@ -3,6 +3,11 @@ package com.admin.service.segment;
 import static com.admin.service.segment.SegmentRound.Sample;
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.admin.common.utils.NftProbeScope;
+import com.admin.common.utils.WebSocketServer;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.socket.WebSocketSession;
+import static org.mockito.Mockito.*;
 import com.admin.common.dto.ForwardChainDto;
 import com.admin.entity.ForwardChain;
 import com.admin.service.ForwardChainProbeExecutor;
@@ -115,6 +120,99 @@ class ForwardChainSegmentPlanTest {
         store.publish(r, r.chain, reason);
         store.finish(r);
         return (JSONObject) store.read(r.chain, null, null, null, null, null).getData();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void domainSwapInvalidatesLateResultsAndKeepsConfirmedPath() {
+        var chain = create(2, 2, true);
+        chain.setChainEngine("nftables");
+        chain.setEffectiveEngine("nftables");
+        chain.setConfirmedRev(3L);
+        chain.setPolicyEpoch(5L);
+        chain.setProtocol("udp");
+        chain.setProbeMode("udp_echo");
+        chain.setRemoteAddr("Game.Test.:443,game.test:8443,alt.test:443");
+        var store = new SegmentStore();
+        var session = mock(WebSocketSession.class);
+        var attributes = new ConcurrentHashMap<String, Object>();
+        for (var key : List.of("encryptedCommands","chainSegmentProbeV1","segment_udp","targetProbe","localAck","nftProbeV1"))
+            attributes.put(key, true);
+        when(session.getAttributes()).thenReturn(attributes);
+        when(session.isOpen()).thenReturn(true);
+        when(session.getId()).thenReturn("exit-4");
+        var sessions = (Map<Long,WebSocketSession>) ReflectionTestUtils.getField(WebSocketServer.class, "nodeSessions");
+        var saved = sessions.put(4L,session);
+        try {
+            ReflectionTestUtils.invokeMethod(WebSocketServer.class, "receiveDomainVersions", session,
+                    JSONObject.of("7:3:T1","1","7:3:T2","1","7:3:T3","5"));
+            var stamp = NftProbeScope.capture(chain, 4, "GAME.test", 0, true);
+            assertEquals(List.of("T1","T2"), stamp.ids());
+            assertEquals(List.of("T2"), NftProbeScope.capture(chain,4,"game.test",8443,false).ids());
+            assertEquals(1L, stamp.version());
+            var round = store.start(chain, "E");
+            assertTrue(round.stillValid());
+            assertTrue(round.stamps.containsValue(stamp));
+            fill(round, 8);
+            var previous = snapshot(store, round, "TEST");
+            assertNotNull(previous.getString("snapshotId"));
+            var late = store.start(chain, "E");
+            fill(late, 2);
+            ReflectionTestUtils.invokeMethod(WebSocketServer.class, "receiveDomainVersions", session,
+                    JSONObject.of("7:3:T1","2","7:3:T2","2"));
+            assertFalse(stamp.current());
+            assertFalse(late.stillValid());
+            var waiting = snapshot(store, late, "TEST");
+            assertTrue(waiting.getBooleanValue("dnsRefreshing"));
+            assertEquals(previous.getJSONArray("confirmedNodes"), waiting.getJSONArray("confirmedNodes"));
+            assertFalse(waiting.containsKey("snapshotId"));
+            assertNotNull(waiting.getJSONArray("edges"));
+            var obsolete = round.stamps.entrySet().stream().filter(e -> e.getValue().equals(stamp))
+                    .map(Map.Entry::getKey).findFirst().orElseThrow();
+            assertTrue(waiting.getJSONArray("samples").toJavaList(JSONObject.class).stream().noneMatch(row ->
+                    obsolete.equals(row.getString("edgeId"))));
+            assertEquals(previous.getJSONArray("samples").size()-1,waiting.getJSONArray("samples").size());
+            assertFalse(waiting.getJSONObject("selected").containsKey("measuredMs"));
+            assertNotEquals(0, store.read(chain, null, previous.getString("snapshotId"),null,0,null).getCode());
+            assertTrue(store.needsFirstRound(chain));
+            var retry = store.start(chain, "E");
+            assertTrue(retry.stillValid());
+            fill(retry, 4);
+            var next = snapshot(store, retry, "TEST");
+            assertNotNull(next.getString("snapshotId"));
+            assertNotEquals(previous.getString("snapshotId"), next.getString("snapshotId"));
+            assertFalse(store.needsFirstRound(chain));
+            assertEquals(5L, NftProbeScope.capture(chain,4,"alt.test",0,true).version());
+            ReflectionTestUtils.invokeMethod(WebSocketServer.class, "receiveDomainVersions", session,
+                    JSONObject.of("7:3:T1","3","7:3:T2","2"));
+            var unequal = NftProbeScope.capture(chain,4,"game.test",19302,true);
+            assertTrue(unequal.current());
+            assertEquals(List.of(3L,2L), unequal.versions());
+            var request = NftProbeScope.request(chain,unequal,4,"exit",true);
+            assertTrue(unequal.confirms(JSON.parseObject(request.toJSONString())));
+            assertFalse(unequal.confirms(JSONObject.of("addressVersion",3)));
+            assertFalse(unequal.confirms(JSONObject.of("addressVersion",3,"addressVersions",List.of(3,3))));
+            var skew = store.start(chain, "E");
+            fill(skew, 4);
+            snapshot(store,skew,"TEST");
+            assertFalse(store.needsFirstRound(chain));
+            ReflectionTestUtils.invokeMethod(WebSocketServer.class, "receiveDomainVersions", session,
+                    JSONObject.of("7:3:T2","4"));
+            assertFalse(unequal.current());
+            assertTrue(store.needsFirstRound(chain));
+            ReflectionTestUtils.invokeMethod(WebSocketServer.class, "receiveDomainVersions", session,
+                    JSONObject.of("7:3:T2",""));
+            var unknown = NftProbeScope.capture(chain,4,"game.test",19302,true);
+            assertFalse(unknown.current());
+            assertFalse(unknown.changed());
+            assertFalse(unknown.confirms(JSONObject.of("addressVersion",0)));
+            ReflectionTestUtils.invokeMethod(WebSocketServer.class, "receiveDomainVersions", session,
+                    JSONObject.of("7:3:T2","5"));
+            assertTrue(unknown.changed());
+        } finally {
+            if (saved != null) sessions.put(4L,saved);
+            else sessions.remove(4L,session);
+        }
     }
 
     @Test

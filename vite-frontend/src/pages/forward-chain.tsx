@@ -19,7 +19,7 @@ import { createForwardChain, deleteForwardChain, getForwardChainList, getNodeLis
 import { EngineOperationModal, engineProgress, pendingEngine, leaseWarning } from "@/components/engine-operation-modal";
 import { UDP_ECHO_PORT, UdpEchoInstall, parseUdpEchoPort } from "@/components/udp-echo-install";
 import { writeClipboard } from "@/utils/clipboard";
-import { targetKey, normalizeTarget, validTarget } from "@/utils/fields";
+import { targetKey, normalizeTarget, validTarget, nftTargetOptions } from "@/utils/fields";
 import {
   ChainTopology,
   type ChainTopologySummary,
@@ -257,7 +257,8 @@ function ChainCard({ chain, entryNode, nodeNames, sortDisabled, requestingProbe,
   const probeState = chain.manualProbe?.state;
   const probePending = probeState === "QUEUED" || probeState === "RUNNING";
   const flow = formatFlow((chain.inFlow || 0) + (chain.outFlow || 0));
-  const displayedLatency = pairMode ? selected?.activeTargetLatency : selected?.latencyMs;
+  const dnsRefreshing = chain.topologySummary?.dnsRefreshing;
+  const displayedLatency = dnsRefreshing ? null : pairMode ? selected?.activeTargetLatency : selected?.latencyMs;
   const historical = selected?.probeWarning || !running || warning ||
     ["WAITING", "RUNNING", "STALE", "PAUSED"].includes(chain.topologySummary?.state || "");
   const latency = selected?.available && displayedLatency != null ? latencyLabel(displayedLatency, udpProbe) : "—";
@@ -313,7 +314,7 @@ function ChainCard({ chain, entryNode, nodeNames, sortDisabled, requestingProbe,
           <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
               <dt className="text-default-500">{pairMode ? "当前组合延迟" : hasSamples ? "可达目标平均延迟" : "探测延迟"}</dt>
-              <dd className="font-medium tabular-nums text-primary">{historical && latency !== "—" && "上次记录 · "}{latency}</dd>
+              <dd className="font-medium tabular-nums text-primary">{historical && latency !== "—" && "上次记录 · "}{dnsRefreshing ? "正在补测" : latency}</dd>
             </div>
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><dt className="text-default-500">入口流量</dt><dd className="font-medium tabular-nums">{flow}</dd></div>
             <div className="col-span-2 flex items-start gap-2">
@@ -349,7 +350,7 @@ function ChainCard({ chain, entryNode, nodeNames, sortDisabled, requestingProbe,
             <summary className="cursor-pointer break-words py-0.5 text-xs text-default-600 hover:text-foreground">查看所有路径探测结果{paths.length > 0 && <span className="ml-2 tabular-nums text-default-500">{paths.length} 条</span>}</summary>
             <div className="mt-2 grid gap-1.5 text-xs">
               <p className="break-words text-default-500">{probeDescription}</p>
-              {paths.length === 0 ? <p className="text-default-500">等待探测</p> : paths.map((path, index) => (
+              {dnsRefreshing ? <p role="status">出口地址已变化，正在补测</p> : paths.length === 0 ? <p className="text-default-500">等待探测</p> : paths.map((path, index) => (
                 <div key={path.name} className="flex min-w-0 flex-wrap justify-between gap-x-3 gap-y-1 rounded-md border border-divider px-2 py-1.5">
                   <span className="min-w-0 break-words">{index === selectedIndex && <span className="mr-1.5 text-primary">当前</span>}{pathLabel(path)}</span>
                   <span className="min-w-0 break-words tabular-nums text-default-600">
@@ -595,6 +596,10 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
       normalizedTargets.push(normalizeTarget(rawTargets[i]));
     }
     if (new Set(normalizedTargets.map(targetKey)).size !== normalizedTargets.length) { toast.error("目标地址列表中不能包含重复的目标地址"); return; }
+    if (form.chainEngine === "nftables") {
+      const { error } = nftTargetOptions(normalizedTargets.join(","));
+      if (error) { toast.error(error); return; }
+    }
     const seen = new Set([form.inNodeId]);
     for (const hop of form.hops) for (const id of hop.nodeIds) {
       if (seen.has(id)) { toast.error("入口和各跳候选服务器不能重复，请重新选择"); return; }
@@ -915,6 +920,8 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
     {topologyChain && <ChainTopology key={topologyChain.id} chain={topologyChain} leaseAlert={leaseWarning(topologyChain.nftLeaseIssue, 'chain')?.label} close={() => showTopology(null)} />}
     <EngineOperationModal
       isOpen={!!engineChain}
+      domainOwner={engineChain && engineChain.status === 1 && nftTargetOptions(chainTargets(engineChain).join(",")).domain
+        ? { kind: "chain", id: engineChain.id } : undefined}
       ruleName={engineChain?.name}
       switchTask={engineChain?.switchTask}
       operationId={engineChain?.engineOperationId}

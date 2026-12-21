@@ -93,7 +93,7 @@ class LeaseStage1DiagnosticsTest {
                 "engine_resource", "engine_switch", "engine_operation", "engine_operation_command",
                 "engine_operation_node", "engine_owner_floor", "engine_usage_binding",
                 "engine_usage_cursor", "node_port_reservation",
-                "user", "user_tunnel", "forward_operation", "forward_chain"));
+                "user", "user_tunnel", "forward", "forward_operation", "forward_chain"));
         Map<String, List<String>> cols = new LinkedHashMap<>();
         cols.put("engine_resource", List.of("node_id", "resource_id", "owner_kind", "owner_id",
                 "generation", "policy_epoch", "state", "lease_until", "meter_blocked", "binding_id"));
@@ -106,6 +106,7 @@ class LeaseStage1DiagnosticsTest {
         cols.put("engine_usage_cursor", List.of("node_id", "resource_id", "meter_epoch", "instance_id", "last_seq", "binding_id"));
         cols.put("node_port_reservation", List.of("node_id", "port", "phase", "resource_ref"));
         // Simulate missing user.settled_period while everything else (including chain) is intact!
+        cols.put("forward", List.of("nft_target_family"));
         cols.put("user", List.of("id"));
         cols.put("user_tunnel", List.of("settled_period"));
         cols.put("forward_operation", List.of("forward_id", "token", "operation_type", "engine_op_id", "switch_config"));
@@ -150,6 +151,12 @@ class LeaseStage1DiagnosticsTest {
         assertTrue(health.isForwardHealthy());
         assertNull(health.blockingReasonForForward());
 
+        cols.put("forward", List.of("id"));
+        health.refresh();
+        assertTrue(health.blockingReasonForForward().contains("forward.nft_target_family"));
+        assertTrue(health.isChainHealthy());
+        cols.put("forward", List.of("nft_target_family"));
+
         cols.put("forward_operation", List.of("forward_id", "token", "operation_type", "engine_op_id"));
         health.refresh();
         assertFalse(health.isForwardHealthy());
@@ -161,6 +168,9 @@ class LeaseStage1DiagnosticsTest {
         assertEquals(NftSchemaHealth.Status.CHECK_ERROR, errSnap.common().status());
         assertFalse(health.isForwardHealthy());
         assertFalse(health.isChainHealthy());
+        when(jdbc.queryForObject(anyString(), eq(Boolean.class))).thenReturn(false);
+        assertTrue(assertThrows(IllegalStateException.class, () -> health.run(null))
+                .getMessage().contains("nft_target_family"));
     }
 
     @Test
@@ -284,5 +294,17 @@ class LeaseStage1DiagnosticsTest {
         } finally {
             scheduler.stop();
         }
+    }
+
+    @Test
+    void domainGuardWaitingIsScopedAndClearsOnSuccessfulRenewal() {
+        LeaseDiagnosticRegistry registry = new LeaseDiagnosticRegistry();
+        long now = System.currentTimeMillis();
+        registry.recordFailure("forward", 5L, 1L, "instance", 3L, "tcp", "rid",
+                "DNS_GUARD_PENDING", null, "", 0, 0, now);
+        assertEquals("DNS_GUARD_PENDING",registry.resolveSpecificIssue("forward",5L,3L,"instance",now));
+        assertNull(registry.resolveSpecificIssue("forward",5L,4L,"instance",now));
+        registry.recordSuccess("forward",5L,1L,"instance",3L,"tcp","rid",now+1);
+        assertNull(registry.resolveSpecificIssue("forward",5L,3L,"instance",now+2));
     }
 }

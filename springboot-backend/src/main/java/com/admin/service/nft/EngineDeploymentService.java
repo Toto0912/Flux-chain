@@ -785,9 +785,8 @@ public class EngineDeploymentService {
                 if (reservationService != null) reservationService.releaseByReservationId(opId);
                 throw new PreparationConflict("规则版本已变化，请重新加载");
             }
-            if (forwardMapper != null && "migrate_to_nft".equals(opKind)) {
-                forwardMapper.handOverToNft(forward.getId());
-            }
+            boolean handedOver = forwardMapper != null && "migrate_to_nft".equals(opKind)
+                    && forwardMapper.handOverToNft(forward.getId()) == 1;
             EngineUsageBinding binding = accountingService != null
                     ? accountingService.createBinding("forward", forward.getId(), forward.getId(),
                     forward.getUserId() != null ? forward.getUserId().longValue() : null,
@@ -801,6 +800,7 @@ public class EngineDeploymentService {
             String oldPlanJson = snapshotOwnerResourcesJson("forward", forward.getId());
             String newPlanJson = canonicalItems(items);
             JSONObject stored = JSONObject.of("items", items, "nodeId", inNode.getId(), "forward", forward);
+            if (handedOver) stored.put("restoreGost", true);
             String reqDigest = computeDigestSha256(action + "|" + nextRev + "|" + policyEpoch + "|" + newPlanJson);
 
             EngineOperation op = new EngineOperation();
@@ -1593,6 +1593,10 @@ public class EngineDeploymentService {
         chain.setPolicyEpoch(policyEpoch);
 
         List<Long> orderedNodes = downstreamFirst(entryNode.getId(), nodePlanItems.keySet(), endpointItems);
+        boolean domainChain=!paused && nodePlanItems.values().stream().flatMap(Collection::stream)
+                .anyMatch(DomainDeployment::needsCheck);
+        Map<Long,String> deploymentSessions=new HashMap<>();
+        if (domainChain) for (long node : orderedNodes) deploymentSessions.put(node,WebSocketServer.activeSessionId(node));
 
         Set<Long> activatedNodes = new LinkedHashSet<>();
         for (boolean preparing : paused ? List.of(true) : List.of(true, false)) {
@@ -1605,6 +1609,17 @@ public class EngineDeploymentService {
             String wsSessionId = WebSocketServer.activeSessionId(nid);
             String nftSessionId = WebSocketServer.activeNftSessionId(nid);
             String commandId = opId + ":" + nid + ":" + action + ":0";
+            if (domainChain && (!DomainDeployment.currentExits(chain.getId(),nextRev,policyEpoch)
+                    || !Objects.equals(deploymentSessions.get(nid),wsSessionId)
+                    || !preparing && Objects.equals(nid,entryNode.getId())
+                    && (deploymentSessions.entrySet().stream().anyMatch(s -> s.getValue()==null ||
+                            !s.getValue().equals(WebSocketServer.activeSessionId(s.getKey())))
+                        || eligibility!=null && eligibility.deadlines(Set.of(chain.getId()),true).getOrDefault(chain.getId(),0L)
+                                <= System.currentTimeMillis()+NodeClockSync.MIN_SAFE_BUDGET_MS))) {
+                updateParentOperation(opId, PHASE_APPLY_UNCONFIRMED, CAT_CLEANUP_PENDING,
+                        "域名检查或节点会话已变化，等待核实候选",System.currentTimeMillis()+1000,1,System.currentTimeMillis());
+                return R.err(202,"转发链状态已变化，正在核实本次部署");
+            }
             if (proof != null && (!Objects.equals(wsSessionId, proof.sessions().get(nid).ws())
                     || !Objects.equals(nftSessionId, proof.sessions().get(nid).nft())
                     || !WebSocketServer.supportsNftLeaseV2(nid)
@@ -1675,7 +1690,7 @@ public class EngineDeploymentService {
                 List<Long> reverse = new ArrayList<>(activatedNodes);
                 Collections.reverse(reverse);
                 for (Long doneNid : reverse) {
-                    if (!abortChainNode(chain.getId(), doneNid, nodePlanItems.get(doneNid))) allAborted = false;
+                    if (!abortChainNode(chain.getId(), doneNid, nodePlanItems.get(doneNid), proof == null ? 0L : confirmedRev)) allAborted = false;
                 }
                 if (allAborted) {
                         if (chainBinding != null) accountingService.settleRetiredBindings(List.of(chainBinding.getBindingId()));
@@ -1812,10 +1827,17 @@ public class EngineDeploymentService {
         }
         List<EngineResource> res = resourceMapper.selectList(new QueryWrapper<EngineResource>()
                 .eq("owner_kind", "chain").eq("owner_id", chainId));
-        return retireChainResources(chainId, deleteConntrack, res, true);
+        return retireChainResources(chainId, deleteConntrack, res, true,0);
     }
 
-    private R retireChainResources(long chainId, boolean deleteConntrack, List<EngineResource> res, boolean wholeChain) {
+    public R retireForDomainRecovery(long chainId, long confirmed) {
+        if (accountingService != null) accountingService.freezeBindingsForOwner("chain", chainId);
+        List<EngineResource> rows = resourceMapper.selectList(new QueryWrapper<EngineResource>()
+                .eq("owner_kind","chain").eq("owner_id",chainId));
+        return retireChainResources(chainId, true, rows, true,confirmed);
+    }
+
+    private R retireChainResources(long chainId, boolean deleteConntrack, List<EngineResource> res, boolean wholeChain, long recovery) {
         if (res == null || res.isEmpty()) {
             if (wholeChain && reservationService != null) {
                 reservationService.releaseByOwner("chain", chainId);
@@ -1855,6 +1877,7 @@ public class EngineDeploymentService {
             req.put("owner", Map.of("kind", "chain", "id", chainId));
             req.put("resourceIds", rids);
             req.put("deleteConntrack", deleteConntrack);
+            if (recovery>0) req.put("recoveryGeneration", recovery);
             GostDto resp = sendLifecycle(nid, req, "NftRetirePlan");
             RetireCheck check = inspectRetireResponse(resp, rids);
             if (switches != null && wholeChain) switches.receipt("chain", chainId, nid, check);
@@ -2001,6 +2024,7 @@ public class EngineDeploymentService {
                 for (int j=0; choices != null && j<choices.size(); j++) {
                     JSONObject t = choices.getJSONObject(j);
                     if (t != null && Objects.equals(t.getString("ip"), requested.get("ip"))
+                            && (!"".equals(requested.get("ip")) || Objects.equals(t.getString("host"), requested.get("host")))
                             && Objects.equals(t.getInteger("port"), requested.get("port"))) selected = t;
                 }
                 if (selected == null || item.getJSONArray("allowedPeers") == null || item.getJSONArray("allowedPeers").isEmpty())
@@ -2127,12 +2151,13 @@ public class EngineDeploymentService {
                 : R.err("部分规则迁回失败（成功转发 " + migratedForwards + "、链路 " + migratedChains + "，等待 " + waiting + "，失败 " + failed + "），节点维持 DRAINING 状态" + (firstProblem == null ? "" : "。"+firstProblem));
     }
 
-    private boolean abortChainNode(long chainId, long nodeId, List<Map<String, Object>> items) {
+    private boolean abortChainNode(long chainId, long nodeId, List<Map<String, Object>> items, long recoveryGeneration) {
         if (items == null || items.isEmpty()) return true;
         List<String> ids = extractResourceIds(items);
         JSONObject req = new JSONObject();
         req.put("schema", 2);
         req.put("operationId", "op-abort-ch-" + chainId + "-" + nodeId + "-" + System.currentTimeMillis());
+        if (recoveryGeneration > 0) req.put("recoveryGeneration", recoveryGeneration);
         req.put("action", "retire");
         req.put("kind", "RetirePlan");
         req.put("nodeId", nodeId);
@@ -2308,6 +2333,40 @@ public class EngineDeploymentService {
         }
     }
 
+    private R rollbackUndeliveredDomain(EngineOperation op, Forward current, JSONObject stored,
+                                        List<Map<String,Object>> items, long node, int attempt, boolean auto, String session) {
+        boolean gost = "migrate_to_nft".equals(op.getOperationKind()) && "gost".equals(current.getEffectiveEngine())
+                && stored != null && stored.getBooleanValue("restoreGost");
+        Long previous = stored == null ? null : auto ? stored.getLong("sourceEpoch") : previousEpoch(op);
+        if (gost) previous = Objects.requireNonNullElse(previous, 0L);
+        boolean restoreNft = (auto || "update".equals(op.getOperationKind())) && "nftables".equals(current.getEffectiveEngine())
+                && current.getConfirmedRev() != null && current.getConfirmedRev() > 0 && previous != null && previous > 0;
+        if (!gost && (!restoreNft || resourceMapper.selectCount(new QueryWrapper<EngineResource>()
+                .eq("owner_kind","forward").eq("owner_id",op.getOwnerId()).eq("state","active")
+                .eq("generation",current.getConfirmedRev()).eq("policy_epoch",previous)) != 2))
+            return cancelForwardRecovery(op, attempt, System.currentTimeMillis(), "节点未收到域名配置，需重新执行检查");
+        if (previous >= op.getPolicyEpoch() || !Objects.equals(current.getStatus(), -3))
+            throw new IllegalStateException("等待核实原规则版本");
+        String reason = gost ? "新配置未送达，已安排核实原 GOST 服务" : "新配置未送达，保留上次确认的规则";
+        boolean rolled = ordinaryServices.rollbackUndelivered(current, auto ? op.getOpId() : null, previous, gost, () -> {
+            String binding = (String) items.get(0).get("bindingId");
+            if (binding == null || binding.isBlank() || !Objects.equals(binding,items.get(1).get("bindingId"))) return false;
+            var filter = new QueryWrapper<EngineResource>().eq("op_id",op.getOpId()).eq("owner_kind","forward")
+                    .eq("owner_id",op.getOwnerId()).eq("node_id",node).eq("generation",op.getRev())
+                    .eq("binding_id",binding).eq("state","unconfirmed");
+            if (resourceMapper.selectCount(filter) != 2) return false;
+            accountingService.freezeBinding(binding);
+            deleteConfirmedResources(filter);
+            reservationService.releaseByReservationId(op.getOpId());
+            markOperationOutcome(op.getOpId(),node,PHASE_FAILED,CAT_DEFINITE_NOT_APPLIED,false,reason,null,0,attempt);
+            recordCommand(op.getOpId()+":"+node+":activate:0",op.getOpId(),node,"activate","0",session,
+                    op.getRequestDigest(),PHASE_FAILED,"NOT_DELIVERED",CAT_DEFINITE_NOT_APPLIED,attempt,0,null,System.currentTimeMillis());
+            return true;
+        });
+        if (!rolled) throw new IllegalStateException("等待核实原规则及授权状态");
+        return R.err(409,reason);
+    }
+
     private R recoverForward(EngineOperation op, int attempt, long now) {
         Forward current = forwardMapper.selectById(op.getOwnerId());
         String raw = op.getNewPlan();
@@ -2367,13 +2426,22 @@ public class EngineDeploymentService {
         // An activation may be durably installed yet already expired when the
         // panel returns. Record that generation with zero lease. No activation
         // is sent here; the next attempt requires a new full owner audit.
-        boolean installedExpired = auto && check.allStopped;
-        if (auto) {
+        boolean checkedDomain = !paused && items.stream().anyMatch(DomainDeployment::needsCheck);
+        boolean stoppedDomain = checkedDomain && !auto && check.allStopped;
+        boolean absentDomain = checkedDomain && check.nonePresent;
+        boolean installedExpired = (auto || stoppedDomain) && check.allStopped;
+        String verifiedInstance = auto ? stored.getString("sourceInstance") : null;
+        if (!auto && (stoppedDomain || absentDomain)) {
+            if (!v2Node || !WebSocketServer.supportsNftDomainV1(node) || recoveryWs==null || recoveryNft==null)
+                throw new IllegalStateException("等待域名节点新会话就绪");
+            verifiedInstance = NodeClockSync.liveInstance(capabilityRegistry,node,recoveryWs,recoveryNft);
+        }
+        if (auto || stoppedDomain || absentDomain) {
             JSONObject observed = check.receipt;
             if (ids.size() != 2 || observed == null || !Boolean.TRUE.equals(observed.get("complete"))
                     || !ownerMatches(observed, "forward", op.getOwnerId()) || !"INSPECTED".equals(observed.getString("phase"))
                     || observed.getLongValue("clockEpoch") <= 0 || !recoveryNft.equals(observed.getString("sessionId"))
-                    || !stored.getString("sourceInstance").equals(observed.getString("instanceId")))
+                    || verifiedInstance==null || !verifiedInstance.equals(observed.getString("instanceId")))
                 throw new IllegalStateException("等待核实自动恢复候选代次");
             if ((check.allPresent || installedExpired) && (!Objects.equals(op.getRev(), observed.getLong("observedRevision"))
                     || !Objects.equals(op.getPolicyEpoch(), observed.getLong("policyEpoch"))))
@@ -2398,6 +2466,16 @@ public class EngineDeploymentService {
                 replayProof = audit.proof();
                 if (!Objects.equals(recoveryWs, replayProof.wsSession()) || !Objects.equals(recoveryNft, replayProof.nftSession()))
                     throw new IllegalStateException("复核期间节点已换连");
+            }
+            if (absentDomain) {
+                // Inspect and Activate share the node's single change worker.
+                // A matching complete absence result excludes queued work and
+                // pending intents. A new session cannot reuse a resolutionRef.
+                if (!Objects.equals(verifiedInstance, NodeClockSync.liveInstance(capabilityRegistry,node,recoveryWs,recoveryNft))
+                        || check.receipt.getLongValue("observedRevision") >= op.getRev()
+                        || check.receipt.getLongValue("observedRevision") < Objects.requireNonNullElse(op.getExpectedRev(),0L))
+                    throw new IllegalStateException("等待核实未送达配置的节点与代次");
+                return rollbackUndeliveredDomain(op, current, stored, items, node, attempt, auto, recoveryWs);
             }
             String command = op.getOpId() + ":" + node + ":" + action + ":0";
             String wsSession = WebSocketServer.activeSessionId(node);
@@ -2429,10 +2507,10 @@ public class EngineDeploymentService {
         long receiptLimit = v2Node && check.allPresent ? leaseAnchor + leaseCapMs : authorizedUntil;
         int observedLeaseSec = paused || installedExpired ? 0
                 : remainingSeconds(check.receipt, leaseAnchor, receiptLimit, leaseCap, v2Node);
-        if (auto && (!WebSocketServer.supportsNftLeaseV2(node) || check.receipt == null
+        if ((auto || stoppedDomain) && (!WebSocketServer.supportsNftLeaseV2(node) || check.receipt == null
                 || !Objects.equals(recoveryNft, check.receipt.getString("sessionId"))
-                || !Objects.equals(stored.getString("sourceInstance"), check.receipt.getString("instanceId"))
-                || !Objects.equals(stored.getString("sourceInstance"), NodeClockSync.liveInstance(capabilityRegistry, node, recoveryWs, recoveryNft))
+                || !Objects.equals(verifiedInstance, check.receipt.getString("instanceId"))
+                || !Objects.equals(verifiedInstance, NodeClockSync.liveInstance(capabilityRegistry, node, recoveryWs, recoveryNft))
                 || (!installedExpired && observedLeaseSec <= 0)))
             throw new IllegalStateException("自动恢复确认时会话或租约依据已变化");
         final long finalLeaseAnchor = leaseAnchor;
@@ -2514,7 +2592,9 @@ public class EngineDeploymentService {
                 var items = parsePlanList(groups.getString(key));
                 if (items.isEmpty() || !sendFenceForIds(Long.parseLong(key),"chain",op.getOwnerId(),
                         extractResourceIds(items),op.getRev(),chain==null ? op.getPolicyEpoch(): Math.max(chain.getPolicyEpoch(),op.getPolicyEpoch()))
-                        || !abortChainNode(op.getOwnerId(), Long.parseLong(key), items))
+                        || !abortChainNode(op.getOwnerId(), Long.parseLong(key), items,
+                                ChainLeaseRecoveryService.OPERATION.equals(op.getOperationKind())
+                                        ? Objects.requireNonNullElse(op.getExpectedRev(), 0L) : 0L))
                     throw new IllegalStateException(nodeLabel(Long.parseLong(key)) + "等待清理失败的候选资源");
             }
             if (reservationService != null) reservationService.releaseByReservationId(op.getOpId());
@@ -2550,8 +2630,14 @@ public class EngineDeploymentService {
         }
         List<JSONObject> endpoints = plan.getJSONArray("endpointItems").toJavaList(JSONObject.class);
         List<Long> nodes = downstreamFirst(entry, groups.keySet().stream().map(Long::valueOf).toList(), endpoints);
-        var sessions = automatic ? chainRecovery.liveSessions(nodes) : null;
-        if (automatic && sessions.isEmpty()) throw new IllegalStateException("等待全部 V2 节点就绪");
+        // A persisted domain attempt has no reusable resolutionRef. After a
+        // lost reply only a fully installed chain can be confirmed in place.
+        // Otherwise recover from the journal after retiring this candidate.
+        boolean checkedChain = automatic || !paused && nodes.stream()
+                .flatMap(node -> parsePlanList(groups.getString(String.valueOf(node))).stream())
+                .anyMatch(DomainDeployment::needsCheck);
+        var sessions = checkedChain ? chainRecovery.liveSessions(nodes) : null;
+        if (checkedChain && sessions.isEmpty()) throw new IllegalStateException("等待全部 V2 节点就绪");
         // Inspect entry first. An uncertain entry must never trigger downstream teardown.
         Map<Long,InspectCheck> observed = new HashMap<>();
         for (int i = nodes.size()-1; i>=0; i--) {
@@ -2560,19 +2646,21 @@ public class EngineDeploymentService {
             var ids = extractResourceIds(parsePlanList(groups.getString(String.valueOf(node))));
             InspectCheck check = inspectNodeResources(node,"chain",chain.getId(),op.getOpId(),ids,op.getRev(),op.getPolicyEpoch());
             if (!check.allPresent && !check.prepared && !check.nonePresent && check.replayAction == null
-                    && !(automatic && check.allStopped && !check.forbiddenStop))
+                    && !(checkedChain && check.allStopped && !check.forbiddenStop))
                 throw new IllegalStateException(nodeLabel(node) + "等待完整回读");
             observed.put(node,check);
         }
-        if (automatic) {
+        if (checkedChain) {
             // Adopt a complete, verified generation after a lost final reply. Never re-activate
             // a partially installed automatic candidate. Fence and retire only its exact IDs
             // before the durable lease_deploy task allocates a new revision.
             // The administrator may have disabled a node while the panel was down.
             var live = observed.values().stream().allMatch(check -> check.allPresent)
                     ? preflightCandidate(chain) : null;
+            if (!automatic && !sessions.equals(chainRecovery.liveSessions(nodes)))
+                throw new IllegalStateException("核实时节点会话已变化，等待重新读取");
             if (live == null || !live.isEligible() || live.conflictsWithBindings(groups)
-                    || !chainRecovery.current(op, sessions, chainDeadline)) {
+                    || (automatic && !chainRecovery.current(op, sessions, chainDeadline))) {
                 updateParentOperation(op.getOpId(), PHASE_APPLY_UNCONFIRMED, CAT_CLEANUP_PENDING,
                         "恢复候选不完整或部署条件已变化，等待回收", System.currentTimeMillis()+1000, attempt, now);
                 return R.err(202, "等待重新部署整链");
@@ -2692,6 +2780,10 @@ public class EngineDeploymentService {
         if (resourceMapper == null) return;
         List<EngineResource> draining = resourceMapper.selectList(new QueryWrapper<EngineResource>()
                 .in("state", "draining", "retiring")
+                // The recovery worker owns this phase. A generic retire has no
+                // confirmed generation and would discard the exit's DNS backup.
+                .notExists("SELECT 1 FROM chain_cleanup cc WHERE engine_resource.owner_kind='chain' " +
+                        "AND cc.chain_id=engine_resource.owner_id AND cc.kind='lease_retire'")
                 .orderByAsc("updated_at").last("LIMIT 20"));
         if (draining == null || draining.isEmpty()) return;
         Map<String, List<EngineResource>> grouped = new LinkedHashMap<>();
@@ -2712,7 +2804,7 @@ public class EngineDeploymentService {
                 if ("forward".equals(first.getOwnerKind())) {
                     retireForwardResources(first.getOwnerId(), first.getNodeId(), rids, false);
                 } else if ("chain".equals(first.getOwnerKind())) {
-                    retireChainResources(first.getOwnerId(), false, grp, false);
+                    retireChainResources(first.getOwnerId(), false, grp, false,0);
                 }
             } catch (RuntimeException e) {
                 log.warn("资源排空稍后重试，节点 {}，所属 {} #{}", first.getNodeId(), first.getOwnerKind(), first.getOwnerId(), e);
@@ -3001,6 +3093,19 @@ public class EngineDeploymentService {
         return rc;
     }
 
+    // Called only for authenticated plan receipts, after matching the request
+    // tuple. A rejected first append made no kernel change. A checkpoint
+    // failure after publication and any ambiguous transport still need inspect.
+    static boolean journalRejectedBeforeApply(JSONObject receipt) {
+        return receipt != null && receipt.getIntValue("leaseVersion")==2
+                && "JOURNAL_FAILED".equals(receipt.getString("failureCode"))
+                && Boolean.FALSE.equals(receipt.get("success"))
+                && CAT_DEFINITE_NOT_APPLIED.equals(receipt.getString("errorCategory"))
+                && Boolean.FALSE.equals(receipt.get("retryable"))
+                && ("prepare".equals(receipt.getString("action")) || "activate".equals(receipt.getString("action")))
+                && !receipt.containsKey("actualDigest") && !receipt.containsKey("resourceResults");
+    }
+
     private Outcome classifyOutcome(GostDto resp, List<String> expectedRids, boolean expectActive) {
         return classifyOutcome(resp, expectedRids, expectActive, false, Integer.MAX_VALUE);
     }
@@ -3016,6 +3121,8 @@ public class EngineDeploymentService {
                     resp.getMsg() != null ? resp.getMsg() : "等待响应超时", null);
         }
         JSONObject d = resp.getData() instanceof JSONObject jo ? jo : null;
+        if (expectV2 && journalRejectedBeforeApply(d))
+            return new Outcome(OutcomeStatus.FAILED, "JOURNAL_FAILED", "节点无法写入部署日志，未应用新配置，请检查存储后重试", null);
         String digest = d != null ? d.getString("actualDigest") : null;
         if (digest != null && digest.length() > 96)
             return new Outcome(OutcomeStatus.UNCONFIRMED, "READBACK_MISMATCH", "回执摘要过长，等待核实", null);
@@ -3117,6 +3224,7 @@ public class EngineDeploymentService {
         reqPayload.put("planDigest", requestDigest);
         reqPayload.put("leaseSeconds", leaseSeconds);
         reqPayload.put("items", items);
+        DomainDeployment.attach(reqPayload, nodeId, sessionId, ownerKind, ownerId, rev, policyEpoch);
         return reqPayload;
     }
 

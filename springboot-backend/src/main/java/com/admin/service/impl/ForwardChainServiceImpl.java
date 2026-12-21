@@ -37,6 +37,8 @@ import java.util.*;
 import java.util.stream.Collectors;
 import com.admin.service.nft.ChainPlanCompiler;
 import com.admin.service.nft.ChainLeaseRecoveryService;
+import com.admin.common.utils.NftProbeScope;
+import com.admin.service.nft.DomainDeployment;
 import static com.admin.service.nft.ChainPlanCompiler.sha256Hex;
 import static com.admin.service.nft.ChainPlanCompiler.allocateStagePort;
 import static com.admin.service.nft.ChainPlanCompiler.stageEndpointName;
@@ -56,6 +58,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
     private static final String NO_PATH_MESSAGE = "所有路径均不可用，保留当前路径";
     private static final long RETIRED_ENDPOINT_PORT_GRACE_MS = com.admin.service.nft.NodePortReservationService.CHAIN_PORT_GRACE_MS;
     @javax.annotation.Resource private ChainLeaseRecoveryService chainRecovery;
+    @Resource private DomainDeployment domains;
     @javax.annotation.Resource private org.springframework.jdbc.core.JdbcTemplate journal;
     @javax.annotation.Resource private com.admin.service.ForwardIntentService intents;
     @javax.annotation.Resource private org.springframework.transaction.support.TransactionTemplate transactions;
@@ -152,7 +155,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         String endpoint = Objects.requireNonNullElseGet(exit.getString("endpointName"), () -> endpointName(chain.getId(), node));
         String reported = WebSocketServer.lastBusinessTarget(node, endpoint);
         if (reported == null) return null;
-        return ForwardChainTargets.effectiveTargets(chain).stream().filter(reported::equals).findFirst().orElse(null);
+        return ForwardChainTargets.effectiveTargets(chain).stream()
+                .filter(target -> ForwardChainTargets.endpointKey(target).equals(ForwardChainTargets.endpointKey(reported)))
+                .findFirst().orElse(null);
     }
 
     @Override
@@ -203,6 +208,8 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         long now = System.currentTimeMillis();
         chain.setCreatedTime(now);
         chain.setUpdatedTime(now);
+        R checked = checkChainDomains(chain, Map.of(), null, null);
+        if (checked != null) return checked;
         transactions.executeWithoutResult(tx -> {
             if (!save(chain)) throw new IllegalStateException("保存转发链失败");
             beginJournal(chain,"create",null);
@@ -224,7 +231,13 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         if (hasJournal(existing.getId())) return pending(existing,"已有未完成的操作");
         if (engineDeploymentService != null && engineDeploymentService.awaitingConfirmation("chain", existing.getId()))
             return R.err(202, "前次部署尚待确认，暂不能继续修改");
-        if (sameSettings(dto, existing)) {
+        // A pause during the unlocked check must not turn the resumed
+        // request into a paused edit or allow it to skip snapshot validation.
+        boolean recheck = DomainDeployment.restoringChain() != null;
+        if (recheck && (!Objects.equals(existing.getStatus(), 1)
+                || !"nftables".equals(normalizeChainEngine(dto.getChainEngine(), existing.getChainEngine()))))
+            return DomainDeployment.withoutDomainCheck();
+        if (!recheck && sameSettings(dto, existing)) {
             String name = dto.getName().trim();
             if (!name.equals(existing.getName()) && !update(new LambdaUpdateWrapper<ForwardChain>()
                     .eq(ForwardChain::getId, existing.getId()).set(ForwardChain::getName, name))) return R.err("保存链名失败");
@@ -249,6 +262,15 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         Map<Long, Map<Integer, Long>> retiredPorts = readRetiredPorts(old);
         Map<Long, Set<Integer>> oldEndpointPorts = readEndpointPorts(old);
         retirePorts(retiredPorts, oldEndpointPorts, System.currentTimeMillis() + RETIRED_ENDPOINT_PORT_GRACE_MS);
+        if (!Objects.equals(old.getStatus(),0) && "nftables".equals(normalizeChainEngine(dto.getChainEngine(), old.getChainEngine()))) {
+            ForwardChain candidate = JSON.parseObject(JSON.toJSONString(old), ForwardChain.class);
+            copySettings(dto,candidate);
+            candidate.setSelectedPathIndex(remapSelectedPath(old,candidate));
+            candidate.setPathsJson("[]");
+            candidate.setEndpointPortsJson("{}");
+            R checked = checkChainDomains(candidate, activeRetiredPorts(retiredPorts), null, old);
+            if (checked != null) return checked;
+        }
         boolean toNft = "gost".equals(old.getEffectiveEngine()) && "nftables".equals(dto.getChainEngine());
         if (toNft && switches != null) {
             transactions.executeWithoutResult(tx -> {
@@ -264,18 +286,8 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             }
             if (!drain(existing.getId())) return pending(existing, "旧配置尚未清理，将恢复原配置");
             copySettings(dto, existing);
-            existing.setStatus(0);
-            existing.setPathsJson("[]");
-            existing.setEndpointPortsJson("{}");
             existing.setSelectedPathIndex(remapSelectedPath(old, existing));
-            existing.setEffectiveEngine(existing.getChainEngine());
-            existing.setLastProbeTime(0L);
-            existing.setPolicyEpoch((old.getPolicyEpoch() == null ? 0L : old.getPolicyEpoch()) + 1L);
-            existing.setUpdatedTime(System.currentTimeMillis());
-            updateById(existing);
-            persistRetiredPorts(existing, retiredPorts);
-            updateById(existing);
-            clearJournal(existing.getId());
+            finishPausedEdit(existing, retiredPorts);
             return R.ok(getById(existing.getId()));
         }
         if ("nftables".equals(old.getEffectiveEngine()) && engineDeploymentService != null) {
@@ -357,6 +369,8 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         if (engineDeploymentService!=null && engineDeploymentService.awaitingConfirmation("chain",id))
             return R.err(202,"前次部署尚未确认");
         if (Objects.equals(status, chain.getStatus())) return R.ok(chain);
+        if (DomainDeployment.rechecking() && !"nftables".equals(chain.getEffectiveEngine()))
+            return DomainDeployment.withoutDomainCheck();
         Node entry = nodeService.getById(chain.getInNodeId());
         if (entry == null) return R.err("入口节点不存在");
         if ("nftables".equals(chain.getEffectiveEngine()) && engineDeploymentService != null) {
@@ -371,9 +385,15 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                         return R.err(pf.getReasons().isEmpty() ? "当前转发链不满足全链路 nftables 准入条件" : String.join("；", pf.getReasons()));
                     }
                 }
+                ForwardChain candidate = JSON.parseObject(JSON.toJSONString(chain), ForwardChain.class);
+                candidate.setStatus(1);
+                R checked = checkChainDomains(candidate, Map.of(), null, chain);
+                if (checked != null) return checked;
                 beginJournal(chain,"resume",chain);
                 // A paused generation cannot accept further packets. Remove only its owned conntrack entries before reusing listeners.
                 R retireRes = engineDeploymentService.retireForwardChain(id, true);
+                if (retireRes.getCode() == 202)
+                    return R.err(202, retireRes.getMsg() + "，转发链仍处于暂停状态，请待清理完成后重新启用");
                 if (retireRes.getCode() != 0) return retireRes;
                 chain.setStatus(1);
                 R depRes = deploy(chain);
@@ -718,6 +738,15 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         var dto = checkDto(current);
         if (deploymentBlock(dto) != null || !engineEligibilityService.preflightChain(dto, id).isEligible())
             return R.err(202, "等待链路重新满足部署条件");
+        // An interrupted retire has already fenced and settled the old generation.
+        // Finish it before DNS preflight so that the exit can retain its confirmed
+        // addresses. The next pass must obtain a fresh proof for lease_deploy.
+        if (ChainLeaseRecoveryService.RETIRE.equals(phase)) {
+            R result = WebSocketServer.withProbeSessions(proof.sockets(), () -> retireForRecovery(current, proof));
+            return result.getCode() == 0 ? R.err(202, "旧资源已清理，等待重新核实整链") : result;
+        }
+        R checked = checkChainDomains(current, Map.of(), proof, null);
+        if (checked != null) return checked;
         return WebSocketServer.withProbeSessions(proof.sockets(),
                 () -> deployNftChain(current, dto.getHops(), Map.of(), proof));
     }
@@ -746,7 +775,9 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             advanceRecovery(id, ChainLeaseRecoveryService.SETTLE, phase);
         }
         if (ChainLeaseRecoveryService.RETIRE.equals(phase)) {
-            R result = engineDeploymentService.retireForwardChain(id, true);
+            R result = ChainPlanCompiler.parseTargets(String.join(",", ForwardChainTargets.effectiveTargets(current)), 0).hasDomain()
+                    ? engineDeploymentService.retireForDomainRecovery(id, current.getConfirmedRev())
+                    : engineDeploymentService.retireForwardChain(id, true);
             if (result.getCode() != 0) return result;
             advanceRecovery(id, phase, ChainLeaseRecoveryService.DEPLOY);
         }
@@ -1522,11 +1553,33 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         return null;
     }
 
-    private R deployNftChain(ForwardChain chain, List<ForwardChainDto.Hop> hops, Map<Long, Set<Integer>> portsToAvoid,
-                             ChainLeaseRecoveryService.Proof proof) {
+    private record NftLayout(Map<Long,Node> nodes, Node entry, List<String> targets, ChainPlanCompiler.ChainLayout layout,
+                             ChainPlanCompiler.ChainRules rules, boolean independent) {}
+
+    private R checkChainDomains(ForwardChain candidate, Map<Long,Set<Integer>> avoid, ChainLeaseRecoveryService.Proof proof, ForwardChain previous) {
+        if (domains == null || !"nftables".equals(candidate.getChainEngine()) || Objects.equals(candidate.getStatus(),0)) return null;
+        try {
+            if (!ChainPlanCompiler.parseTargets(String.join(",",ForwardChainTargets.effectiveTargets(candidate)),0).hasDomain())
+                return DomainDeployment.withoutDomainCheck();
+            var copy=JSON.parseObject(JSON.toJSONString(candidate),ForwardChain.class);
+            if (copy.getId()==null) copy.setId(0L);
+            var hops=JSON.parseArray(copy.getHopsJson(),ForwardChainDto.Hop.class);
+            var prepared=nftLayout(copy,hops,avoid,proof!=null);
+            String baseline=previous==null?null:JSON.toJSONString(Arrays.asList(previous.getId(),previous.getStatus(),
+                    previous.getName(),previous.getDesiredRev(),previous.getPolicyEpoch(),previous.getEffectiveEngine(),
+                    previous.getHopsJson(),previous.getInNodeId(),previous.getInPort(),previous.getRemoteAddr(),
+                    previous.getProbeMode(),previous.getSelectedPathIndex(),previous.getStrategy(),previous.getProtocol()));
+            return domains.chain(copy,prepared.nodes(),prepared.layout(),prepared.rules(),proof==null?0:copy.getConfirmedRev(),
+                    proof!=null && (proof.phase()==null || ChainLeaseRecoveryService.FENCE.equals(proof.phase())),baseline);
+        } catch (IllegalArgumentException invalid) {
+            return R.err(invalid.getMessage());
+        }
+    }
+
+    private NftLayout nftLayout(ForwardChain chain, List<ForwardChainDto.Hop> hops, Map<Long, Set<Integer>> portsToAvoid, boolean restore) {
         Map<Long, Node> nodes = ChainPlanCompiler.loadChainNodes(chain.getInNodeId(), hops, nodeService::listByIds);
         Node entry = nodes.get(chain.getInNodeId());
-        if (entry == null) return R.err("入口节点不存在");
+        if (entry == null) throw new IllegalArgumentException("入口节点不存在");
         List<List<Long>> combinations = new ArrayList<>();
         expand(hops, 0, new ArrayList<>(), combinations);
         Map<Long, Set<Integer>> usedPorts = collectUsedPorts(chain, nodes::get);
@@ -1534,18 +1587,32 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         List<String> targets = ForwardChainTargets.effectiveTargets(chain);
         String strategy = normalizeStrategy(chain.getStrategy());
         int family = ChainPlanCompiler.literalFamily(entry.getServerIp());
-        if (family == 0) return R.err("入口节点缺少有效的转发 IP");
-        List<Map<String, Object>> targetSpecs;
-        ChainPlanCompiler.ChainLayout layout;
-        Map<Long, String> localIps;
-        if (engineEligibilityService == null) return R.err("无法核实转发链节点本机地址");
-        try {
-            localIps = engineEligibilityService.chainLocalIps(nodes.values(), family);
-            targetSpecs = ChainPlanCompiler.parseAndValidateTargets(String.join(",", targets), family);
-            layout = ChainPlanCompiler.layout(chain, combinations, nodes, usedPorts, family, targetSpecs.size(), proof != null);
-        } catch (IllegalArgumentException invalid) {
-            return R.err(invalid.getMessage());
-        }
+        if (family == 0) throw new IllegalArgumentException("入口节点缺少有效的转发 IP");
+        if (engineEligibilityService == null) throw new IllegalArgumentException("无法核实转发链节点本机地址");
+        var localIps = engineEligibilityService.chainLocalIps(nodes.values(), family);
+        var targetSpecs = ChainPlanCompiler.parseAndValidateTargets(String.join(",", targets), family);
+        var layout = ChainPlanCompiler.layout(chain, combinations, nodes, usedPorts, family, targetSpecs.size(), restore);
+        if (UDP_ECHO.equals(chain.getProbeMode()) && targetSpecs.stream().anyMatch(t->"".equals(t.get("ip"))))
+            layout.endpoints().values().stream().filter(ep->layout.downstream(ep)==null)
+                    .forEach(ep->ep.put("domainEchoPort",normalizeUdpEchoPort(chain.getUdpEchoPort())));
+        boolean udpProbe = usesUdpProbe(chain);
+        boolean independent = ChainPlanCompiler.portsPerSuffix(strategy, targetSpecs.size()) > 1;
+        JSONObject health = targetSpecs.size() > 1 && !independent ? chainTargetHealth(chain, !udpProbe) : null;
+        var rules = new ChainPlanCompiler.ChainRules(chain.getId(), family, strategy, targetSpecs, udpProbe, health, localIps);
+        return new NftLayout(nodes, entry, targets, layout, rules, independent);
+    }
+
+    private R deployNftChain(ForwardChain chain, List<ForwardChainDto.Hop> hops, Map<Long, Set<Integer>> portsToAvoid,
+                             ChainLeaseRecoveryService.Proof proof) {
+        NftLayout plan;
+        try { plan = nftLayout(chain,hops,portsToAvoid,proof!=null); }
+        catch (IllegalArgumentException invalid) { return R.err(invalid.getMessage()); }
+        var layout=plan.layout();
+        var nodes=plan.nodes();
+        var entry=plan.entry();
+        var targets=plan.targets();
+        var rules=plan.rules();
+        boolean udpProbe=rules.udpProbe(), independentTargets=plan.independent();
         // Validate the complete port map before fencing or retiring the confirmed generation.
         if (proof != null) {
             R retired = retireForRecovery(chain, proof);
@@ -1554,10 +1621,6 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         var endpoints = layout.endpoints();
         var paths = layout.paths();
         var reservedPorts = layout.reservedPorts();
-        boolean udpProbe = usesUdpProbe(chain);
-        boolean independentTargets = ChainPlanCompiler.portsPerSuffix(strategy, targetSpecs.size()) > 1;
-        JSONObject health = targetSpecs.size() > 1 && !independentTargets ? chainTargetHealth(chain, !udpProbe) : null;
-        var rules = new ChainPlanCompiler.ChainRules(chain.getId(), family, strategy, targetSpecs, udpProbe, health, localIps);
         Map<Long, List<ChainPlanCompiler.ChainRule>> nodePlanItems = new LinkedHashMap<>();
         // Preserve the selected suffix on resume and same-topology edits.
         if (!paths.isEmpty()) {
@@ -1617,16 +1680,28 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 String nextProbe = nextEp == null ? null : formatAddress(nextHost, nextEp.getIntValue("stunPort"));
                 List<String> stageEchoTargets = nextEp == null ? echoTargets : List.of();
                 String echoKey = !stageEchoTargets.isEmpty() ? UdpEchoKeyUtil.getEchoKey() : null;
-                GostDto probeService = GostUtil.AddUdpProbeStage(nodeId, stunServiceName(ep),
-                        ep.getIntValue("stunPort"), nextProbe, stageEchoTargets, stunKey, echoKey);
+                List<JSONObject> columns = List.of();
+                if (!stageEchoTargets.isEmpty() && ep.containsKey("domainEchoPort")) {
+                    long[] identity = DomainDeployment.chainProbeIdentity(chain.getId());
+                    columns = NftProbeScope.echoColumns(chain, ep.getString("name"), rules.family(),
+                            echoHosts, identity[0], identity[1]);
+                }
+                GostDto probeService = columns.isEmpty()
+                        ? GostUtil.AddUdpProbeStage(nodeId, stunServiceName(ep), ep.getIntValue("stunPort"),
+                                nextProbe, stageEchoTargets, stunKey, echoKey)
+                        : GostUtil.deployUdpProbeStage(nodeId, stunServiceName(ep), ep.getIntValue("stunPort"),
+                                nextProbe, stageEchoTargets, stunKey, echoKey, false, columns);
                 // Fencing nft rules leaves the independent UDP probe running. Only
                 // refresh a duplicate that belongs to this chain's confirmed snapshot.
                 String probeName = stunServiceName(ep);
                 if (!success(probeService) && probeService != null
                         && ("service already exists: " + probeName).equals(probeService.getMsg())
                         && previousProbes.contains(new ResourceRef(nodeId, "service", probeName))) {
-                    probeService = GostUtil.deployUdpProbeStage(nodeId, probeName, ep.getIntValue("stunPort"),
-                            nextProbe, stageEchoTargets, stunKey, echoKey, true);
+                    probeService = columns.isEmpty()
+                            ? GostUtil.deployUdpProbeStage(nodeId, probeName, ep.getIntValue("stunPort"),
+                                    nextProbe, stageEchoTargets, stunKey, echoKey, true)
+                            : GostUtil.deployUdpProbeStage(nodeId, probeName, ep.getIntValue("stunPort"),
+                                    nextProbe, stageEchoTargets, stunKey, echoKey, true, columns);
                 }
                 if (!success(probeService)) {
                     return R.err("创建 UDP 探测中继失败：" + node.getName() + "，" + (probeService == null ? "节点无响应" : probeService.getMsg()));
@@ -1729,6 +1804,23 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         journal.update("DELETE FROM chain_cleanup WHERE chain_id=?", id);
         if (switches != null) switches.finish("chain", id);
     }
+
+    // A paused nftables chain holds its ingress in forward_chain only. No DNS
+    // ticket, echo listener or kernel deployment is needed until explicit resume.
+    private void finishPausedEdit(ForwardChain chain, Map<Long, Map<Integer, Long>> retiredPorts) {
+        chain.setStatus(0);
+        chain.setPathsJson("[]");
+        chain.setEndpointPortsJson("{}");
+        chain.setEffectiveEngine(chain.getChainEngine());
+        chain.setLastProbeTime(0L);
+        chain.setPolicyEpoch(Objects.requireNonNullElse(chain.getPolicyEpoch(), 0L) + 1L);
+        chain.setUpdatedTime(System.currentTimeMillis());
+        persistRetiredPorts(chain, retiredPorts);
+        transactions.executeWithoutResult(tx -> {
+            if (!updateById(chain)) throw new IllegalStateException("暂停配置已变化");
+            clearJournal(chain.getId());
+        });
+    }
     private boolean drain(long id) {
         return drain(id, false);
     }
@@ -1795,12 +1887,17 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
 
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay=1000)
     @SerializeNodePorts
-    public synchronized void reconcileChains() {
+    public synchronized R reconcileChains() {
         var batch = journal.queryForList("SELECT chain_id FROM chain_cleanup WHERE chain_id>? AND kind NOT IN ('lease_fence','lease_settle','lease_retire','lease_deploy') ORDER BY chain_id LIMIT 1",Long.class,cleanupCursor);
         // Wrap at the last visible row. An empty snapshot (e.g. before another
         // transaction commits) must not reset a different caller's progress.
         if (batch.isEmpty() && cleanupCursor != 0) {
             batch = journal.queryForList("SELECT chain_id FROM chain_cleanup WHERE kind NOT IN ('lease_fence','lease_settle','lease_retire','lease_deploy') ORDER BY chain_id LIMIT 1", Long.class);
+        }
+        Long restoring=DomainDeployment.restoringChain();
+        if (restoring!=null) {
+            if (!hasJournal(restoring) || !"edit".equals(kind(restoring))) return R.err(409,"恢复记录已变化");
+            batch=List.of(restoring);
         }
         if (!batch.isEmpty()) cleanupCursor = batch.get(0);
         for (long id : batch) {
@@ -1840,7 +1937,20 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 if (!drain(id)) continue;
                 if (!"edit".equals(phase)) { finishRemoval(id); continue; }
                 ForwardChain old = savedChain(id);
-                if (old == null || !eligibleForRecovery(old)) continue;
+                if (old == null) continue;
+                if (Objects.equals(old.getStatus(), 0) && "nftables".equals(old.getChainEngine())) {
+                    ForwardChain current = getById(id);
+                    if (current == null || !Objects.equals(current.getStatus(), 0) || engineDeploymentService == null
+                            || engineDeploymentService.retireForwardChain(id, true).getCode() != 0) continue;
+                    old.setPolicyEpoch(current.getPolicyEpoch());
+                    old.setDesiredRev(current.getDesiredRev());
+                    old.setConfirmedRev(current.getConfirmedRev());
+                    var retired = readRetiredPorts(old);
+                    retirePorts(retired, readEndpointPorts(old), System.currentTimeMillis() + RETIRED_ENDPOINT_PORT_GRACE_MS);
+                    finishPausedEdit(old, retired);
+                    continue;
+                }
+                if (!eligibleForRecovery(old)) continue;
                 if (switches != null) switches.stage("chain", id,
                         "nftables".equals(old.getChainEngine()) ? "RESTORING_NFT" : "RESTORING_GOST");
                 var dto = new ForwardChainDto();
@@ -1852,6 +1962,8 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 old.setPolicyEpoch(active.getPolicyEpoch());
                 old.setDesiredRev(active.getDesiredRev());
                 old.setConfirmedRev(active.getConfirmedRev());
+                R checked=checkChainDomains(old, Collections.emptyMap(), null, active);
+                if (checked!=null) return checked;
                 old.setUpdatedTime(System.currentTimeMillis());
                 updateById(old);
                 JSONArray previous = JSON.parseArray(old.getPathsJson());
@@ -1861,6 +1973,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 if (deploy(old, Collections.emptyMap(), recovery).getCode()==0) clearJournal(id);
             } catch(RuntimeException failure) { log.warn("转发链 {} 等待下次恢复",id,failure); }
         }
+        return R.ok();
     }
 
     private synchronized void probeDueChains() {
@@ -1901,8 +2014,13 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             ProbeSessions session = sessions.get(node);
             if (!trusted(session)) { complete = false; continue; }
             if (Objects.equals(endpoint.getJSONArray("echoHosts"), hosts)) continue;
-            if (!WebSocketServer.withProbeSessions(session.ids(), () -> success(GostUtil.deployUdpProbeStage(node, stunServiceName(endpoint),
-                    endpoint.getIntValue("stunPort"), null, addresses, key, UdpEchoKeyUtil.getEchoKey(), true))) || !session.current()) {
+            if (!WebSocketServer.withProbeSessions(session.ids(), () -> success(NftProbeScope.required(chain)
+                    ? GostUtil.deployUdpProbeStage(node, stunServiceName(endpoint), endpoint.getIntValue("stunPort"),
+                            null, addresses, key, UdpEchoKeyUtil.getEchoKey(), true,
+                            NftProbeScope.echoColumns(chain, endpoint.getString("name"), NftProbeScope.family(chain),
+                                    hosts, chain.getConfirmedRev(), chain.getPolicyEpoch()))
+                    : GostUtil.deployUdpProbeStage(node, stunServiceName(endpoint), endpoint.getIntValue("stunPort"),
+                            null, addresses, key, UdpEchoKeyUtil.getEchoKey(), true))) || !session.current()) {
                 sessions.put(node, null);
                 complete = false;
                 continue;
@@ -2566,8 +2684,24 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                 JSONObject first = path.getJSONArray("hops").getJSONObject(0);
                 Integer port = first.getInteger("stunPort");
                 if (port == null) throw new IllegalStateException("路径缺少 UDP 探测中继");
+                NftProbeScope.Stamp echoStamp = null;
+                if (UDP_ECHO.equals(chain.getProbeMode()) && NftProbeScope.required(chain)) {
+                    var hops = path.getJSONArray("hops");
+                    long exit = hops.getJSONObject(hops.size() - 1).getLongValue("nodeId");
+                    echoStamp = NftProbeScope.capture(chain, exit, ForwardChainTargets.extractHost(probeTargetLabel), 0, true);
+                    if (!echoStamp.current()) {
+                        path.put("inconclusive", true);
+                        path.put("error", "出口地址待核实");
+                        return;
+                    }
+                }
                 result = GostUtil.UdpProbeThroughChain(entryId, formatAddress(first.getString("host"), port), stunKey,
                         chain.getProbeTimeoutMs(), chain.getProbeMode(), UDP_ECHO.equals(chain.getProbeMode()) ? targetIndex : 0);
+                if (echoStamp != null && !echoStamp.current()) {
+                    path.put("inconclusive", true);
+                    path.put("error", "出口地址已变化，等待补测");
+                    return;
+                }
             } else if (isNftChain(chain)) {
                 result = probeNftTcpChain(chain, path, tcpHost, tcpPort);
             } else {
@@ -2648,6 +2782,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         scope.put("suffix", suffixKey == null ? "" : suffixKey);
         scope.put("targetRef", targetRef);
         scope.put("nonce", nonce);
+        NftProbeScope.Stamp targetStamp = null;
         List<String> tickets = new ArrayList<>(Collections.nCopies(hops.size(), null));
         for (int i = hops.size() - 1; i >= 0; i--) {
             JSONObject hop = hops.getJSONObject(i);
@@ -2665,6 +2800,15 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
             if (i == hops.size() - 1) {
                 issueReq.put("targetHost", tcpHost);
                 issueReq.put("targetPort", tcpPort);
+                if (NftProbeScope.required(chain)) {
+                    targetStamp = NftProbeScope.capture(chain,hopNodeId,tcpHost,tcpPort,false);
+                    if (targetStamp.version()==0) {
+                        out.setMsg("出口地址待核实");
+                        return out;
+                    }
+                    issueReq.put("domain",NftProbeScope.request(chain,targetStamp,NftProbeScope.family(chain),
+                            hop.getString("endpointName"),false));
+                }
             } else {
                 JSONObject nextHop = hops.getJSONObject(i + 1);
                 issueReq.put("nextHost", nextHop.getString("host"));
@@ -2700,6 +2844,10 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         probeReq.put("timeoutMs", chain.getProbeTimeoutMs());
 
         GostDto resp = WebSocketServer.send_msg(entryId, probeReq, "NftProbeTcpChain", "nftProbeV1");
+        if (targetStamp!=null && !targetStamp.current()) {
+            out.setMsg("出口地址已变化，等待补测");
+            return out;
+        }
         if (resp == null) {
             out.setMsg("入口节点未响应");
             return out;

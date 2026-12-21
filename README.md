@@ -1,6 +1,6 @@
-# FluxChain v1.2.6
+# FluxChain v1.2.7
 
-FluxChain 是一个支持普通端口转发、隧道转发和多跳转发链的管理面板。**从 v1.2.3 起，普通端口转发和原生 UDP 转发链可以选用 Linux nftables 内核转发。** GOST 仍是默认引擎，升级后已有规则继续按原配置运行。
+FluxChain 是一个支持普通端口转发、隧道转发和多跳转发链的管理面板。**从 v1.2.3 起，普通端口转发和原生 UDP 转发链可以选用 Linux nftables 内核转发。** v1.2.7 新增 nftables 域名目标，支持 IPv4 和 IPv6。GOST 仍是默认引擎，升级后已有规则继续按原配置运行。
 
 | 转发场景 | 可选引擎 | 业务流量如何转发 |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ FluxChain 是一个支持普通端口转发、隧道转发和多跳转发链的�
 如需导入原项目数据库，请在安装前将备份命名为 `gost.sql`，放到当前目录。**仅全新安装时导入。**
 
 ```bash
-curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.6/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh
+curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.7/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh
 ```
 
 - **默认端口**　前端 `6366`，后端 `6365`，安装时可修改。
@@ -43,12 +43,14 @@ curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.6/
 在**原安装目录**执行以下命令，先备份再更新。请保留 `.env` 和数据库卷。
 
 ```bash
-sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.6/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh update
+sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/v1.2.7/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh update
 ```
 
 使用匹配版本的 `panel_install.sh update` 时，脚本会先执行数据库迁移。手工执行 `docker compose pull` 和 `docker compose up -d` 不会迁移数据库，后端启动也不会自动执行 SQL。手工部署请先备份，停止旧后端，使用目标版本安装脚本完成升级。请勿用已发布的旧脚本迁移自行构建的新代码。
 
-**从 v1.2.5 升级**　先备份数据库和节点状态，使用本版 `panel_install.sh update` 更新面板并迁移数据库，再逐台升级节点。引擎切换进度依赖新增的数据库表和字段。全链路均已支持 V2 租约时，更新面板即可使用整链自动恢复。要使用同端口从 GOST 切换到 nftables 的 UDP 修复，请将相关入口节点升级至 v1.2.6。
+**从 v1.2.6 升级**　先备份数据库和节点状态，按上面的命令更新面板。脚本会添加并核验 `forward.nft_target_family` 字段。启用 nftables 域名目标前，请将普通转发的入口或转发链的全部候选出口升级至 v1.2.7。已有纯 IP 规则无需改写。
+
+**从 v1.2.5 升级**　先备份数据库和节点状态，使用本版 `panel_install.sh update` 更新面板并迁移数据库，再逐台升级节点。引擎切换进度依赖新增的数据库表和字段。全链路均已支持 V2 租约时，更新面板即可使用整链自动恢复。要使用同端口从 GOST 切换到 nftables 的 UDP 修复，请将相关入口节点升级至 v1.2.7。
 
 **从 v1.2.4 升级**　请先备份数据库和节点状态，使用本版 `panel_install.sh update` 更新面板并迁移数据库，再逐台升级使用 nftables 的节点。新版面板可在滚动升级期间与旧节点通信。新租约机制需要面板和对应节点都支持 V2。
 
@@ -71,7 +73,7 @@ sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubuserco
 在线安装时，将命令中的地址替换为面板后端地址或 `https://域名`，并填入节点密钥。
 
 ```bash
-curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.6/install.sh -o install.sh && sudo bash ./install.sh -a '面板地址:6365' -s '节点密钥'
+curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.7/install.sh -o install.sh && sudo bash ./install.sh -a '面板地址:6365' -s '节点密钥'
 ```
 
 下载较慢时，将同版本 `install.sh` 和 `gost-linux-amd64` 上传至节点同一目录，进入该目录执行。ARM64 改用 `gost-linux-arm64`。
@@ -84,7 +86,7 @@ sudo bash ./install.sh -b ./gost-linux-amd64 -a '面板地址:6365' -s '节点�
 
 ```bash
 # 在线更新前移开脚本同目录中的旧二进制文件
-curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.6/install.sh -o install.sh && sudo bash ./install.sh -u
+curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.7/install.sh -o install.sh && sudo bash ./install.sh -u
 # 离线更新前上传同版本脚本和新程序
 sudo bash ./install.sh -u -b ./gost-linux-amd64
 ```
@@ -112,7 +114,7 @@ sudo bash ./install.sh -u -b ./gost-linux-amd64
 - **功能限制**　需要指定出站网卡或使用绑定了限速规则的隧道授权时，请使用 GOST。
 - **协议屏蔽**　管理员可在节点编辑页开关 HTTP、TLS、SOCKS。GOST 沿用原有识别逻辑。nftables 支持普通端口转发和转发链经过该节点的受管 TCP 流量。只检查新连接原方向的首个非空 TCP 数据段，UDP、QUIC 和探测端口不参与。特征跨段时可能漏判，相同前缀可能误拦其他二进制流量。TCP 建连成功不代表应用数据已经通过。
 - **切换和核实**　先升级面板，再逐台升级节点。请同步面板与节点的系统时间，时差超过 60 秒时节点会拒绝 nftables 和协议设置命令。建议通过 WSS 连接。Linux 节点若已有 `.nft-state.key`，请保留原密钥并确保仅属主可读写（权限 `0600`）。已启用 nftables 的节点重连后会尝试自动复检，仍显示“待复检”时请手动执行受控环境检测。仅使用已通过对应 IPv4 / IPv6 检测的节点。原功能在三项全关时可继续使用。保存后用新连接验证，已放行的长连接保持，已拒绝的连接需重连。出现“协议待核对”时先检查节点在线状态和环境，按面板值重新保存。不能恢复时可暂停或迁回 GOST。
-- **环境和降级**　组合使用需要内核支持 TCP 载荷定位和连接跟踪标签，并为 FluxChain 独占保留 ct label 的第 125～127 位（从 0 起算）。避免其他规则争用标记或启用绕过过滤的流量卸载。降级前先迁回 GOST 或停用并清退所有受管转发，确认协议链已移除，再替换节点程序。仅关闭开关会保留旧连接的拒绝状态。
+- **环境和降级**　组合使用需要内核支持 TCP 载荷定位和连接跟踪标签，并为 FluxChain 独占保留 ct label 的第 125～127 位（从 0 起算）。避免其他规则争用标记或启用绕过过滤的流量卸载。降级前先迁回 GOST 或停用并清退所有受管转发，确认协议链已移除，并验证目标版本可读取现有节点状态后再替换程序。仅关闭开关会保留旧连接的拒绝状态。
 - **探测与选路**　多目标转发链采用「最低延迟」时，请选择 TCP 建连或 UDP 回显。回显使用独立探测端口，切换后还应从入口测试实际业务端口。
 
 ### 3. 选择转发引擎
@@ -122,7 +124,16 @@ sudo bash ./install.sh -u -b ./gost-linux-amd64
 | 转发管理 | 创建或编辑规则，选择类型为「端口转发」的隧道，再将「转发引擎」设为「nftables（Linux 内核转发）」 |
 | 转发链 | 将「节点间链路协议」设为「UDP（不额外加密）」，再选择「全链路 nftables（Linux 内核转发）」 |
 
-保存前查看预检结果。节点转发地址和目标请使用同一地址族的 IP，IPv6 目标写作 `[IPv6地址]:端口`。同一条链的入口、中转、出口和全部候选都要通过预检，当前不支持在一条链里混用两种引擎。
+保存前查看预检结果。节点之间仍使用同一地址族的 IP，IPv6 目标写作 `[IPv6地址]:端口`。同一条链的入口、中转、出口和全部候选都要通过预检，当前不支持在一条链里混用两种引擎。
+
+**nftables 域名目标**　例如 `game.example.com:443`。普通转发由入口节点解析，转发链由各候选出口节点独立解析。
+
+- 普通转发可选择 IPv4 或 IPv6。混用域名和固定 IP 时，固定 IP 必须与所选地址族一致。转发链跟随链路地址族，不同出口的解析结果可能不同。若仅 UDP 回显使用域名，执行回显的节点也要升级。
+- 「网站配置 → DNS 刷新时间（秒）」控制节点查询间隔，范围为 30～3600 秒，留空恢复 300 秒。实际换址时间还受 DNS 缓存、探活和内核确认影响。开启适用的健康检查时，候选地址先探活，原地址仍可用时继续使用。
+- 地址确认后，新连接使用新映射。已建立的 TCP 和仍有连接跟踪记录的 UDP 会话通常沿用原地址，旧服务关闭时可能需要重连。解析失败时，节点可继续使用同一部署上仍符合条件的已确认地址。长期解析失败可能使流量继续到达旧主机，发现异常请暂停规则或改用可信固定 IP。
+- 在「引擎进度 → DNS 状态」查看最近查询、缓存和待核实原因。刷新状态仅重新读取记录。管理员可查看节点、实际 IP 和池成员。仍沿用现有地址限制，私网目标可能被允许，请只向可信用户开放相应隧道。
+- **回退规则或面板**　先在新版上将域名规则改为同族固定 IP 或迁回 GOST，也要处理域名回显地址。核实业务、计量、排空和清理结果，确认没有依赖新版的计划或待核实操作。回退面板时保留新增的可空列和新版节点。
+- **不要直接把节点降回 v1.2.6。** 新版节点保存 DNS 刷新设置后，即使只有纯 IP 规则，旧版也可能无法通过本地状态校验。请保留新版节点程序、状态文件、备份和密钥。需要降级时，先在隔离副本上验证状态兼容性和业务恢复。禁止通过删除或改写状态文件绕过校验。
 
 **2×2 转发链的端口示例**　一个入口、两个中转、两个出口和一个业务目标可以组成四条候选路径。每台中转都需要为通往 C 和 D 的两条路径各预留一组端口。
 
@@ -193,10 +204,10 @@ bash build_node.sh amd64 && bash build_node.sh arm64
 
 ## 离线部署
 
-从 [v1.2.6 Release](https://github.com/Toto0912/flux-chain/releases/tag/v1.2.6) 下载 `fluxchain-offline-amd64-v1.2.6.tar.gz` 和 `SHA256SUMS`，上传至服务器当前目录。预装 Docker 和 Compose 后执行以下命令。
+从 [v1.2.7 Release](https://github.com/Toto0912/flux-chain/releases/tag/v1.2.7) 下载 `fluxchain-offline-amd64-v1.2.7.tar.gz` 和 `SHA256SUMS`，上传至服务器当前目录。预装 Docker 和 Compose 后执行以下命令。
 
 ```bash
-awk '$2 == "fluxchain-offline-amd64-v1.2.6.tar.gz"' SHA256SUMS | sha256sum -c - && tar -xzf fluxchain-offline-amd64-v1.2.6.tar.gz && sudo env PANEL_IMAGE_MODE=load bash panel_install.sh install
+awk '$2 == "fluxchain-offline-amd64-v1.2.7.tar.gz"' SHA256SUMS | sha256sum -c - && tar -xzf fluxchain-offline-amd64-v1.2.7.tar.gz && sudo env PANEL_IMAGE_MODE=load bash panel_install.sh install
 ```
 
 离线包包含面板、MySQL 镜像及部署资源，不包含 Docker/Compose。已有部署请保留 `.env`，将 `install` 改为 `update`。

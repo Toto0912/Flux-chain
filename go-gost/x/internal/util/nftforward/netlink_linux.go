@@ -462,3 +462,102 @@ func parseCounterName(name string) (token uint16, orig bool, ok bool) {
 	}
 	return uint16(v), orig, true
 }
+
+// This path deliberately has no lease, counter or guard edit. The current
+// kernel authorization can expire independently even during pool preparation.
+func (b *LinuxNetlinkBackend) changeDomain(ctx context.Context, instance string, pair [2]PersistedItem, check func() error) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	conn, err := newConnWithBuf(0)
+	if err != nil {
+		return err
+	}
+	defer conn.CloseLasting()
+	nl, err := rawNetlinkConn(0)
+	if err != nil {
+		return err
+	}
+	defer nl.Close()
+	family := pair[0].Item.Family
+	fam := nftables.TableFamilyIPv4
+	if family == 6 {
+		fam = nftables.TableFamilyIPv6
+	}
+	live, err := readFamilyState(conn, nl, instance, family, fam)
+	if err != nil {
+		return err
+	}
+	cf, err := compileDomain(instance, pair, live)
+	if err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	d := diffDomain(live, cf)
+	run := newBatchRunner(conn, nl, b.budget)
+	err = run.publishDomain(live, d, check)
+	b.lastStats = run.stats
+	return err
+}
+
+func (b *LinuxNetlinkBackend) collectDomains(ctx context.Context, instance string, tokens map[uint16]bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	conn, err := newConnWithBuf(0)
+	if err != nil {
+		return err
+	}
+	defer conn.CloseLasting()
+	nl, err := rawNetlinkConn(0)
+	if err != nil {
+		return err
+	}
+	defer nl.Close()
+	for _, fam := range tableFamilies {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		live, err := readFamilyState(conn, nl, instance, fam.id, fam.nft)
+		if err != nil {
+			return err
+		}
+		if live.Table == nil {
+			continue
+		}
+		unused := func(name string) bool {
+			parts := strings.Split(name, "_")
+			if len(parts) < 3 {
+				return false
+			}
+			token, e := strconv.ParseUint(parts[1], 10, 16)
+			if e != nil || !tokens[uint16(token)] {
+				return false
+			}
+			return live.PoolVmap[uint16(token)] != "p_"+parts[1]+"_"+parts[2]
+		}
+		d := &FamilyDiff{}
+		for name := range live.PoolChains {
+			if unused(name) {
+				d.DeletePoolChains = append(d.DeletePoolChains, name)
+			}
+		}
+		for name := range live.PoolMaps {
+			if unused(name) {
+				d.DeletePoolMaps = append(d.DeletePoolMaps, name)
+			}
+		}
+		for name := range live.TargetChains {
+			if unused(name) {
+				d.DeleteTargetChains = append(d.DeleteTargetChains, name)
+			}
+		}
+		if !d.IsEmpty() {
+			run := newBatchRunner(conn, nl, b.budget)
+			if err = run.collect(live, d); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

@@ -43,6 +43,7 @@ case "$*" in
   "ps --format "*) printf 'springboot-backend\ngost-mysql\n' ;;
   "inspect -f "*)
     if [[ "${MOCK_DB_READY_FAIL:-0}" == 1 && "$*" == *State.Status* ]]; then echo exited; else echo healthy; fi ;;
+  "exec gost-mysql sh -c "*nft_target_family*) echo "${MOCK_FAMILY_VALID:-1}"; exit "${MOCK_SCHEMA_QUERY_FAIL:-0}" ;;
   "exec gost-mysql sh -c "*) exit "${MOCK_DB_READY_FAIL:-0}" ;;
   "exec springboot-backend env") printf 'DB_NAME=test_db\nDB_USER=test_user\nDB_PASSWORD=test_password\nDB_HOST=mysql\n' ;;
   "exec -i gost-mysql sh -c "*) cat > "$TEST_TMP/migration.sql"; exit "${MOCK_MIGRATION_FAIL:-0}" ;;
@@ -69,8 +70,9 @@ case "$*" in
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.3\tsha256:old123\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.4\tsha256:old124\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.5\tsha256:old125\n'
-      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.6\tsha256:current126\n'
-      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.7\tsha256:newer127\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.6\tsha256:old126\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.7\tsha256:current127\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.8\tsha256:newer128\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\tlatest\tsha256:latesttag\n'
       printf 'ghcr.io/toto0912/flux-chain-frontend\t<none>\tsha256:danglingfe\n'
       printf 'nginx\tlatest\tsha256:nginx1\n'
@@ -110,7 +112,8 @@ calls=Path(sys.argv[1]).read_text().splitlines()
 start=calls.index('compose up -d --no-build --pull never mysql')
 migration=next(i for i,c in enumerate(calls) if c.startswith('exec -i gost-mysql sh -c '))
 application=calls.index('compose up -d --no-deps --no-build --pull never --force-recreate backend frontend')
-if not start < migration < application: raise SystemExit("invalid deployment order")
+check=next(i for i,c in enumerate(calls) if 'nft_target_family' in c)
+if not start < migration < check < application: raise SystemExit("invalid deployment order")
 PY
 echo 'PASS first install migrates the initialized database before starting the panel'
 
@@ -138,7 +141,7 @@ from pathlib import Path
 import sys
 calls=Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
 points=[next(i for i,c in enumerate(calls) if part in c) for part in
-        ["compose build backend frontend","compose stop backend","mysqldump ","exec -i gost-mysql","--force-recreate backend frontend"]]
+        ["compose build backend frontend","compose stop backend","mysqldump ","exec -i gost-mysql","nft_target_family","--force-recreate backend frontend"]]
 if points != sorted(points): raise SystemExit("Unsafe update order")
 PY
 : > "$TEST_TMP/docker.calls"
@@ -146,6 +149,16 @@ if MOCK_MIGRATION_FAIL=1 "$BASH" "$TEST_TMP/package/panel_install.sh" update; th
 if grep -q -- '--force-recreate backend frontend' "$TEST_TMP/docker.calls"; then echo 'backend started after failed migration'; exit 1; fi
 cmp "$TEST_TMP/env.before" "$TEST_TMP/package/.env"
 echo 'PASS update preserves credentials and backups, failed migration leaves application stopped'
+for failure in MOCK_FAMILY_VALID=0 MOCK_SCHEMA_QUERY_FAIL=1; do
+  : > "$TEST_TMP/docker.calls"
+  if env "$failure" "$BASH" "$TEST_TMP/package/panel_install.sh" update > "$TEST_TMP/schema.out" 2>&1; then
+    echo 'FAIL expected invalid or unreadable schema to block update'; exit 1
+  fi
+  grep -q 'nft_target_family' "$TEST_TMP/schema.out"
+  grep -q '旧后端已停止' "$TEST_TMP/schema.out"
+  if grep -q -- '--force-recreate backend frontend' "$TEST_TMP/docker.calls"; then echo 'FAIL invalid schema deployed'; exit 1; fi
+done
+echo 'PASS installer blocks service replacement on schema mismatch or query error'
 
 # Panel cleanup removes strictly older FluxChain images and preserves newer/latest/active/unrelated images.
 : > "$TEST_TMP/docker.calls"
@@ -164,7 +177,8 @@ grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.2$' "$TEST_TMP/docker.ca
 grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.3$' "$TEST_TMP/docker.calls"
 grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.4$' "$TEST_TMP/docker.calls"
 grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.5$' "$TEST_TMP/docker.calls"
-if grep -Eq '^rmi .*:1\.2\.[67]$' "$TEST_TMP/docker.calls"; then
+grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.6$' "$TEST_TMP/docker.calls"
+if grep -Eq '^rmi .*:1\.2\.[78]$' "$TEST_TMP/docker.calls"; then
   echo 'FAIL cleanup removed current or newer image' >&2; exit 1
 fi
 ! grep -q 'latest' "$TEST_TMP/docker.calls"

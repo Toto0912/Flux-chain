@@ -146,6 +146,21 @@ class Stage2AddressAndCapabilityTest {
         EngineEligibilityService.PreflightResult r2 = svc.preflightForward(dto, 1, 0, null);
         assertFalse(r2.isEligible());
         assertTrue(r2.getErrorCodes().contains("POLICY_CONFLICT"));
+
+        tunnel.setTcpListenAddr("0.0.0.0");
+        dto.setRemoteAddr("a.test:443,b.test:443");
+        var health = new com.admin.common.dto.ForwardTargetHealthConfig();
+        health.setEnabled(true);
+        health.setUdpMode("echo");
+        dto.setTargetHealth(health);
+        health.setUdpTargets(java.util.Map.of("a.test:443","[2001:db8::1]:19302"));
+        var mismatch = svc.preflightForward(dto, 1, 0, null);
+        assertTrue(mismatch.getErrorCodes().contains("FAMILY_MISMATCH"));
+        assertTrue(mismatch.getAffectedNodes().isEmpty());
+        health.setUdpTargets(java.util.Map.of("a.test:443","[::ffff:192.0.2.3]:19302","b.test:443","game.test:19302"));
+        var compatible = svc.preflightForward(dto, 1, 0, null);
+        assertFalse(compatible.getErrorCodes().contains("FAMILY_MISMATCH"));
+        assertEquals(1, compatible.getAffectedNodes().size());
     }
 
     @Test

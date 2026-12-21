@@ -650,40 +650,8 @@ func TestLinuxKernelThreeHopChainWithPeerFilterAndScopedTcpProbe(t *testing.T) {
 func TestLinuxKernelRoundRobinRandomAndLeaseExpiry(t *testing.T) {
 	requireRootNetnsTest(t)
 
-	sfx := fmt.Sprintf("lb%d", time.Now().UnixNano()%10000)
-	nsC, nsF, nsT := "fc_c_"+sfx, "fc_f_"+sfx, "fc_t_"+sfx
-	for _, ns := range []string{nsC, nsF, nsT} {
-		if err := runIP("netns", "add", ns); err != nil {
-			t.Fatalf("add netns %s: %v", ns, err)
-		}
-		defer func(n string) { _ = runIP("netns", "del", n) }(ns)
-		_ = runIP("netns", "exec", ns, "ip", "link", "set", "lo", "up")
-	}
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	must(runIP("link", "add", "vl0_"+sfx, "type", "veth", "peer", "name", "vr0_"+sfx))
-	must(runIP("link", "set", "vl0_"+sfx, "netns", nsC))
-	must(runIP("link", "set", "vr0_"+sfx, "netns", nsF))
-	must(runIP("netns", "exec", nsC, "ip", "addr", "add", "10.202.1.2/24", "dev", "vl0_"+sfx))
-	must(runIP("netns", "exec", nsC, "ip", "link", "set", "vl0_"+sfx, "up"))
-	must(runIP("netns", "exec", nsC, "ip", "route", "add", "default", "via", "10.202.1.1"))
-	must(runIP("netns", "exec", nsF, "ip", "addr", "add", "10.202.1.1/24", "dev", "vr0_"+sfx))
-	must(runIP("netns", "exec", nsF, "ip", "link", "set", "vr0_"+sfx, "up"))
-
-	must(runIP("link", "add", "vl1_"+sfx, "type", "veth", "peer", "name", "vr1_"+sfx))
-	must(runIP("link", "set", "vl1_"+sfx, "netns", nsF))
-	must(runIP("link", "set", "vr1_"+sfx, "netns", nsT))
-	must(runIP("netns", "exec", nsF, "ip", "addr", "add", "10.202.2.1/24", "dev", "vl1_"+sfx))
-	must(runIP("netns", "exec", nsF, "ip", "link", "set", "vl1_"+sfx, "up"))
-	must(runIP("netns", "exec", nsT, "ip", "addr", "add", "10.202.2.2/24", "dev", "vr1_"+sfx))
-	must(runIP("netns", "exec", nsT, "ip", "link", "set", "vr1_"+sfx, "up"))
-	must(runIP("netns", "exec", nsT, "ip", "route", "add", "default", "via", "10.202.2.1"))
-	must(runIP("netns", "exec", nsF, "sysctl", "-w", "net.ipv4.ip_forward=1"))
-
+	nsC,nsF,nsT,_:=newForwardNetns(t)
+    must:=func(err error){t.Helper();if err!=nil{t.Fatal(err)}}
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 	var hits [4]atomic.Int64
@@ -964,4 +932,44 @@ func TestLinuxKernelOrdinaryForwardMasqueradeWithoutExplicitSNAT(t *testing.T) {
 	if !strings.HasPrefix(observedPeer, "10.203.2.1:") {
 		t.Fatalf("expected masqueraded peer 10.203.2.1:*, got %s", observedPeer)
 	}
+}
+
+func newForwardNetns(t *testing.T)(string,string,string,string){
+    t.Helper()
+    sfx := fmt.Sprintf("lb%d", time.Now().UnixNano()%10000)
+	nsC, nsF, nsT := "fc_c_"+sfx, "fc_f_"+sfx, "fc_t_"+sfx
+	for _, ns := range []string{nsC, nsF, nsT} {
+		if err := runIP("netns", "add", ns); err != nil {
+			t.Fatalf("add netns %s: %v", ns, err)
+		}
+		t.Cleanup(func(){_ = runIP("netns","del",ns)})
+		_ = runIP("netns", "exec", ns, "ip", "link", "set", "lo", "up")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(runIP("link", "add", "vl0_"+sfx, "type", "veth", "peer", "name", "vr0_"+sfx))
+	must(runIP("link", "set", "vl0_"+sfx, "netns", nsC))
+	must(runIP("link", "set", "vr0_"+sfx, "netns", nsF))
+	must(runIP("netns", "exec", nsC, "ip", "addr", "add", "10.202.1.2/24", "dev", "vl0_"+sfx))
+	must(runIP("netns", "exec", nsC, "ip", "link", "set", "vl0_"+sfx, "up"))
+	must(runIP("netns", "exec", nsC, "ip", "route", "add", "default", "via", "10.202.1.1"))
+	must(runIP("netns", "exec", nsF, "ip", "addr", "add", "10.202.1.1/24", "dev", "vr0_"+sfx))
+	must(runIP("netns", "exec", nsF, "ip", "link", "set", "vr0_"+sfx, "up"))
+
+	must(runIP("link", "add", "vl1_"+sfx, "type", "veth", "peer", "name", "vr1_"+sfx))
+	must(runIP("link", "set", "vl1_"+sfx, "netns", nsF))
+	must(runIP("link", "set", "vr1_"+sfx, "netns", nsT))
+	must(runIP("netns", "exec", nsF, "ip", "addr", "add", "10.202.2.1/24", "dev", "vl1_"+sfx))
+	must(runIP("netns", "exec", nsF, "ip", "link", "set", "vl1_"+sfx, "up"))
+	must(runIP("netns", "exec", nsT, "ip", "addr", "add", "10.202.2.2/24", "dev", "vr1_"+sfx))
+	must(runIP("netns", "exec", nsT, "ip", "link", "set", "vr1_"+sfx, "up"))
+	must(runIP("netns", "exec", nsT, "ip", "route", "add", "default", "via", "10.202.2.1"))
+	must(runIP("netns", "exec", nsF, "sysctl", "-w", "net.ipv4.ip_forward=1"))
+
+
+    return nsC,nsF,nsT,sfx
 }

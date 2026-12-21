@@ -4,6 +4,7 @@ import static com.admin.service.segment.ChainProbePlanner.*;
 
 import com.admin.common.dto.GostDto;
 import com.admin.common.utils.UdpEchoKeyUtil;
+import com.admin.common.utils.NftProbeScope;
 import com.admin.common.utils.WebSocketServer;
 import com.admin.entity.ForwardChain;
 import com.admin.service.ForwardChainProbeExecutor;
@@ -82,6 +83,31 @@ public final class SegmentRound {
     public final long startedAt = System.currentTimeMillis();
     public final int number;
     public final Map<Long, String> sessions = new HashMap<>();
+    final Map<String, NftProbeScope.Stamp> stamps = new LinkedHashMap<>();
+    private Map<String, Sample> reusable = Map.of();
+    private int family;
+
+    boolean addressesCurrent() {
+        // Missing versions invalidate only their own samples. A stable lack
+        // of evidence must not force a new round on every scheduler tick.
+        return stamps.values().stream().noneMatch(NftProbeScope.Stamp::changed);
+    }
+
+    // Only a DNS-triggered round may borrow measurements. Keep the original
+    // timestamps so repeated changes cannot make an old measurement immortal.
+    void reuseUnchanged(Map<String,NftProbeScope.Stamp> previous, Map<String,Sample> prior) {
+        if (!useSegments() || stamps.isEmpty() || !stamps.keySet().equals(previous.keySet())) return;
+        long limit = Math.min(chain.getProbeIntervalMs(), 60_000);
+        var usable = new HashMap<String,Sample>();
+        for (Edge e : plan.primary) {
+            String key = e.edgeId();
+            Sample s = prior.get(key);
+            if (s != null && "UP".equals(s.state) && s.sampledAt <= startedAt && startedAt-s.sampledAt < limit &&
+                    Objects.equals(stamps.get(key), previous.get(key))) usable.put(key,s);
+        }
+        reusable = usable;
+    }
+
     public final List<String> warnings = new ArrayList<>();
     public final AtomicInteger prepares = new AtomicInteger(),
         probes = new AtomicInteger();
@@ -136,6 +162,12 @@ public final class SegmentRound {
                 graph.nodes.get(node) + " 未支持分段探测"
             );
         }
+        if (!graph.invalid && !graph.stun && NftProbeScope.required(c)) {
+            family = NftProbeScope.family(c);
+            for (var e : graph.edges.values()) if (e.destNodeId()==null) {
+                stamps.put(e.edgeId(), NftProbeScope.capture(c,e.sourceNodeId(),e.endpoint().host(),e.endpoint().port(),graph.echo));
+            }
+        }
         Set<Long> missing = new LinkedHashSet<>();
         boolean nft = isNftChain();
         for (Edge e : graph.edges.values()) {
@@ -174,7 +206,7 @@ public final class SegmentRound {
 
     public boolean stillValid() {
         // An initially offline node may reconnect with different capabilities mid-round.
-        return !cancelled && graph.nodes.keySet().stream()
+        return !cancelled && addressesCurrent() && graph.nodes.keySet().stream()
             .allMatch(id -> Objects.equals(sessions.get(id), WebSocketServer.probeSession(id)));
     }
 
@@ -183,7 +215,9 @@ public final class SegmentRound {
         long started = System.nanoTime();
         deadline = started + TimeUnit.MILLISECONDS.toNanos(budgetMs());
         var answers = new ConcurrentHashMap<String, Sample>();
-        collectBatch(executor, plan.primary, answers);
+        answers.putAll(reusable);
+        collectBatch(executor, reusable.isEmpty() ? plan.primary :
+                plan.primary.stream().filter(e -> !reusable.containsKey(e.edgeId())).toList(), answers);
         List<Edge> retry = stillValid() && System.nanoTime() < deadline ? plan.extras(answers) : List.of();
         if (!retry.isEmpty()) {
             extras = Set.copyOf(retry.stream().map(Edge::edgeId).toList());
@@ -227,6 +261,7 @@ public final class SegmentRound {
         for (String id : samples.keySet()) {
             Edge e = graph.edges.get(id);
             if (changed(e.sourceNodeId()) || changed(e.destNodeId())) updated.put(id, Sample.unknown("STALE_SESSION"));
+            else if (stamps.containsKey(id) && !stamps.get(id).current()) updated.put(id, Sample.unknown("DNS_CHANGED"));
         }
         samples = Collections.unmodifiableMap(updated);
     }
@@ -279,12 +314,20 @@ public final class SegmentRound {
             q.put("ticket", ticket);
         } else {
             q.put("targetRef", e.to());
+            var stamp = stamps.get(e.edgeId());
+            if (stamp != null) {
+                if (!stamp.current()) return Sample.unknown("DNS_CHANGED");
+                q.put("domain", NftProbeScope.request(chain,stamp,family,e.sourceService(),graph.echo));
+            }
             if (graph.echo) q.put("echoKey", UdpEchoKeyUtil.getEchoKey());
         }
         if (cancelled || !current(e.sourceNodeId()) || !current(e.destNodeId())) return Sample.unknown("STALE_SESSION");
         if (System.nanoTime() >= deadline) return Sample.unknown("ROUND_BUDGET");
         probes.incrementAndGet();
         var data = call(e.sourceNodeId(), q, "ProbeChainSegmentV1");
+        var stamp = stamps.get(e.edgeId());
+        if (stamp != null && !stamp.confirms(data))
+            return Sample.unknown("DNS_CHANGED");
         if (!data.containsKey("state")) return Sample.unknown(
             data.containsKey("chainId") ? "INVALID_RESULT" : data.getString("reason")
         );

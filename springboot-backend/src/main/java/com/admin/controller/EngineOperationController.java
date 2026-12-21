@@ -39,6 +39,12 @@ public class EngineOperationController {
                 roleId=owner.getRoleId();
             }
             if (dto.getInterfaceName()==null) dto.setInterfaceName(current.getInterfaceName());
+            if (dto.getNftTargetFamily()==null && current.getNftTargetFamily()!=null && dto.getRemoteAddr()!=null) {
+                try {
+                    if (com.admin.service.nft.ChainPlanCompiler.parseAndValidateTargets(dto.getRemoteAddr(), 0)
+                            .stream().anyMatch(t -> "".equals(t.get("ip")))) dto.setNftTargetFamily(current.getNftTargetFamily());
+                } catch (IllegalArgumentException ignored) { /* preflight reports the validation error */ }
+            }
         }
         return R.ok(eligibilityService.preflightForward(dto, userId, roleId, excludeId));
     }
@@ -48,6 +54,15 @@ public class EngineOperationController {
     public R preflightChain(@RequestBody ForwardChainDto dto,
                             @RequestParam(required = false) Long excludeId) {
         return R.ok(eligibilityService.preflightChain(dto, excludeId));
+    }
+
+    @Autowired private com.admin.service.nft.NftTargetStatus targetStatus;
+
+    public record DomainOwner(String kind, long id) {}
+
+    @PostMapping("/engine-operation/domain-status")
+    public R getDomainStatus(@RequestBody DomainOwner owner) {
+        return targetStatus.read(owner.kind(),owner.id(),JwtUtil.getUserIdFromToken(),JwtUtil.getRoleIdFromToken());
     }
 
     @GetMapping("/engine-operation/status")

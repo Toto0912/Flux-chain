@@ -63,6 +63,7 @@ public class NftSchemaHealth implements ApplicationRunner {
         COMMON_SCHEMA.put("engine_usage_cursor", List.of("node_id", "resource_id", "meter_epoch", "instance_id", "last_seq", "binding_id"));
         COMMON_SCHEMA.put("node_port_reservation", List.of("node_id", "port", "phase", "resource_ref"));
 
+        FORWARD_SCHEMA.put("forward", List.of("nft_target_family"));
         FORWARD_SCHEMA.put("user", List.of("settled_period"));
         FORWARD_SCHEMA.put("user_tunnel", List.of("settled_period"));
         FORWARD_SCHEMA.put("forward_operation", List.of("forward_id", "token", "operation_type", "engine_op_id", "switch_config"));
@@ -80,6 +81,15 @@ public class NftSchemaHealth implements ApplicationRunner {
     @Override
     public void run(ApplicationArguments args) {
         Snapshot snap = refresh();
+        // Both engines use ForwardMapper, so a partial migration cannot serve even a GOST listing.
+        if (db != null &&
+                !Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT COUNT(*) = 1 FROM information_schema.columns
+                    WHERE table_schema=DATABASE() AND table_name='forward' AND column_name='nft_target_family'
+                      AND data_type='tinyint' AND is_nullable='YES' AND column_default IS NULL
+                    """, Boolean.class))) {
+            throw new IllegalStateException("缺少 forward.nft_target_family 或字段类型不正确，请先执行数据库升级 upgrade_forward_chain.sql");
+        }
         if (!snap.forwardReady() || !snap.chainReady()) {
             log.error("nftables 数据库升级完整性自检未通过：common={}, forwardOnly={}, chainOnly={}。"
                             + "请确认已完整执行 upgrade_forward_chain.sql（修复后将在 60 秒内自动复检生效，无需重启）",

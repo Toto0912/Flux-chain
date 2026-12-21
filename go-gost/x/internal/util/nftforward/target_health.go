@@ -47,10 +47,22 @@ func (c *Coordinator) healthGroupsLocked(now int64, mono time.Time) map[string][
 		if pi.State != "active" || c.leaseLeftLocked(pi, now, mono) <= 0 || pi.Item.TargetHealth == nil || len(pi.Item.Targets) < 2 {
 			continue
 		}
+		// STUN observes egress independently. It must never certify or
+		// disable a business IP. DNS owns all direct probes for these rules.
+		if pi.DNS != nil && (healthProtocol(pi.Item) != "udp" || pi.Item.TargetHealth.UDPMode != "stun") {
+			continue
+		}
 		key := healthKey(pi.Item)
 		groups[key] = append(groups[key], rid)
 	}
 	return groups
+}
+
+func healthHost(t TargetSpec) string {
+	if t.IP == "" {
+		return t.Host
+	}
+	return NormalizeAddr(t.IP)
 }
 
 func healthMonitor(it PlanItem) (*forwardhealth.Monitor, error) {
@@ -59,7 +71,7 @@ func healthMonitor(it PlanItem) (*forwardhealth.Monitor, error) {
 	}
 	nodes := make([]*config.ForwardNodeConfig, 0, len(it.Targets))
 	for _, t := range it.Targets {
-		nodes = append(nodes, &config.ForwardNodeConfig{Addr: net.JoinHostPort(NormalizeAddr(t.IP), strconv.Itoa(t.Port))})
+		nodes = append(nodes, &config.ForwardNodeConfig{Addr: net.JoinHostPort(healthHost(t), strconv.Itoa(t.Port))})
 	}
 	handler := healthProtocol(it)
 	return forwardhealth.New(it.TargetHealth, nodes, it.Strategy, handler, (&net.Dialer{}).DialContext)
@@ -102,6 +114,14 @@ func (c *Coordinator) TargetStatus(name string) map[string]forwardhealth.Snapsho
 	defer c.mu.Unlock()
 	for _, pi := range c.state.Items {
 		if pi.State == "active" && pi.Item.ServiceName == name && c.leaseLeftLocked(pi, c.wallNowMs(), c.monoNow()) > 0 {
+			if pi.DNS != nil {
+				if !c.readyDNSLocked(pi) {
+					return nil
+				}
+				if ob := c.dns.live[groupName(pi.Item)]; ob != nil && len(ob.status[healthProtocol(pi.Item)].Targets) > 0 {
+					return ob.status
+				}
+			}
 			if h := c.health[healthKey(pi.Item)]; h != nil {
 				return h.monitor.Status()
 			}

@@ -26,6 +26,9 @@ import java.util.UUID;
 @Slf4j
 public class WebSocketInterceptor extends HttpSessionHandshakeInterceptor {
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.NftDomainRuntime domainRuntime;
+
     @Resource
     NodeService nodeService;
 
@@ -69,6 +72,8 @@ public class WebSocketInterceptor extends HttpSessionHandshakeInterceptor {
             if (response != null && response.getHeaders() != null) {
                 response.getHeaders().set("X-FluxChain-Node-Id", String.valueOf(node.getId()));
                 response.getHeaders().set("X-FluxChain-Session-Id", nftSessionId);
+                if (domainRuntime != null && "1".equals(serverHttpRequest.getServletRequest().getParameter("nftDomainV1")))
+                    response.getHeaders().set("X-FluxChain-Nft-Dns-Refresh", String.valueOf(domainRuntime.seconds()));
             }
             if ("1".equals(serverHttpRequest.getServletRequest().getParameter("encryptedCommands"))) {
                 attributes.put("encryptedCommands", true);
@@ -85,7 +90,7 @@ public class WebSocketInterceptor extends HttpSessionHandshakeInterceptor {
             attributes.put("udpEchoAuth", "1".equals(serverHttpRequest.getServletRequest().getParameter("udpEchoAuth")));
             attributes.put("forwardEgressStun", "1".equals(serverHttpRequest.getServletRequest().getParameter("forwardEgressStun")));
             attributes.put("forwardTargetHealth", "1".equals(serverHttpRequest.getServletRequest().getParameter("forwardTargetHealth")));
-            for (String capability : java.util.List.of("chainSegmentProbeV1", "localAck", "targetProbe", "segment_tcp", "segment_tls", "segment_udp", "segment_quic", "nftPlanV1", "nftPlanV2", "nftLeaseV2", "nftUsageV1", "nftProbeV1", "nftCapV1", "protocolStateV1")) {
+            for (String capability : java.util.List.of("chainSegmentProbeV1", "localAck", "targetProbe", "segment_tcp", "segment_tls", "segment_udp", "segment_quic", "nftPlanV1", "nftPlanV2", "nftDomainV1", "nftLeaseV2", "nftUsageV1", "nftProbeV1", "nftCapV1", "protocolStateV1")) {
                 attributes.put(capability, "1".equals(serverHttpRequest.getServletRequest().getParameter(capability)));
             }
             attributes.put("quicUdpProbe", "1".equals(serverHttpRequest.getServletRequest().getParameter("quicUdpProbe")));

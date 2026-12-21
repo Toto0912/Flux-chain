@@ -52,6 +52,9 @@ public class EngineEligibilityService {
         private String billingBasis;
         private String reconnectRisk;
         private String planDigest;
+        private Integer nftTargetFamily;
+        private boolean requiresDomain;
+        private boolean domainTargets;
 
         // A stale binding is permanent for this revision. An offline node or a
         // missing capability heartbeat is inconclusive and must not trigger cleanup.
@@ -172,38 +175,40 @@ public class EngineEligibilityService {
             return res;
         }
 
-        int family = inferTargetFamily(dto.getRemoteAddr(), res, 0, true);
+        int family;
+        try {
+            var targets = ChainPlanCompiler.forwardTargets(dto.getRemoteAddr(), tunnel, dto.getNftTargetFamily());
+            family = targets.family();
+            res.setNftTargetFamily(family);
+            res.setDomainTargets(targets.hasDomain());
+            res.setRequiresDomain(targets.hasDomain());
+        } catch (IllegalArgumentException invalid) {
+            rejectTargets(res, invalid);
+            return res;
+        }
         var health = dto.getTargetHealth();
         if (res.isEligible() && health != null && Boolean.TRUE.equals(health.getEnabled())
                 && "echo".equals(health.getUdpMode()) && health.getUdpTargets() != null) {
-            // Only the selected targets are forwarded. Custom echo endpoints may
-            // use a separate port or server, but must be a permitted IP literal.
             for (String target : com.admin.common.dto.ForwardTargetHealthConfig.targetList(dto.getRemoteAddr())) {
                 String address = health.getUdpTargets().get(target);
                 if (!hasText(address)) continue;
                 try {
-                    if (ChainPlanCompiler.parseAndValidateTargets(address.trim(), 0).size() != 1)
-                        throw new IllegalArgumentException();
+                    var echo = ChainPlanCompiler.parseTargets(address.trim(), family);
+                    if (echo.items().size() != 1) throw new IllegalArgumentException();
+                    if (echo.hasDomain()) res.setRequiresDomain(true);
                 } catch (IllegalArgumentException invalid) {
-                    res.reject("INVALID_PLAN", "UDP 回显地址须为允许的单个 IP 和端口");
+                    if (invalid.getMessage() != null && invalid.getMessage().startsWith("FAMILY_MISMATCH"))
+                        res.reject("FAMILY_MISMATCH", "UDP 回显地址须与目标 IPv" + family + " 地址族一致");
+                    else res.reject("INVALID_PLAN", "UDP 回显地址须为允许的单个 IP 或域名及端口");
                     return res;
                 }
-            }
-        }
-        if (res.isEligible()) {
-            try {
-                ChainPlanCompiler.normalizeAndValidateListenIp(tunnel.getTcpListenAddr(), family, "tcpListenAddr");
-                ChainPlanCompiler.normalizeAndValidateListenIp(tunnel.getUdpListenAddr(), family, "udpListenAddr");
-            } catch (IllegalArgumentException e) {
-                String msg = e.getMessage();
-                String code = msg != null && msg.startsWith("FAMILY_MISMATCH") ? "FAMILY_MISMATCH" : "INVALID_PLAN";
-                res.reject(code, msg);
             }
         }
         Node inNode = nodeMapper != null && tunnel.getInNodeId() != null ? nodeMapper.selectById(tunnel.getInNodeId()) : null;
         Map<Long,Set<Integer>> occupied = usedPorts(excludeForwardId, null);
         checkRequestedPort(inNode, dto.getInPort(), occupied, res);
         NodeCheckDetail detail = checkNodeForNft(inNode, "forward", family, dto.getStrategy(), 1, 0, occupied);
+        requireDomain(res, detail, inNode);
         if (roleId!=0) {
             detail.setListenIp(null);
             detail.setNodeId(null);
@@ -299,7 +304,19 @@ public class EngineEligibilityService {
         Node entryNode = nodes.get(dto.getInNodeId());
         int entryFamily = entryNode == null ? 0 : ChainPlanCompiler.literalFamily(entryNode.getServerIp());
         if (entryNode != null && entryFamily == 0) res.reject("INVALID_PLAN", "入口节点缺少有效的转发 IP");
-        int family = inferTargetFamily(remote, res, entryFamily, false);
+        int family = entryFamily == 0 ? 4 : entryFamily;
+        if (hasText(remote)) {
+            try {
+                var targets = ChainPlanCompiler.parseTargets(remote, entryFamily);
+                family = targets.family();
+                res.setNftTargetFamily(family);
+                res.setDomainTargets(targets.hasDomain());
+                res.setRequiresDomain(targets.hasDomain());
+            } catch (IllegalArgumentException invalid) {
+                rejectTargets(res, invalid);
+                return res;
+            }
+        }
         Map<Long,Set<Integer>> occupied = usedPorts(null, excludeChainId);
         checkRequestedPort(entryNode, dto.getInPort(), occupied, res);
         int totalPorts = 1;
@@ -334,6 +351,7 @@ public class EngineEligibilityService {
                     res.reject("FAMILY_MISMATCH", DisplayNames.node(n) + "需要同地址族的转发 IP");
                 }
                 NodeCheckDetail nd = checkNodeForNft(n, role, family, dto.getStrategy(), bizPorts, prbPorts, occupied);
+                if ("exit".equals(role)) requireDomain(res, nd, n);
                 if (tcpProbe) requireNftProbe(nd, n);
                 res.getAffectedNodes().add(nd);
                 if (!nd.isReady()) {
@@ -455,16 +473,28 @@ public class EngineEligibilityService {
         return "该用户授权下存在 " + nftCount + " 条 nftables 转发规则，绑定限速前请先将对应规则迁回 GOST";
     }
 
-    public String checkTunnelMutationConflicts(Tunnel existing, String newInterfaceName) {
-        if (existing == null || !hasText(newInterfaceName) || forwardMapper == null) {
-            return null;
-        }
-        Integer nftCount = forwardMapper.selectCount(new QueryWrapper<Forward>()
+    public String checkTunnelMutationConflicts(Tunnel existing, String iface, String tcp, String udp) {
+        if (existing == null || forwardMapper == null) return null;
+        boolean changed = !Objects.equals(existing.getTcpListenAddr(), tcp)
+                || !Objects.equals(existing.getUdpListenAddr(), udp);
+        if (!changed && !hasText(iface)) return null;
+        var forwards = forwardMapper.selectList(new QueryWrapper<Forward>()
+                .select("name", "remote_addr", "nft_target_family")
                 .eq("tunnel_id", existing.getId())
-                .in("status", 1, 0, -1, -2, -3)
                 .and(w -> w.eq("forward_engine", "nftables").or().eq("effective_engine", "nftables")));
-        if (nftCount != null && nftCount > 0) {
-            return "该隧道下存在 " + nftCount + " 条 nftables 转发规则，设置出站网卡前请先将对应规则迁回 GOST";
+        if (!forwards.isEmpty() && hasText(iface))
+            return "该隧道下存在 " + forwards.size() + " 条 nftables 转发规则，设置出站网卡前请先将对应规则迁回 GOST";
+        if (changed) for (Forward f : forwards) {
+            String rule = "隧道「" + existing.getName() + "」的" + DisplayNames.rule(f.getName());
+            try {
+                var targets = ChainPlanCompiler.parseTargets(f.getRemoteAddr(), 0, f.getNftTargetFamily());
+                if (targets.hasDomain() && f.getNftTargetFamily() == null)
+                    return "FAMILY_MISMATCH: " + rule + "缺少目标地址族，请先修复规则";
+                ChainPlanCompiler.normalizeAndValidateListenIp(tcp, targets.family(), "TCP 监听");
+                ChainPlanCompiler.normalizeAndValidateListenIp(udp, targets.family(), "UDP 监听");
+            } catch (IllegalArgumentException e) {
+                return "FAMILY_MISMATCH: " + rule + " 与拟设监听不兼容，" + e.getMessage();
+            }
         }
         return null;
     }
@@ -646,16 +676,17 @@ public class EngineEligibilityService {
         return d;
     }
 
-    private int inferTargetFamily(String remote, PreflightResult result, int family, boolean required) {
-        if (!required && !hasText(remote)) return family == 0 ? 4 : family;
-        try {
-            return ChainPlanCompiler.parseTargets(remote, family).family();
-        } catch (IllegalArgumentException e) {
-            String message = e.getMessage();
-            String code = message != null && message.startsWith("FAMILY_MISMATCH") ? "FAMILY_MISMATCH"
-                    : message != null && message.startsWith("POLICY_CONFLICT") ? "POLICY_CONFLICT" : "INVALID_PLAN";
-            result.reject(code, message);
-            return 4;
+    private static void rejectTargets(PreflightResult res, IllegalArgumentException invalid) {
+        String msg = invalid.getMessage();
+        res.reject(msg != null && msg.startsWith("FAMILY_MISMATCH") ? "FAMILY_MISMATCH"
+                : msg != null && msg.startsWith("POLICY_CONFLICT") ? "POLICY_CONFLICT" : "INVALID_PLAN", msg);
+    }
+
+    private static void requireDomain(PreflightResult res, NodeCheckDetail detail, Node node) {
+        if (res.isRequiresDomain() && node != null && !WebSocketServer.supportsNftDomainV1(node.getId())) {
+            detail.setReady(false);
+            detail.setErrorCode("NODE_NOT_READY");
+            detail.setReason(DisplayNames.node(node) + "尚未支持 nftables 域名转发，请升级节点并确认连接");
         }
     }
 

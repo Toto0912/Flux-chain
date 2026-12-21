@@ -607,10 +607,20 @@ public class GostUtil {
     }
 
     public static GostDto deployUdpProbeStage(Long nodeId, String name, int port, String nextHop, List<String> echoTargets, String key, String echoKey, boolean update) {
+        return deployUdpProbeStage(nodeId, name, port, nextHop, echoTargets, key, echoKey, update, List.of());
+    }
+
+    public static GostDto deployUdpProbeStage(Long nodeId, String name, int port, String nextHop, List<String> echoTargets,
+                                             String key, String echoKey, boolean update, List<JSONObject> domainTargets) {
         JSONObject metadata = new JSONObject();
         metadata.put("fluxchainStunKey", key);
         if (nextHop != null) metadata.put("nextHop", nextHop);
         if (echoTargets != null && !echoTargets.isEmpty()) {
+            if (!domainTargets.isEmpty()) {
+                if (domainTargets.size() != echoTargets.size()) throw new IllegalArgumentException("回显目标与业务目标不匹配");
+                metadata.put("echoFamily", domainTargets.get(0).getString("family"));
+                metadata.put("nftDomainTargets", com.alibaba.fastjson2.JSON.toJSONString(domainTargets));
+            }
             metadata.put("echoTarget", echoTargets.get(0));
             if (echoTargets.size() > 1) {
                 JSONArray array = new JSONArray();

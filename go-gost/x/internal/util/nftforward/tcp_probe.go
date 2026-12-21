@@ -43,6 +43,7 @@ type TcpProbeScope struct {
 
 // TcpProbeGrant registers an approved next-hop or exit target for a suffix probe listener.
 type TcpProbeGrant struct {
+	validTarget func() bool
 	session     string
 	Scope       TcpProbeScope `json:"scope"`
 	Ticket      string        `json:"ticket"`
@@ -66,9 +67,12 @@ type tcpProbeWireRequest struct {
 	Hops       []EndpointAddr `json:"hops,omitempty"`
 }
 
+var ErrProbeTargetChanged = errors.New("exit probe address changed")
+
 type tcpProbeWireResponse struct {
 	OK        bool   `json:"ok"`
 	Phase     string `json:"phase"`
+	Code      string `json:"code,omitempty"`
 	LatencyMs int64  `json:"latencyMs,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 	Mac       string `json:"mac,omitempty"`
@@ -333,6 +337,9 @@ func (s *ScopedTcpProbeServer) dialAndExchange(ctx context.Context, addr string,
 		return 0, "LOCAL_ACK", err
 	}
 	if !resp.OK {
+		if resp.Code == "DNS_CHANGED" {
+			return 0, "TARGET", ErrProbeTargetChanged
+		}
 		phase := resp.Phase
 		if phase == "" {
 			phase = "TARGET"
@@ -480,15 +487,35 @@ func (s *ScopedTcpProbeServer) handleConn(port int, conn net.Conn) {
 			writeProbeResp(conn, tcpProbeWireResponse{OK: false, Phase: "TARGET", Reason: "exit probe target not granted"})
 			return
 		}
+		changed := func() bool {
+			if grant.validTarget == nil || grant.validTarget() {
+				return false
+			}
+			// Older entries classify "not granted" as inconclusive too.
+			writeProbeResp(conn, tcpProbeWireResponse{Phase: "TARGET", Code: "DNS_CHANGED", Reason: "exit probe target not granted: address changed"})
+			return true
+		}
+		if changed() {
+			return
+		}
 		targetAddr := net.JoinHostPort(grant.TargetHost, strconv.Itoa(grant.TargetPort))
 		d := net.Dialer{Timeout: time.Duration(timeout) * time.Millisecond}
 		tStart := time.Now()
 		tc, err := d.Dial("tcp", targetAddr)
-		if err != nil {
-			writeProbeResp(conn, tcpProbeWireResponse{OK: false, Phase: "TARGET", Reason: err.Error()})
+		if err == nil {
+			_ = tc.Close()
+		}
+		if changed() {
 			return
 		}
-		_ = tc.Close()
+		if err != nil {
+			reason := "target unavailable"
+			if grant.validTarget == nil {
+				reason = err.Error()
+			}
+			writeProbeResp(conn, tcpProbeWireResponse{OK: false, Phase: "TARGET", Reason: reason})
+			return
+		}
 		writeProbeResp(conn, tcpProbeWireResponse{
 			OK:        true,
 			Phase:     "TARGET",

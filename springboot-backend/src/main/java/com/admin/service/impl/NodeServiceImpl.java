@@ -238,6 +238,8 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         if (addressChanged)
             tunnelService.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Tunnel>()
                     .eq("out_node_id",node.getId()).set("out_ip",updateNode.getServerIp()));
+        if (domainRuntime != null && (addressChanged || !Objects.equals(node.getIp(),updateNode.getIp())))
+            domainRuntime.ingressChanged(id);
         if (Boolean.FALSE.equals(nodeUpdateDto.getNftEnabled())
                 && (Boolean.TRUE.equals(node.getNftEnabled()) || "DRAINING".equals(node.getNftAdminState()))
                 && engineDeploymentService != null) {
@@ -553,7 +555,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         StringBuilder command = new StringBuilder();
         
         // 固定发布版本，自动获取 FluxChain 修改版节点；参数始终经过 shell 转义。
-        command.append("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.6/install.sh -o install.sh && bash ./install.sh");
+        command.append("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.7/install.sh -o install.sh && bash ./install.sh");
         
         // 处理服务器地址，如果是IPv6需要添加方括号
         String processedServerAddr = processServerAddress(viteConfig.getValue());
@@ -664,5 +666,9 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
             throw new com.admin.common.exception.ForwardValidationException(ERROR_PORT_ORDER_INVALID);
         }
     }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.NftDomainRuntime domainRuntime;
+
 
 }

@@ -1,10 +1,11 @@
 """Run on a blank, isolated MySQL 5.7 database only."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 
-container, legacy = sys.argv[1:]
+container, legacy, *recent = sys.argv[1:]
 name = "flux_upgrade"
 if container != os.environ.get("FLUX_TEST_DB_CONTAINER", "flux-ci-db"):
     raise SystemExit("expected the test database container")
@@ -43,6 +44,11 @@ for _ in range(2):
     assert sql("SELECT effective_engine FROM forward WHERE id=101") == "gost"
     assert sql("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() "
                "AND index_name IN ('idx_port_reservation_id','idx_engine_lease','idx_port_resource_ref')") == "6"
+    assert sql("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() "
+               "AND table_name='forward' AND column_name='nft_target_family' AND data_type='tinyint' "
+               "AND is_nullable='YES' AND column_default IS NULL") == "1"
+    assert sql("SELECT COUNT(*) FROM forward WHERE nft_target_family IS NOT NULL") == "0"
+
 def fields(schema):
     tables = "(table_name REGEXP '^engine_' OR table_name='node_port_reservation')"
     columns = sql("SELECT table_name,column_name,column_type,is_nullable,column_default,extra "
@@ -57,3 +63,58 @@ def fields(schema):
 old, fresh = fields(name), fields(os.environ.get("DB_NAME","flux_r3"))
 assert old == fresh and "user\tnft_" not in fresh and "speed_limit\tnft_" not in fresh
 print("v1.2.2 upgrade, repeated migration, schema and live reservations passed")
+
+if recent:
+    recent_db = "flux_upgrade_126"
+    sql("CREATE DATABASE flux_upgrade_126", None)
+    sql(Path(recent[0]).read_text(encoding="utf-8"), recent_db)
+    sql("""INSERT INTO forward(id,user_id,user_name,name,tunnel_id,in_port,remote_addr,created_time,updated_time,status)
+        VALUES(12601,1,'demo','old',11,41001,'game.test:443',1,1,1)""", recent_db)
+    sql("""
+        INSERT INTO user_tunnel(id,user_id,tunnel_id,num,flow,flow_reset_time,exp_time,status)
+        VALUES(12602,2,11,5,100,1,2000000000000,1);
+        INSERT INTO forward(id,user_id,user_name,name,tunnel_id,in_port,remote_addr,created_time,updated_time,status,
+                           forward_engine,effective_engine,desired_rev,confirmed_rev,policy_epoch)
+        VALUES(12603,2,'demo','ip',11,41003,'192.0.2.9:443',1,1,1,'nftables','nftables',8,8,10);
+        INSERT INTO forward_chain(id,user_id,name,in_node_id,in_port,target_host,target_port,remote_addr,hops_json,paths_json,
+                                  endpoint_ports_json,created_time,updated_time,chain_engine,effective_engine,protocol)
+        VALUES(12604,2,'ipchain',100,41004,'192.0.2.8',443,'192.0.2.8:443,192.0.2.9:443',
+               '[{"nodeIds":[200]}]','[]','{}',1,1,'nftables','nftables','udp');
+        INSERT INTO vite_config(name,value,time) VALUES('nft_dns_refresh_interval','75',1);
+        """, recent_db)
+    def preserved():
+        return [sql("SELECT * FROM " + table + " WHERE id=" + ident, recent_db)
+                for table,ident in (("forward_chain","12604"),("user_tunnel","12602"))] + [
+            sql("SELECT user_id,tunnel_id,in_port,remote_addr,status,forward_engine,effective_engine,"
+                "desired_rev,confirmed_rev,policy_epoch FROM forward WHERE id=12603", recent_db),
+            sql("SELECT value FROM vite_config WHERE name='nft_dns_refresh_interval'", recent_db)]
+    before = preserved()
+    assert all(before)
+    for _ in range(2):
+        sql(upgrade, recent_db)
+        assert fields(recent_db) == fresh
+        after = preserved()
+        assert after == before, (before, after)
+        assert sql("SELECT COUNT(*) FROM forward WHERE nft_target_family IS NOT NULL", recent_db) == "0"
+        assert sql("SELECT remote_addr,forward_engine,in_port FROM forward WHERE id=12601 AND nft_target_family IS NULL",
+                   recent_db) == "game.test:443\tgost\t41001"
+        for table in ("engine_operation", "node_port_reservation", "engine_usage_binding"):
+            assert sql("SELECT COUNT(*) FROM " + table, recent_db) == "0"
+    print("v1.2.6 upgrade retains GOST, nftables IP rules, grants and refresh interval on repeat")
+
+    # Run the actual installer check with this container's mysql client and disposable schema.
+    installer = Path("panel_install.sh").read_text(encoding="utf-8")
+    check = re.search(r"(?ms)^verify_forward_schema\(\) \{.*?^\}", installer).group(0)
+    def installer_accepts():
+        script = """
+        export MYSQL_DATABASE=flux_upgrade_126 MYSQL_USER=root MYSQL_PASSWORD="$MYSQL_ROOT_PASSWORD"
+        docker() { [[ "$1 $2" == "exec gost-mysql" ]] || return 1; shift 2; "$@"; }
+        """ + check + "\nif verify_forward_schema; then echo ok; else echo invalid; fi\n"
+        return subprocess.check_output(["docker","exec","-i",container,"bash","-eu"],
+                                       input=script.encode()).strip() == b"ok"
+    assert installer_accepts()
+    for definition in ("INT NULL", "TINYINT NOT NULL DEFAULT 4", "TINYINT NULL DEFAULT 6"):
+        sql("UPDATE forward SET nft_target_family=4; ALTER TABLE forward MODIFY nft_target_family " + definition, recent_db)
+        sql(upgrade, recent_db)
+        assert not installer_accepts(), definition
+    print("installer rejects wrong type, nullability and non-null default before service replacement")

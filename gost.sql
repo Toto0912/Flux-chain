@@ -47,6 +47,7 @@ CREATE TABLE `forward` (
   `updated_time` bigint(20) NOT NULL,
   `status` int(10) NOT NULL,
   `inx` int(10) NOT NULL DEFAULT '0',
+  `nft_target_family` tinyint NULL DEFAULT NULL,
   `forward_engine` varchar(16) NOT NULL DEFAULT 'gost',
   `effective_engine` varchar(16) NOT NULL DEFAULT 'gost',
   `desired_rev` bigint(20) NOT NULL DEFAULT '0',

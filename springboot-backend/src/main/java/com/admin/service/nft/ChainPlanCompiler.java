@@ -302,6 +302,10 @@ public class ChainPlanCompiler {
                         item.put("targets", width > 1 ? List.of(targets.get(t)) : targets);
                         item.put("strategy", width > 1 ? "fifo" : strategy);
                         if (health != null && width == 1) item.put("targetHealth", health);
+                        if (targets.stream().anyMatch(tgt -> "".equals(tgt.get("ip")))) {
+                            item.put("domainBase",ep.getString("name"));
+                            if (ep.getIntValue("domainEchoPort")>0) item.put("domainEchoPort",ep.getIntValue("domainEchoPort"));
+                        }
                     } else {
                         item.put("next", Map.of("ip", nextHost, "port", port(next, t)));
                     }
@@ -430,7 +434,9 @@ public class ChainPlanCompiler {
      * Compiles an ordinary type=1 port forward into per-protocol (TCP + UDP) nftables plan items
      * sharing the same listen port and revision.
      */
-    record Targets(int family, List<Map<String, Object>> items) {}
+    public record Targets(int family, List<Map<String, Object>> items, boolean hasDomain) {
+        public Integer storedFamily() { return hasDomain ? family : null; }
+    }
     record ForwardInputs(Targets targets, String tcpListenIp, String udpListenIp, Object health) {}
 
     static boolean supportsStrategy(String strategy) {
@@ -440,7 +446,7 @@ public class ChainPlanCompiler {
     ForwardInputs prepareForward(Forward forward, Tunnel tunnel) {
         if (forward == null || tunnel == null) throw new IllegalArgumentException("INVALID_PLAN: 转发或隧道不能为空");
         if (!supportsStrategy(forward.getStrategy())) throw new IllegalArgumentException("INVALID_PLAN: 不支持该负载策略");
-        Targets targets = parseTargets(forward.getRemoteAddr(), 0);
+        Targets targets = forwardTargets(forward.getRemoteAddr(), tunnel, forward.getNftTargetFamily());
         String tcp = normalizeAndValidateListenIp(tunnel.getTcpListenAddr(), targets.family(), "tcpListenAddr");
         String udp = normalizeAndValidateListenIp(tunnel.getUdpListenAddr(), targets.family(), "udpListenAddr");
         String config = forward.getTargetHealthConfig();
@@ -466,6 +472,8 @@ public class ChainPlanCompiler {
             item.put("listen", Map.of("ip", listenIp, "port", forward.getInPort()));
             item.put("targets", inputs.targets().items());
             if (inputs.health() != null) item.put("targetHealth", inputs.health());
+            if (inputs.targets().hasDomain() && "udp_echo".equals(forward.getProbeMode()))
+                item.put("domainEchoPort",Objects.requireNonNullElse(forward.getUdpEchoPort(),19302));
             item.put("strategy", forward.getStrategy() == null ? "fifo" : forward.getStrategy());
             item.put("billing", "account");
             item.put("bindingId", bindingId);
@@ -552,43 +560,88 @@ public class ChainPlanCompiler {
         return parseTargets(remoteAddr, family).items();
     }
 
-    static Targets parseTargets(String remoteAddr, int family) {
-        List<Map<String, Object>> targets = new ArrayList<>();
-        if (remoteAddr == null || remoteAddr.trim().isEmpty()) {
-            throw new IllegalArgumentException("INVALID_PLAN: 目标地址不能为空");
+    public static List<Integer> allowedFamilies(Tunnel tunnel) {
+        List<Integer> allowed = new ArrayList<>(2);
+        for (int family : List.of(4, 6)) {
+            try {
+                normalizeAndValidateListenIp(tunnel.getTcpListenAddr(), family, "tcpListenAddr");
+                normalizeAndValidateListenIp(tunnel.getUdpListenAddr(), family, "udpListenAddr");
+                allowed.add(family);
+            } catch (IllegalArgumentException incompatible) {
+                // A listener can pin just one family, or conflict with its pair.
+            }
         }
-        int idx = 1;
-        int seenLiteralFamily = 0;
-        for (String line : remoteAddr.split("[,\\r\\n]+")) {
-            String trimmed = line.trim();
-            if (trimmed.isEmpty()) continue;
-            HostPort hp = parseHostPort(trimmed);
-            if (isForbiddenHostLiteral(hp.host)) {
-                throw new IllegalArgumentException("POLICY_CONFLICT: 目标地址「" + hp.host + "」属于受限或保留地址");
+        return allowed;
+    }
+
+    public static Targets forwardTargets(String remote, Tunnel tunnel, Integer requested) {
+        List<Integer> allowed = allowedFamilies(tunnel);
+        Targets parsed = parseTargets(remote, allowed.size() == 1 ? allowed.get(0) : 0, requested);
+        if (allowed.isEmpty())
+            throw new IllegalArgumentException("FAMILY_MISMATCH: TCP 与 UDP 监听地址不兼容");
+        return parsed;
+    }
+
+    public static Targets parseTargets(String remote, int forced) {
+        return parseTargets(remote, forced, null);
+    }
+
+    static Targets parseTargets(String remote, int forced, Integer requested) {
+        if (requested != null && requested != 4 && requested != 6)
+            throw new IllegalArgumentException("INVALID_PLAN: 目标地址族仅支持 4 或 6");
+        if (remote == null || remote.isBlank() || remote.length() > 65535)
+            throw new IllegalArgumentException("INVALID_PLAN: 目标地址为空或过长");
+        List<Map<String,Object>> targets = new ArrayList<>();
+        Set<String> keys = new HashSet<>();
+        boolean hasDomain = false, duplicate = false;
+        int family = forced;
+        for (String line : remote.split("[,\\r\\n]+")) {
+            if (line.isBlank()) continue;
+            if (targets.size() >= 256) throw new IllegalArgumentException("INVALID_PLAN: 目标过多");
+            HostPort hp;
+            try {
+                hp = parseHostPort(com.admin.common.utils.ForwardDestination.normalize(line.trim()));
+            } catch (com.admin.common.exception.ForwardValidationException invalid) {
+                throw new IllegalArgumentException("INVALID_PLAN: " + invalid.getMessage());
             }
-            int f = literalFamily(hp.host);
-            if (f==0) throw new IllegalArgumentException("INVALID_PLAN: nftables 目标必须使用有效的 IP 地址");
-            String normalizedHost = hp.host;
-            if (f != 0) {
-                if (seenLiteralFamily != 0 && seenLiteralFamily != f) {
-                    throw new IllegalArgumentException("FAMILY_MISMATCH: 目标列表中混用了 IPv4 与 IPv6 地址");
-                }
-                seenLiteralFamily = f;
-                if (family != 0 && f != family) {
-                    throw new IllegalArgumentException("FAMILY_MISMATCH: 目标「" + hp.host + "」与 IPv" + family + " 族不匹配");
-                }
-                normalizedHost = unmapIpLiteral(hp.host);
+            String host = hp.host;
+            int literal = literalFamily(host);
+            String ip = "";
+            if (literal == 0) {
+                host = canonicalHost(host);
+                if (host.chars().noneMatch(c -> c >= 'a' && c <= 'z'))
+                    throw new IllegalArgumentException("INVALID_PLAN: nftables 目标域名须至少包含一个英文字母");
+                if (host.equals("localhost") || host.endsWith(".localhost"))
+                    throw new IllegalArgumentException("POLICY_CONFLICT: 目标地址属于受限或保留地址");
+                hasDomain = true;
+            } else {
+                if (isForbiddenHostLiteral(host))
+                    throw new IllegalArgumentException("POLICY_CONFLICT: 目标地址「" + host + "」属于受限或保留地址");
+                if (family != 0 && family != literal)
+                    throw new IllegalArgumentException("FAMILY_MISMATCH: 目标与 IPv" + family + " 地址族不兼容");
+                family = literal;
+                ip = unmapIpLiteral(host);
             }
-            Map<String, Object> t = new LinkedHashMap<>();
-            t.put("targetId", "T" + idx++);
-            t.put("host", hp.host);
-            t.put("ip", normalizedHost);
-            t.put("port", hp.port);
-            t.put("priority", idx - 1);
-            targets.add(t);
+            duplicate |= !keys.add((ip.isEmpty() ? host : ip) + ":" + hp.port);
+            Map<String,Object> target = new LinkedHashMap<>();
+            target.put("targetId", "T" + (targets.size() + 1));
+            target.put("host", host);
+            target.put("ip", ip);
+            target.put("port", hp.port);
+            target.put("priority", targets.size() + 1);
+            targets.add(target);
         }
         if (targets.isEmpty()) throw new IllegalArgumentException("INVALID_PLAN: 目标地址不能为空");
-        return new Targets(family != 0 ? family : seenLiteralFamily != 0 ? seenLiteralFamily : 4, targets);
+        if (hasDomain && duplicate) throw new IllegalArgumentException("INVALID_PLAN: 请合并重复的目标地址和端口");
+        if (requested != null && family != 0 && requested != family)
+            throw new IllegalArgumentException("FAMILY_MISMATCH: 指定的目标地址族与监听或目标 IP 不兼容");
+        return new Targets(family != 0 ? family : requested == null ? 4 : requested, targets, hasDomain);
+    }
+
+    public static String canonicalHost(String host) {
+        if (literalFamily(host) != 0) return unmapIpLiteral(host);
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        return h.endsWith(".") ? h.substring(0, h.length() - 1) : h;
     }
 
     public static final class HostPort {

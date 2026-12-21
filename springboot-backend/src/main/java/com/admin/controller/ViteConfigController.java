@@ -62,7 +62,8 @@ public class ViteConfigController extends BaseController {
     @RequireRole
     @PostMapping("/update-single")
     public R updateConfig(@RequestBody Map<String, Object> params) {
-        String name = params.get("name").toString();
+        if (!(params.get("name") instanceof String name) || params.get("value") == null)
+            return R.err("缺少配置名或配置值");
         String value = params.get("value").toString();
         return viteConfigService.updateConfig(name, value);
     }

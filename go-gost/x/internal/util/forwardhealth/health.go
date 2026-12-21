@@ -238,6 +238,19 @@ func (m *Monitor) Select(ctx context.Context, network string, nodes []*chain.Nod
 	return probe.selectBy.Apply(ctx, eligible...), true
 }
 
+// ProbeOnce uses the same worker limits and wire protocol as a recurring monitor.
+// A caller must create a separate monitor for a prospective destination.
+func (m *Monitor) ProbeOnce(ctx context.Context) map[string]Snapshot {
+	select {
+	case <-ctx.Done():
+		return nil
+	case roundSlots <- struct{}{}:
+	}
+	defer func() { <-roundSlots }()
+	m.runRound(ctx)
+	return m.Status()
+}
+
 func (m *Monitor) Run(ctx context.Context) {
 	if m == nil {
 		return

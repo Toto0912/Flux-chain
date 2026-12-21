@@ -130,33 +130,40 @@ type OwnerRef struct {
 
 // PlanItem describes one node-local managed nftables forwarding unit.
 type PlanItem struct {
-	ResourceID   string          `json:"resourceId"`
-	OwnerKind    string          `json:"ownerKind"`
-	OwnerID      int64           `json:"ownerId"`
-	Role         string          `json:"role"` // "entry" | "relay" | "exit" | "forward"
-	Engine       string          `json:"engine"`
-	Family       int             `json:"family"`    // 4 or 6
-	Transport    string          `json:"transport"` // "tcp" | "udp"
-	Listen       EndpointAddr    `json:"listen"`
-	AllowedPeers []string        `json:"allowedPeers,omitempty"`
-	Next         *EndpointAddr   `json:"next,omitempty"`
-	Targets      []TargetSpec    `json:"targets,omitempty"`
-	TargetHealth *healthSettings `json:"targetHealth,omitempty"`
-	Strategy     string          `json:"strategy,omitempty"` // "fifo" | "round" | "rand" | "latency"
-	SNAT         string          `json:"snat,omitempty"`
-	Billing      string          `json:"billing,omitempty"` // "account" | "chain" | "diagnostic"
-	BindingID    string          `json:"bindingId,omitempty"`
-	MeterEpoch   int64           `json:"meterEpoch,omitempty"`
-	Generation   int64           `json:"generation,omitempty"`
-	LeaseSeconds int             `json:"leaseSeconds,omitempty"`
-	Paused       bool            `json:"paused,omitempty"`
-	Draining     bool            `json:"draining,omitempty"`
-	ProbePort    int             `json:"probePort,omitempty"`
-	ServiceName  string          `json:"serviceName,omitempty"`
+	DomainBase     string          `json:"domainBase,omitempty"`
+	DomainEchoPort int             `json:"domainEchoPort,omitempty"`
+	ResourceID     string          `json:"resourceId"`
+	OwnerKind      string          `json:"ownerKind"`
+	OwnerID        int64           `json:"ownerId"`
+	Role           string          `json:"role"` // "entry" | "relay" | "exit" | "forward"
+	Engine         string          `json:"engine"`
+	Family         int             `json:"family"`    // 4 or 6
+	Transport      string          `json:"transport"` // "tcp" | "udp"
+	Listen         EndpointAddr    `json:"listen"`
+	AllowedPeers   []string        `json:"allowedPeers,omitempty"`
+	Next           *EndpointAddr   `json:"next,omitempty"`
+	Targets        []TargetSpec    `json:"targets,omitempty"`
+	TargetHealth   *healthSettings `json:"targetHealth,omitempty"`
+	Strategy       string          `json:"strategy,omitempty"` // "fifo" | "round" | "rand" | "latency"
+	SNAT           string          `json:"snat,omitempty"`
+	Billing        string          `json:"billing,omitempty"` // "account" | "chain" | "diagnostic"
+	BindingID      string          `json:"bindingId,omitempty"`
+	MeterEpoch     int64           `json:"meterEpoch,omitempty"`
+	Generation     int64           `json:"generation,omitempty"`
+	LeaseSeconds   int             `json:"leaseSeconds,omitempty"`
+	Paused         bool            `json:"paused,omitempty"`
+	Draining       bool            `json:"draining,omitempty"`
+	ProbePort      int             `json:"probePort,omitempty"`
+	ServiceName    string          `json:"serviceName,omitempty"`
 }
 
 // PlanRequest is sent from the panel for PreparePlan, ActivatePlan, AbortPlan, RetirePlan, FenceService, InspectPlan, RenewLease.
 type PlanRequest struct {
+	RecoveryGeneration int64  `json:"recoveryGeneration,omitempty"`
+	ResolutionRef      string `json:"resolutionRef,omitempty"`
+	AttemptID          string `json:"attemptId,omitempty"`
+	resolved           map[string]*DNSData
+
 	LeaseEpochs         map[string]int64 `json:"leaseEpochs,omitempty"`
 	ExpireOnly          bool             `json:"expireOnly,omitempty"`
 	DrainOnly           map[string]bool  `json:"drainOnly,omitempty"`
@@ -193,23 +200,23 @@ type PlanRequest struct {
 
 // ResourceStatus captures per-resource verification state read back from the kernel.
 type ResourceStatus struct {
-	LeaseUntil     int64  `json:"leaseUntil,omitempty"`
-	ResourceID     string `json:"resourceId"`
-	Token          uint16 `json:"token,omitempty"`
-	Present        bool   `json:"present"`
-	Verified       bool   `json:"verified,omitempty"`
-	State          string `json:"state,omitempty"`
-	PendingIntent  bool   `json:"pendingIntent,omitempty"`
-	PendingCommand string `json:"pendingCommand,omitempty"`
-	PendingDigest  string `json:"pendingDigest,omitempty"`
-	ActiveFlows    int64  `json:"activeFlows"`
-	RawD           string `json:"rawD,omitempty"`
-	RawU           string `json:"rawU,omitempty"`
-	LeaseRemaining int64  `json:"leaseRemaining,omitempty"`
-	Generation     int64  `json:"generation,omitempty"`
-	PolicyEpoch    int64  `json:"policyEpoch,omitempty"`
-	Fenced         bool   `json:"fenced"`
-	Draining       bool   `json:"draining"`
+	LeaseUntil         int64  `json:"leaseUntil,omitempty"`
+	ResourceID         string `json:"resourceId"`
+	Token              uint16 `json:"token,omitempty"`
+	Present            bool   `json:"present"`
+	Verified           bool   `json:"verified,omitempty"`
+	State              string `json:"state,omitempty"`
+	PendingIntent      bool   `json:"pendingIntent,omitempty"`
+	PendingCommand     string `json:"pendingCommand,omitempty"`
+	PendingDigest      string `json:"pendingDigest,omitempty"`
+	ActiveFlows        int64  `json:"activeFlows"`
+	RawD               string `json:"rawD,omitempty"`
+	RawU               string `json:"rawU,omitempty"`
+	LeaseRemaining     int64  `json:"leaseRemaining,omitempty"`
+	Generation         int64  `json:"generation,omitempty"`
+	PolicyEpoch        int64  `json:"policyEpoch,omitempty"`
+	Fenced             bool   `json:"fenced"`
+	Draining           bool   `json:"draining"`
 	ObservedTarget     string `json:"observedTarget,omitempty"`
 	Reason             string `json:"reason,omitempty"`
 	PauseReason        string `json:"pauseReason,omitempty"`
@@ -414,6 +421,9 @@ func ComputePlanDigest(items []PlanItem) string {
 			for j, t := range it.Targets {
 				t.IP = NormalizeAddr(t.IP)
 				t.Host = strings.ToLower(strings.TrimSpace(t.Host))
+				if host := domainName(t.Host); host != "" {
+					t.Host, t.IP = host, ""
+				}
 				t.Healthy = nil // live health state must not mutate static config digest
 				targets[j] = t
 			}
@@ -564,8 +574,11 @@ func ValidatePlanItem(it PlanItem) (string, error) {
 		if len(it.TargetHealth.UDPTargets) != len(it.Targets) {
 			return ErrCodeInvalidPlan, fmt.Errorf("target count mismatch")
 		}
-		for _, endpoint := range it.TargetHealth.UDPTargets {
+		for i, endpoint := range it.TargetHealth.UDPTargets {
 			if endpoint != "" {
+				if host, _ := echoAddress(it, i); domainName(host) != "" && (it.Role == "exit" || it.Role == "forward") {
+					continue
+				}
 				if err := ValidateProbeDestination(endpoint); err != nil {
 					return ErrCodePolicyConflict, err
 				}
@@ -638,7 +651,16 @@ func ValidatePlanItem(it PlanItem) (string, error) {
 			return ErrCodeInvalidPlan, fmt.Errorf("%s: invalid target port %d", ErrCodeInvalidPlan, t.Port)
 		}
 		if NormalizeAddr(t.IP) == "" {
+			if domainName(t.Host) != "" && it.Next == nil && (it.Role == "forward" || it.Role == "exit") {
+				continue
+			}
 			return ErrCodeInvalidPlan, fmt.Errorf("%s: empty target ip for %s", ErrCodeInvalidPlan, it.ResourceID)
+		}
+		if domainName(t.Host) != "" {
+			ip, e := netip.ParseAddr(t.IP)
+			if e != nil || ip.Zone() != "" || ip.Unmap().Is4() && (ip.Unmap().As4()[0] == 0 || ip.Unmap().As4()[0] == 255) {
+				return ErrCodePolicyConflict, fmt.Errorf("forbidden domain address")
+			}
 		}
 		if code, err := checkAddr(t.IP, "target ip", false, true, false); err != nil {
 			return code, err

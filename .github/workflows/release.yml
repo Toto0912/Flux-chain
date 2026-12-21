@@ -39,7 +39,7 @@ jobs:
         run: |
           python3 scripts/check_release.py
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then python3 scripts/check_release.py "$GITHUB_REF_NAME"; fi
-          for script in tests/compose-health-order.sh panel_install.sh install.sh build_node.sh vite-frontend/public/udp-echo/install-udp-echo.sh; do bash -n "$script"; done
+          for script in tests/compose-health-order.sh tests/nft-dns-fixture.sh panel_install.sh install.sh build_node.sh vite-frontend/public/udp-echo/install-udp-echo.sh; do bash -n "$script"; done
           sh -n vite-frontend/enable-ipv6.sh
           bash tests/local-install-smoke.sh
           bash tests/online-install-smoke.sh
@@ -66,7 +66,9 @@ jobs:
           docker exec -i flux-ci-db mysql -u"$DB_USER" -p"$DB_PASSWORD" "$FLUXCHAIN_REMINDER_TEST_DB" < gost.sql
           git fetch --depth=1 origin refs/tags/v1.2.2
           git show FETCH_HEAD:gost.sql > "$RUNNER_TEMP/legacy.sql"
-          python3 tests/verify-nft-upgrade.py flux-ci-db "$RUNNER_TEMP/legacy.sql"
+          git fetch --depth=1 origin refs/tags/v1.2.6
+          git show FETCH_HEAD:gost.sql > "$RUNNER_TEMP/legacy126.sql"
+          python3 tests/verify-nft-upgrade.py flux-ci-db "$RUNNER_TEMP/legacy.sql" "$RUNNER_TEMP/legacy126.sql"
           mvn -B -f springboot-backend/pom.xml -Dsegment.load=true test
       - name: Frontend production build
         run: |
@@ -80,6 +82,7 @@ jobs:
           "$RUNNER_TEMP/segment-browser/node_modules/.bin/playwright" install --with-deps chromium
           NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/segmented-browser.cjs
           NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/nft-browser.cjs
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/nft-domain-browser.cjs
       - name: Node probe tests and compile
         working-directory: go-gost
         run: |
@@ -88,7 +91,7 @@ jobs:
           go test -mod=readonly -race github.com/go-gost/x/internal/util/segment github.com/go-gost/x/internal/util/nftforward github.com/go-gost/x/connector/relay github.com/go-gost/x/handler/relay github.com/go-gost/x/handler/stunprobe github.com/go-gost/x/internal/util/stunprobe github.com/go-gost/x/listener/quic -count=1
           go test -mod=readonly github.com/go-gost/x/internal/util/forwardhealth github.com/go-gost/x/internal/util/panelurl github.com/go-gost/x/internal/util/stunprobe github.com/go-gost/x/handler/stunprobe github.com/go-gost/x/handler/relay github.com/go-gost/x/connector/relay -count=1
           go test -mod=readonly github.com/go-gost/x/listener/quic -count=1
-          (cd x && go test -mod=readonly -race -count=1 ./internal/util/nftforward ./socket)
+          (cd x && go test -mod=readonly -race -count=1 ./internal/util/nftforward ./internal/util/forwardhealth ./internal/util/stunprobe ./socket ./handler/stunprobe)
           (cd ../vite-frontend/udp-echo && GOOS=linux go test -race ./... -count=1)
           CGO_ENABLED=0 go build -mod=readonly -trimpath -o /tmp/fluxchain-node .
           cd /tmp
@@ -113,20 +116,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y iproute2 nftables conntrack procps
           sudo unshare -n sh -ec 'ip link set lo up && nft list tables && conntrack -S'
-          go test -mod=readonly -c -o "$RUNNER_TEMP/nft.test" github.com/go-gost/x/internal/util/nftforward
-          go test -mod=readonly -race -c -o "$RUNNER_TEMP/nft-race.test" github.com/go-gost/x/internal/util/nftforward
-          sudo "$RUNNER_TEMP/nft-race.test" -test.skip '^TestStage2Scale1000AndEditLatency$' -test.timeout=25m
+          CGO_ENABLED=0 go test -mod=readonly -c -o "$RUNNER_TEMP/nft.test" github.com/go-gost/x/internal/util/nftforward
+          CGO_ENABLED=1 go test -mod=readonly -race -c -o "$RUNNER_TEMP/nft-race.test" github.com/go-gost/x/internal/util/nftforward
+          sudo bash ../tests/nft-dns-fixture.sh "$RUNNER_TEMP/nft-race.test" -test.skip '^TestStage2Scale1000AndEditLatency$' -test.v=test2json -test.timeout=25m |
+            go tool test2json -t -p nftforward > "$RUNNER_TEMP/kernel-race.jsonl"
+          python3 ../tests/verify-nft-kernel.py "$RUNNER_TEMP/kernel-race.jsonl" --race
       - name: Require named kernel cases with no skips
         run: |
           set -euo pipefail
-          sudo "$RUNNER_TEMP/nft.test" -test.v=test2json -test.timeout=25m |
+          sudo bash tests/nft-dns-fixture.sh "$RUNNER_TEMP/nft.test" -test.v=test2json -test.timeout=25m |
             go tool test2json -t -p nftforward > "$RUNNER_TEMP/kernel.jsonl"
           python3 tests/verify-nft-kernel.py "$RUNNER_TEMP/kernel.jsonl"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: nft-kernel-results
-          path: ${{ runner.temp }}/kernel.jsonl
+          path: ${{ runner.temp }}/kernel*.jsonl
           if-no-files-found: error
 
   images:
@@ -243,16 +248,13 @@ jobs:
           version=$(cat VERSION)
           python3 scripts/check_release.py "$GITHUB_REF_NAME"
           release_notes=$(cat <<'EOF'
-          FluxChain v1.2.6 改进了 **nftables 转发链自动恢复和引擎切换**。
+          FluxChain v1.2.7 新增 **nftables 域名转发**。
 
-          - 面板与节点同时重启，或当前路径因租约到期中断时，面板会在全部节点上线、规则和计量核实后自动恢复已启用的转发链。仅备用节点重启时保留正常路径。
-          - 普通转发和转发链可查看引擎切换进度。改进旧连接排空、计量结清和切换失败后的恢复，减少需要手动重新保存的情况。
-          - 修复从 GOST 同端口切换到 nftables 后，旧 UDP 连接记录可能导致流量不通的问题。
-          - 节点清理、引擎切换和限速同步等提醒改用节点和规则名称。「节点清理记录」新增数量角标，100 条起显示 `99+`，展开后可查看准确总数。
+          - 普通端口转发和全链路 nftables 转发链可使用域名目标，支持 IPv4、IPv6 及同地址族的固定 IP 混用。
+          - 入口或各候选出口独立解析域名。可在「网站配置」调整 DNS 刷新间隔，默认 300 秒。换址确认后，新连接使用新地址。
+          - 「引擎进度」新增 DNS 状态，改进多端口探测、健康检查、换址清理和节点重启后的恢复。
 
-          **已安装 v1.2.6**　在原部署目录执行 `bash panel_install.sh update`，更新面板并迁移数据库。已升级至 v1.2.6 的节点无需重复安装。
-
-          **从更早版本升级**　先备份数据库和节点状态，使用本版 `panel_install.sh update` 更新面板并迁移数据库，再逐台升级节点。整链自动恢复要求全链路支持 V2 租约，UDP 切换修复需要入口节点升级至 v1.2.6。节点重启期间连接会中断，客户端需重连。
+          **升级提示**　先备份数据库和节点状态，使用 v1.2.7 的 `panel_install.sh update` 更新面板并迁移数据库。启用域名目标前，升级普通转发入口或转发链的全部候选出口。已有纯 IP 规则无需改写，请勿直接将已保存新版 DNS 设置的节点降回 v1.2.6。
           EOF
           )
           release_notes+=$'\n\n'"[安装与更新说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md)"

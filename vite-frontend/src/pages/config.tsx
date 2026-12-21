@@ -108,6 +108,13 @@ const CONFIG_ITEMS: ConfigItem[] = [
     type: 'input'
   },
   {
+    key: 'nft_dns_refresh_interval',
+    label: 'DNS 刷新时间（秒）',
+    placeholder: '300',
+    description: '仅作用于 nftables 域名目标。可设为 30–3600 秒，留空恢复 300 秒。实际换址还受节点解析缓存影响。',
+    type: 'input'
+  },
+  {
     key: 'captcha_enabled',
     label: '启用验证码',
     description: '开启后，用户登录时需要完成验证码验证',
@@ -150,6 +157,11 @@ const CONFIG_ITEMS: ConfigItem[] = [
   }
 ];
 
+function configValue(values: Record<string, string>, key: string) {
+  const value = values[key] ?? "";
+  return key === "nft_dns_refresh_interval" ? value.trim() : value;
+}
+
 export default function ConfigPage() {
   const navigate = useNavigate();
   const initialConfigs: Record<string,string> = {};
@@ -158,6 +170,8 @@ export default function ConfigPage() {
   const [configs, setConfigs] = useState<Record<string, string>>(initialConfigs);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [syncUnknown, setSyncUnknown] = useState(false);
   const [originalConfigs, setOriginalConfigs] = useState<Record<string, string>>(initialConfigs);
 
   // Telegram Bot 配置状态
@@ -172,8 +186,11 @@ export default function ConfigPage() {
 
   const tgHasChanges = JSON.stringify(tgForm) !== JSON.stringify(tgOriginal);
 
-  const hasChanges = [...new Set([...Object.keys(configs),...Object.keys(originalConfigs)])]
-    .some(key => configs[key] !== originalConfigs[key]);
+  const dnsInterval = configValue(configs, "nft_dns_refresh_interval");
+  const invalidInterval = !!dnsInterval && (!/^[1-9][0-9]{1,3}$/.test(dnsInterval) || Number(dnsInterval) < 30 || Number(dnsInterval) > 3600);
+  const changedKeys = CONFIG_ITEMS.map(item => item.key)
+    .filter(key => configValue(configs, key) !== configValue(originalConfigs, key));
+  const hasChanges = changedKeys.length > 0;
 
   // 权限检查
   useEffect(() => {
@@ -251,30 +268,57 @@ export default function ConfigPage() {
 
   };
 
-  // 保存配置
+  // Read back the normalized values and server-only sync state. Keep edits
+  // made while the request was in flight, including an explicit empty value.
+  const refreshConfigs = async (saved?: Record<string, string>) => {
+    const current = ++generation.current;
+    setRefreshing(true);
+    try {
+      let fresh: Record<string, string>;
+      try {
+        fresh = await getCachedConfigs();
+        if (current !== generation.current) return;
+        setSyncUnknown(false);
+      } catch {
+        if (current !== generation.current) return;
+        setSyncUnknown(true);
+        if (!saved) return;
+        fresh = { ...originalConfigs, ...saved };
+      }
+      const baseline = saved ? configs : originalConfigs;
+      setConfigs(draft => {
+        const merged = { ...fresh };
+        for (const { key } of CONFIG_ITEMS) {
+          if (configValue(draft, key) !== configValue(baseline, key)) merged[key] = draft[key];
+        }
+        return merged;
+      });
+      setOriginalConfigs(fresh);
+    } finally {
+      if (current === generation.current) setRefreshing(false);
+    }
+  };
+
   const saveInFlight = useRef(false);
   const handleSave = async () => {
-    if (saveInFlight.current || !hasChanges) return;
+    if (saveInFlight.current || refreshing || !hasChanges || invalidInterval) return;
     saveInFlight.current = true;
     setSaving(true);
+    const current = generation.current;
     try {
-      const response = await updateConfigs(configs);
+      const values = Object.fromEntries(changedKeys.map(key => [key, configValue(configs, key)]));
+      const response = await updateConfigs(values);
       if (response.code === 0) {
         toast.success('配置保存成功');
         
         // 清除所有配置缓存，强制下次重新获取
         clearConfigCache();
         
-        // 获取变更的配置项
-        const changedKeys = Object.keys(configs).filter(
-          key => configs[key] !== originalConfigs[key]
-        );
-        
-        setOriginalConfigs({ ...configs });
+        if (current === generation.current) await refreshConfigs(values);
 
         // 如果应用名称发生变化，立即更新网站配置
         if (changedKeys.includes('app_name')) {
-          await updateSiteConfig();
+          await updateSiteConfig().catch(() => toast.error("应用名称暂未刷新"));
         }
         
         // 触发配置更新事件，通知其他组件
@@ -442,13 +486,16 @@ export default function ConfigPage() {
 
   // 渲染不同类型的配置项
   const renderConfigItem = (item: ConfigItem) => {
-    const isChanged = hasChanges && configs[item.key] !== originalConfigs[item.key];
+    const isChanged = changedKeys.includes(item.key);
     
     switch (item.type) {
       case 'input':
         return (
           <Input
             value={configs[item.key] || ''}
+            aria-label={item.label}
+            isInvalid={item.key === "nft_dns_refresh_interval" && invalidInterval}
+            errorMessage="请输入 30–3600 的整数或留空"
             onChange={(e) => handleConfigChange(item.key, e.target.value)}
             placeholder={item.placeholder}
             variant="bordered"
@@ -555,7 +602,7 @@ export default function ConfigPage() {
                   startContent={<SaveIcon className="w-4 h-4" />}
                   onPress={handleSave}
                   isLoading={saving}
-                  isDisabled={saving || !hasChanges}
+                  isDisabled={saving || refreshing || !hasChanges || invalidInterval}
                 >
                   {saving ? '保存中...' : '保存配置'}
                 </Button>
@@ -591,6 +638,12 @@ export default function ConfigPage() {
                   
                   {/* 渲染配置项 */}
                   {renderConfigItem(item)}
+                  {item.key === "nft_dns_refresh_interval" && (syncUnknown || configs.nftDnsPending === "true") &&
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-warning">
+                      <span role="status">{syncUnknown ? "暂时无法核实节点同步状态。" : "已保存，部分节点待同步，系统将自动重试。"}</span>
+                      <Button size="sm" variant="light" isDisabled={saving || refreshing}
+                        onPress={() => void refreshConfigs()}>刷新同步状态</Button>
+                    </div>}
                   
                   {/* 分隔线 */}
                   {!isLastItem && (
@@ -934,6 +987,5 @@ export default function ConfigPage() {
           </CardBody>
         </Card>
       </div>
-    
   );
-} 
+}

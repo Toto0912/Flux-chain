@@ -136,6 +136,9 @@ export interface EnginePreflightNode {
   reason?: string;
 }
 export interface EnginePreflightResult {
+  nftTargetFamily?: 4 | 6;
+  requiresDomain?: boolean;
+  domainTargets?: boolean;
   eligible: boolean;
   engine: string;
   reasons: string[];
@@ -156,6 +159,25 @@ export const preflightChainEngine = (data: any, excludeId?: number, signal?: Abo
     excludeId ? `/forward-chain/preflight?excludeId=${excludeId}` : "/forward-chain/preflight",
     data, signal
   );
+export interface DnsTarget {
+  target: string;
+  transport: "tcp" | "udp";
+  family: 4 | 6;
+  pending: boolean;
+  guarded: boolean;
+  ip?: string;
+  member?: boolean;
+  addressVersion?: number;
+  attemptAt?: number;
+  successAt?: number;
+  changedAt?: number;
+  candidate?: boolean;
+  cached?: boolean;
+  reason?: string;
+}
+export interface DnsNode { nodeName?: string; pending: boolean; targets: DnsTarget[] }
+export const readDomainStatus = (kind: "forward" | "chain", id: number, signal: AbortSignal) =>
+  Network.post<{ nodes: DnsNode[] }>("/engine-operation/domain-status", { kind, id }, signal);
 export const getEngineOperationStatus = (operationId: string) =>
   Network.get(`/engine-operation/status?operationId=${encodeURIComponent(operationId)}`);
 export const retryEngineOperation = (operationId: string, expectedRevision?: number) =>

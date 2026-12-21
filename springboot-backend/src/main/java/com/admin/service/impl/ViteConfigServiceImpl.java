@@ -1,5 +1,8 @@
 package com.admin.service.impl;
 
+import com.admin.service.nft.NftDomainRuntime;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.transaction.support.TransactionTemplate;
 import com.admin.entity.ViteConfig;
 import com.admin.mapper.ViteConfigMapper;
 import com.admin.service.ViteConfigService;
@@ -24,6 +27,9 @@ import java.util.Map;
 @Service
 public class ViteConfigServiceImpl extends ServiceImpl<ViteConfigMapper, ViteConfig> implements ViteConfigService {
 
+    @Autowired private TransactionTemplate transactions;
+    @Autowired private NftDomainRuntime domainRuntime;
+
     // ========== 常量定义 ==========
     
     /** 成功响应消息 */
@@ -46,11 +52,13 @@ public class ViteConfigServiceImpl extends ServiceImpl<ViteConfigMapper, ViteCon
     public R getConfigs() {
         List<ViteConfig> configList = this.list();
         Map<String, String> configMap = new HashMap<>();
+        configMap.put(NftDomainRuntime.INTERVAL, "");
         
         for (ViteConfig config : configList) {
             configMap.put(config.getName(), config.getValue());
         }
         
+        configMap.put("nftDnsPending", String.valueOf(domainRuntime != null && domainRuntime.pending()));
         return R.ok(configMap);
     }
 
@@ -89,46 +97,38 @@ public class ViteConfigServiceImpl extends ServiceImpl<ViteConfigMapper, ViteCon
             return R.err("配置数据不能为空");
         }
 
+        Map<String, String> changes = new java.util.LinkedHashMap<>(configMap);
+        changes.remove("nftDnsPending");
         try {
-            for (Map.Entry<String, String> entry : configMap.entrySet()) {
+            for (var entry : changes.entrySet()) {
                 String name = entry.getKey();
-                String value = entry.getValue();
-                
-                if (!StringUtils.hasText(name)) {
-                    continue; // 跳过无效的配置名
+                if (!StringUtils.hasText(name) || entry.getValue() == null) return R.err("配置名或配置值缺失");
+                if (NftDomainRuntime.INTERVAL.equalsIgnoreCase(name.trim())) {
+                    if (!NftDomainRuntime.INTERVAL.equals(name)) return R.err("配置名称不正确");
+                    entry.setValue(NftDomainRuntime.normalize(entry.getValue()));
                 }
-                
-                updateOrCreateConfig(name, value);
             }
+        } catch (IllegalArgumentException invalid) { return R.err(invalid.getMessage()); }
+        try {
+            transactions.executeWithoutResult(tx -> {
+                changes.forEach(this::updateOrCreateConfig);
+                if (changes.containsKey(NftDomainRuntime.INTERVAL)) {
+                    org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                        new org.springframework.transaction.support.TransactionSynchronization() {
+                            @Override public void afterCommit() { domainRuntime.reload(); }
+                        });
+                }
+            });
             return R.ok(SUCCESS_UPDATE_MSG);
-        } catch (Exception e) {
-            return R.err(ERROR_UPDATE_MSG + ": " + e.getMessage());
-        }
+        } catch (RuntimeException e) { return R.err(ERROR_UPDATE_MSG); }
     }
 
-    /**
-     * 更新单个配置项
-     * 
-     * @param name 配置名
-     * @param value 配置值
-     * @return 更新结果响应
-     */
     @Override
     public R updateConfig(String name, String value) {
-        // 1. 验证必填字段
-        if (!StringUtils.hasText(name)) {
-            return R.err(ERROR_CONFIG_NAME_REQUIRED);
-        }
-        if (!StringUtils.hasText(value)) {
+        if (!StringUtils.hasText(name)) return R.err(ERROR_CONFIG_NAME_REQUIRED);
+        if (value == null || (!NftDomainRuntime.INTERVAL.equals(name) && !StringUtils.hasText(value)))
             return R.err(ERROR_CONFIG_VALUE_REQUIRED);
-        }
-
-        try {
-            updateOrCreateConfig(name, value);
-            return R.ok(SUCCESS_UPDATE_MSG);
-        } catch (Exception e) {
-            return R.err(ERROR_UPDATE_MSG + ": " + e.getMessage());
-        }
+        return updateConfigs(Map.of(name, value));
     }
 
     // ========== 私有辅助方法 ==========
@@ -146,14 +146,14 @@ public class ViteConfigServiceImpl extends ServiceImpl<ViteConfigMapper, ViteCon
             // 更新现有配置
             existingConfig.setValue(value);
             existingConfig.setTime(System.currentTimeMillis());
-            this.updateById(existingConfig);
+            if (!this.updateById(existingConfig)) throw new IllegalStateException(ERROR_UPDATE_MSG);
         } else {
             // 创建新配置
             ViteConfig newConfig = new ViteConfig();
             newConfig.setName(name);
             newConfig.setValue(value);
             newConfig.setTime(System.currentTimeMillis());
-            this.save(newConfig);
+            if (!this.save(newConfig)) throw new IllegalStateException(ERROR_UPDATE_MSG);
         }
     }
 

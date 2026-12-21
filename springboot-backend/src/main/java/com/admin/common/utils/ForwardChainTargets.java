@@ -83,7 +83,7 @@ public final class ForwardChainTargets {
                 // Preserve unrecognized historical data for validation on the next edit.
             }
         }
-        return host.toLowerCase(Locale.ROOT);
+        return (host.endsWith(".") ? host.substring(0, host.length() - 1) : host).toLowerCase(Locale.ROOT);
     }
 
     public static String endpointKey(String endpoint) {

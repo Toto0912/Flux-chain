@@ -537,3 +537,27 @@ func diffFamily(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
 
 	return d
 }
+
+// Only these maps can change between two DNS checkpoints. Restrict the
+// left-hand side too, so another rule's missing/staged keys are never edited.
+func inScope[K comparable, V any](src map[K]V, allowed map[K]bool) map[K]V {
+	out := map[K]V{}
+	for k := range allowed {
+		if v, ok := src[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func diffDomain(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
+	view := *live
+	view.DNATIP = inScope(live.DNATIP, cf.Tokens)
+	view.DNATPort = inScope(live.DNATPort, cf.Tokens)
+	view.PoolVmap = inScope(live.PoolVmap, cf.Tokens)
+	view.MarkIP = inScope(live.MarkIP, cf.ManagedIP)
+	view.MarkAny = inScope(live.MarkAny, cf.ManagedAny)
+	view.IngressIP = inScope(live.IngressIP, cf.ManagedIP)
+	view.IngressAny = inScope(live.IngressAny, cf.ManagedAny)
+	return diffFamily(&view, cf)
+}

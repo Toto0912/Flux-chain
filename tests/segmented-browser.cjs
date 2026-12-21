@@ -500,6 +500,43 @@ fs.mkdirSync(dir, { recursive: true });
         await node("T2").click();
         assert.equal(await p.locator(".fc-compare").count(), 0);
         await close();
+        // A changed DNS answer keeps the confirmed route and suppresses the
+        // previous delay until its new terminal edge has a valid sample.
+        const changing = structuredClone(echo);
+        changing.dnsRefreshing = true;
+        changing.chainId = 1;
+        changing.state = "WAITING";
+        delete changing.snapshotId;
+        delete changing.selected.measuredMs;
+        delete changing.selected.estimatedMs;
+        changing.warnings = ["出口地址已变化，正在补测"];
+        changing.samples = changing.samples.filter((s) => s.logicalEdgeId !== "N4-T2");
+        changing.sampleCount = changing.samples.length;
+        changing.edges.find((e) => e.id === "N4-T2").state = "UNKNOWN";
+        fixtures[0][1] = changing;
+        chains[0].topologySummary = { dnsRefreshing: true, state: "WAITING", effectivePlan: "segmented" };
+        await p.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        await p.getByText("正在补测", { exact: true }).first().waitFor();
+
+        await open();
+        await p.locator('[data-link="N4-T2"].chosen[data-state="UNKNOWN"]').waitFor();
+        assert.equal(await p.locator(".fc-links animateMotion").count(), 0);
+        assert.doesNotMatch(await p.locator(".fc-stats").innerText(), /117\.2|119\.5/);
+        assert.match(await p.locator(".fc-content").innerText(), /出口地址已变化/);
+        await close();
+        // The list still says WAITING when the detail request sees a new sample.
+        chains[0].topologySummary = { ...chains[0].topologySummary, serverTime: 100, confirmedRev: 3 };
+        await Promise.all([
+            p.waitForResponse("**/forward-chain/list"),
+            p.evaluate(() => document.dispatchEvent(new Event("visibilitychange"))),
+        ]);
+        fixtures[0][1] = { ...echo, chainId: 1, state: "READY", snapshotId: "fresh", serverTime: 101, confirmedRev: 3 };
+        await open();
+        await p.locator('[data-link="N4-T2"].chosen[data-state="UP"]').waitFor();
+        assert.match(await p.locator(".fc-stats").innerText(), /119\.5/);
+        await change(echo,"west","READY");
+        await p.locator('[data-link="N4-T2"].chosen[data-state="UP"]').waitFor();
+        await close();
         delete echo.selected.activeTarget;
         for (const strategy of ["fifo", "latency", "round", "rand"]) {
             fixtures[0][1] = { ...echo, strategy };
@@ -516,7 +553,7 @@ fs.mkdirSync(dir, { recursive: true });
             assert.equal(await p.locator('[data-link*="-T"] animateMotion').count(), 0);
             await close();
         }
-        const fifoTarget = { address: echo.business[1], targetRef: "T2" };
+        const fifoTarget = { address: "WEST.:18080", targetRef: "T2" };
         fixtures[0][1] = { ...echo, strategy: "fifo", snapshotId: "west", serverTime: 100, fifoTarget };
         await open();
         await checkTarget("T2");

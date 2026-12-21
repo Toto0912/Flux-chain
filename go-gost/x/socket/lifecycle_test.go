@@ -221,13 +221,13 @@ func TestPauseReloadResumeAndRollback(t *testing.T) {
 
 func TestProtocolBusyKeepsControlLaneOpen(t *testing.T) {
 	ctx := context.Background()
-	w := &WebSocketReporter{nftChanges: newBoundedProbeDispatcher(ctx, 1), nftControl: newBoundedProbeDispatcher(ctx, 1)}
+	w := &WebSocketReporter{nftChanges: &changeDispatcher{ctx: ctx, wait: time.Second}, nftControl: newBoundedProbeDispatcher(ctx, 1)}
 	exit := make(chan struct{})
 	defer close(exit)
-	if !w.nftChanges.trySubmit(func() { <-exit }) {
+	if !w.nftChanges.trySubmit(func() { <-exit }, func() {}) {
 		t.Fatal("setup")
 	}
-	w.dispatchCommand(CommandMessage{Type: "SetProtocol"})
+	w.dispatchCommand(CommandMessage{Type: "SetProtocol", ControlSession: "previous"})
 	done := make(chan struct{})
 	if !w.nftControl.trySubmit(func() { close(done) }) {
 		t.Fatal("control blocked")
@@ -238,6 +238,58 @@ func TestProtocolBusyKeepsControlLaneOpen(t *testing.T) {
 		t.Fatal("control starved")
 	}
 }
+
+func TestChangesKeepOrderAndExpireWithoutExecuting(t *testing.T) {
+	for _, expire := range []bool{false, true} {
+		d := &changeDispatcher{ctx: context.Background(), wait: time.Second}
+		if expire {
+			d.wait = 25 * time.Millisecond
+		}
+		release := make(chan struct{})
+		result := make(chan int, 10)
+		if !d.trySubmit(func() { <-release }, func() { result <- -1 }) {
+			t.Fatal("first submission")
+		}
+		for i := 1; i <= 5; i++ {
+			i := i
+			if d.trySubmit(func() { result <- i }, func() { result <- 0 }) != (i <= 4) {
+				t.Fatal("unbounded queue")
+			}
+		}
+		if !expire {
+			close(release)
+		}
+		for i := 1; i <= 4; i++ {
+			select {
+			case n := <-result:
+				if (expire && n != 0) || (!expire && n != i) {
+					t.Fatalf("position %d, expired %v, received %d", i, expire, n)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("missing response")
+			}
+		}
+		if expire {
+			close(release)
+		}
+		until := time.Now().Add(time.Second)
+		for !d.trySubmit(func() { result <- 6 }, func() { result <- -1 }) {
+			if time.Now().After(until) {
+				t.Fatal("queue failed to drain")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		select {
+		case n := <-result:
+			if n != 6 {
+				t.Fatalf("expired request ran after BUSY: %d", n)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("new request did not run")
+		}
+	}
+}
+
 func TestProtocolUpdatePreservesCredentialsAndUnknownFields(t *testing.T) {
 	old, _ := os.Getwd()
 	os.Chdir(t.TempDir())

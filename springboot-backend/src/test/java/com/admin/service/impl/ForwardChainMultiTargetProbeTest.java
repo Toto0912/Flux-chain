@@ -8,6 +8,9 @@ import com.admin.entity.Node;
 import com.admin.mapper.ForwardChainMapper;
 import com.admin.service.ForwardChainProbeExecutor;
 import com.admin.service.NodeService;
+import com.admin.service.nft.ChainLeaseRecoveryService;
+import com.admin.service.nft.EngineDeploymentService;
+import com.admin.service.nft.EngineEligibilityService;
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
@@ -101,7 +104,10 @@ class ForwardChainMultiTargetProbeTest {
                 reply.put("success", false);
                 reply.put("message", dataPayload.getString("replyError"));
             }
-            if (dataPayload != null) {
+            if (dataPayload != null && dataPayload.containsKey("dispatchError")) {
+                reply.put("success", false);
+                reply.put("errorKind", dataPayload.getString("dispatchError"));
+            } else if (dataPayload != null) {
                 reply.put("data", dataPayload);
             }
             JSONObject wrapped = new JSONObject();
@@ -111,6 +117,76 @@ class ForwardChainMultiTargetProbeTest {
             return null;
         }).when(session).sendMessage(any(TextMessage.class));
         nodeSessions().put(nodeId, session);
+    }
+
+    @Test void retryOnlyDefiniteDispatcherBusyOnceWithNewRequestId() throws Exception {
+        var ids = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        installCommandResponder(1, "busy-peer", command -> {
+            ids.add(command.getString("requestId"));
+            return switch (ids.size()) {
+                case 2 -> JSONObject.of("success", true);
+                case 5 -> JSONObject.of("replyError","unknown","failureCode","BUSY","errorCategory","UNCONFIRMED");
+                case 6 -> JSONObject.of("omitReply", true);
+                default -> JSONObject.of("dispatchError","BUSY");
+            };
+        });
+        var op = JSONObject.of("operationId", "stable");
+        assertEquals(0, WebSocketServer.send_msg(1L, op, "NftPreparePlan").getCode());
+        assertEquals(2, ids.size());
+        assertNotEquals(ids.get(0), ids.get(1));
+        assertEquals("BUSY", WebSocketServer.send_msg(1L, op, "NftActivatePlan").getErrorKind());
+        assertEquals(4, ids.size());
+        assertTrue(WebSocketServer.send_msg(1L, op, "NftPreparePlan").isUnconfirmed());
+        assertEquals(5, ids.size());
+        var timeout = WebSocketServer.withRpcBudget(System.nanoTime() + 500_000_000,
+                () -> WebSocketServer.send_msg(1L, op, "NftPreparePlan"));
+        assertTrue(timeout.isUnconfirmed());
+        assertEquals(6, ids.size());
+    }
+
+    @Test void intervalEditDoesNotReissueGuardsOrLoseAConcurrentFullSync() throws Exception {
+        var requests = new java.util.concurrent.LinkedBlockingQueue<JSONObject>();
+        var release = new java.util.concurrent.CountDownLatch(1);
+        installCommandResponder(1, "runtime-peer", command -> {
+            var req = command.getJSONObject("data");
+            requests.add(req);
+            try { release.await(3, java.util.concurrent.TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            var ack = new JSONObject(req);
+            ack.put("success", true);
+            ack.put("persisted", true);
+            ack.put("guards", req.get("loopGuards"));
+            return ack;
+        });
+        nodeSessions().get(1L).getAttributes().putAll(Map.of("nftDomainV1", true, "nftLeaseV2", true));
+        var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+        var runtime = new com.admin.service.nft.NftDomainRuntime(db);
+        when(db.queryForObject(anyString(), eq(String.class), anyString())).thenReturn("60", "90");
+        when(db.query(anyString(), org.mockito.ArgumentMatchers.<org.springframework.jdbc.core.RowMapper<com.admin.service.nft.NftDomainRuntime.Guard>>any(),
+                eq(1L))).thenAnswer(call -> List.of(new com.admin.service.nft.NftDomainRuntime.Guard(
+                        "forward", 2, "3", 2, true, List.of())));
+        try {
+            runtime.reload();
+            var interval = requests.poll(3, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(interval);
+            assertEquals(60, interval.getIntValue("dnsRefreshSeconds"));
+            assertFalse(interval.containsKey("loopGuards"));
+            runtime.queue(1L);
+            runtime.reload();
+            release.countDown();
+            var full = requests.poll(3, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(full);
+            assertEquals(90, full.getIntValue("dnsRefreshSeconds"));
+            assertEquals(1, full.getJSONArray("loopGuards").size());
+            assertEquals(full.getLongValue("configSeq"), full.getJSONArray("loopGuards").getJSONObject(0).getLongValue("guardSeq"));
+            long until = System.nanoTime() + 2_000_000_000L;
+            while (runtime.pending() && System.nanoTime() < until) Thread.sleep(5);
+            assertFalse(runtime.pending());
+            assertTrue(requests.isEmpty());
+        } finally {
+            release.countDown();
+            runtime.shutdown();
+        }
     }
 
     @AfterEach
@@ -748,6 +824,38 @@ class ForwardChainMultiTargetProbeTest {
         verify(sql).update("DELETE FROM chain_cleanup WHERE chain_id=?",53L);
         assertEquals("beta.example:80", pins.get(pins.size()-1));
         if ("udp".equals(protocol)) assertEquals(2, java.util.Collections.frequency(pins, "beta.example:80"));
+    }
+
+    @Test void interruptedRetireCompletesBeforeAnotherDomainLookup() throws Exception {
+        installCommandResponder(1,"entry-secret",cmd->null);
+        var saved=twoPathChain(54L,"fifo");
+        saved.setChainEngine("nftables"); saved.setEffectiveEngine("nftables");
+        saved.setConfirmedRev(3L); saved.setDesiredRev(3L);
+        var proof=new ChainLeaseRecoveryService.Proof(saved,ChainLeaseRecoveryService.RETIRE,Map.of(),null);
+        var sql=mock(org.springframework.jdbc.core.JdbcTemplate.class);
+        var checks=mock(ChainLeaseRecoveryService.class);
+        var deploy=mock(EngineDeploymentService.class);
+        var eligibility=mock(EngineEligibilityService.class);
+        var ok=new EngineEligibilityService.PreflightResult(); ok.setEligible(true);
+        when(eligibility.preflightChain(any(),eq(54L))).thenReturn(ok);
+        ReflectionTestUtils.setField(service,"journal",sql);
+        ReflectionTestUtils.setField(service,"chainRecovery",checks);
+        ReflectionTestUtils.setField(service,"engineEligibilityService",eligibility);
+        ReflectionTestUtils.setField(service,"engineDeploymentService",deploy);
+        ReflectionTestUtils.setField(service,"intents",mock(com.admin.service.ForwardIntentService.class));
+        when(mapper.cleanupPending(54L)).thenReturn(true);
+        when(sql.queryForObject(startsWith("SELECT kind"),eq(String.class),eq(54L))).thenReturn("lease_retire");
+        when(sql.queryForObject(startsWith("SELECT previous_config"),eq(String.class),eq(54L))).thenReturn(JSONObject.toJSONString(saved));
+        when(sql.update(startsWith("UPDATE chain_cleanup SET kind="),eq("lease_deploy"),eq(54L),eq("lease_retire"))).thenReturn(1);
+        when(checks.stillValid(proof,saved)).thenReturn(false,true);
+        when(checks.retired(54L)).thenReturn(true);
+        when(checks.ready(proof)).thenReturn(true);
+        when(deploy.retireForDomainRecovery(54L,3L)).thenReturn(com.admin.common.lang.R.ok());
+        assertEquals(202, service.recoverExpiredChain(proof).getCode());
+        verifyNoInteractions(deploy);
+        assertEquals(202, service.recoverExpiredChain(proof).getCode());
+        verify(deploy).retireForDomainRecovery(54L,3L);
+        verify(sql).update(startsWith("UPDATE chain_cleanup SET kind="),eq("lease_deploy"),eq(54L),eq("lease_retire"));
     }
 
     private boolean tcpReachable(int port) {

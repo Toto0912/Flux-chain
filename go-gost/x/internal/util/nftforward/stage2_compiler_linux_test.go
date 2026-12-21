@@ -970,3 +970,34 @@ func startProtoUDPEchoFam(t *testing.T, ns, network, addr, prefix string) func()
 	}()
 	return func() { _ = pc.Close() }
 }
+
+// Linux 6.1 requires a destination register for a map lookup and rejects
+// NFT_LOOKUP_F_INV when it has one. Membership negation is safe only on sets.
+func TestIngressMapLookupsArePortable(t *testing.T) {
+	sets := map[string]*nftables.Set{}
+	for _, name := range []string{setDrop, setLease, setPeerEnforced, setPeerAllow, setManagedIP, setManagedAny, setOwned, mapIngressIP, mapIngressAny} {
+		sets[name] = &nftables.Set{Name: name, IsMap: name == mapIngressIP || name == mapIngressAny}
+	}
+	for _, family := range []int{4, 6} {
+		var order []string
+		for _, rule := range buildBaseChainRules(family, "pre_filter", sets) {
+			for _, op := range rule {
+				lookup, ok := op.(*expr.Lookup)
+				if !ok {
+					continue
+				}
+				if s := sets[lookup.SetName]; s != nil && s.IsMap {
+					if lookup.Invert || !lookup.IsDestRegSet {
+						t.Fatalf("IPv%d unsupported map lookup %v", family, lookup)
+					}
+					if verdict, ok := rule[len(rule)-1].(*expr.Verdict); ok && verdict.Kind == expr.VerdictReturn {
+						order = append(order, s.Name)
+					}
+				}
+			}
+		}
+		if strings.Join(order, ",") != mapIngressIP+","+mapIngressAny {
+			t.Fatalf("unexpected IPv%d match order %v", family, order)
+		}
+	}
+}

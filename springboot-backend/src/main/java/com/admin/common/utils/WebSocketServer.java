@@ -32,6 +32,9 @@ import java.util.concurrent.TimeoutException;
 public class WebSocketServer extends TextWebSocketHandler {
     private static final int NODE_TEXT_MESSAGE_LIMIT = 256 * 1024;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.service.nft.NftDomainRuntime domainRuntime;
+
     @Resource
     NodeService nodeService;
 
@@ -109,6 +112,11 @@ public class WebSocketServer extends TextWebSocketHandler {
                 }
                 return;
             }
+            JSONObject versions = body.getJSONObject(DOMAIN_VERSIONS);
+            if (versions != null) {
+                receiveDomainVersions(session, versions);
+                return;
+            }
             JSONObject fifo = body.getJSONObject(FIFO_TARGETS);
             if (fifo != null) {
                 receiveFifoTargets(session, fifo);
@@ -143,6 +151,38 @@ public class WebSocketServer extends TextWebSocketHandler {
 
     private static final String BUSINESS_TARGETS = "chainBusinessTargets";
     private static final java.util.regex.Pattern EXIT_NAME = java.util.regex.Pattern.compile("fcx_[0-9]+_[a-f0-9]+");
+    private static final String DOMAIN_VERSIONS = "chainDomainVersions";
+    private static final java.util.regex.Pattern DOMAIN_SLOT = java.util.regex.Pattern.compile("[0-9]{1,19}:[0-9]{1,19}:T[1-4]");
+    private record AddressVersion(long version, long received) {}
+
+    // Each authenticated connection owns only its own exit observations.
+    @SuppressWarnings("unchecked")
+    private static void receiveDomainVersions(WebSocketSession session, JSONObject changes) {
+        if (changes.size() > 64) return;
+        var versions = (ConcurrentHashMap<String, AddressVersion>) session.getAttributes().computeIfAbsent(
+                DOMAIN_VERSIONS, ignored -> new ConcurrentHashMap<String, AddressVersion>());
+        long now = System.nanoTime();
+        changes.forEach((name, value) -> {
+            if (!DOMAIN_SLOT.matcher(name).matches() || !(value instanceof String raw) || raw.length()>19) return;
+            if (raw.isEmpty()) { versions.remove(name); return; }
+            try {
+                long version = Long.parseLong(raw);
+                if (version > 0 && (versions.size()<65535 || versions.containsKey(name)))
+                    versions.put(name, new AddressVersion(version, now));
+            } catch (NumberFormatException ignored) { versions.remove(name); }
+        });
+    }
+
+    public static long domainVersion(long node, long chain, long revision, String id) {
+        var session = nodeSessions.get(node);
+        if (session == null || !session.isOpen()) return 0;
+        Object raw = session.getAttributes().get(DOMAIN_VERSIONS);
+        if (raw instanceof java.util.Map<?, ?> versions
+                && versions.get(chain + ":" + revision + ":" + id) instanceof AddressVersion current
+                && System.nanoTime()-current.received < TimeUnit.SECONDS.toNanos(20)) return current.version;
+        return 0;
+    }
+
     private static final String FIFO_TARGETS = "chainFifoTargets";
     private static final java.util.regex.Pattern FIFO_EXIT = java.util.regex.Pattern.compile("fcx_[0-9]+_[a-f0-9]+(?:_udp)?");
     private record FifoSelection(String address, long received) {}
@@ -351,6 +391,7 @@ public class WebSocketServer extends TextWebSocketHandler {
             if (!installed) close(session);
             if (previous != null && previous != session) {cancelRequests(previous);close(previous);}
         }
+        if (installed && domainRuntime != null) domainRuntime.queue(id);
         if (installed && telegramNodeMonitorService != null) {
             telegramNodeMonitorService.onNodeOnline(id);
         }
@@ -496,6 +537,14 @@ public class WebSocketServer extends TextWebSocketHandler {
 
     public static boolean supportsChainMultiTarget(Long nodeId) {
         return supportsProbe(nodeId, "chainMultiTarget");
+    }
+
+    public static java.util.List<Long> domainNodes() {
+        return nodeSessions.keySet().stream().filter(WebSocketServer::supportsNftDomainV1).toList();
+    }
+
+    public static boolean supportsNftDomainV1(Long nodeId) {
+        return nodeId != null && supportsProbe(nodeId, "nftDomainV1") && supportsNftLeaseV2(nodeId);
     }
 
     public static boolean supportsNftPlanV1(Long nodeId) {
@@ -799,6 +848,11 @@ public class WebSocketServer extends TextWebSocketHandler {
         return withRpcBudget(deadline, cleanup::getAsBoolean);
     }
 
+    public static long limitRpcDeadline(long proposed) {
+        Long outer = cleanupDeadline.get();
+        return outer == null ? proposed : Math.min(outer, proposed);
+    }
+
     public static <T> T withRpcBudget(long deadline, java.util.function.Supplier<T> action) {
         Long outer = cleanupDeadline.get();
         cleanupDeadline.set(outer == null ? deadline : Math.min(outer, deadline));
@@ -838,7 +892,25 @@ public class WebSocketServer extends TextWebSocketHandler {
             return refused;
         }
         Long until = cleanupDeadline.get();
-        return send(node_id, session, msg, type, until == null ? Long.MAX_VALUE : until);
+        long retryDeadline = limitRpcDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(10));
+        GostDto result = send(node_id, session, msg, type, until == null ? Long.MAX_VALUE : until);
+        // Only the dispatcher's explicit rejection precedes execution. A plan
+        // receipt, lost response or session change must go through reconciliation.
+        if ("BUSY".equals(result.getErrorKind()) && result.getData() == null && !result.isUnconfirmed()
+                && "NODE_ERROR".equals(result.getTransportStatus()) && session.getId().equals(result.getSessionId())
+                && java.util.Set.of("NftCheckDomainTargets", "NftPreparePlan", "NftActivatePlan",
+                        "NftInspectPlan", "NftRetirePlan", "NftAbortPlan", "SetProtocol").contains(type)
+                && retryDeadline - System.nanoTime() > TimeUnit.MILLISECONDS.toNanos(400)) {
+            try { Thread.sleep(60); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return result;
+            }
+            if (nodeSessions.get(node_id) == session && session.isOpen()
+                    && retryDeadline - System.nanoTime() > TimeUnit.MILLISECONDS.toNanos(300))
+                return send(node_id, session, msg, type, retryDeadline);
+        }
+        return result;
     }
 
     private static GostDto send(Long node_id, WebSocketSession nodeSession, Object msg, String type, long deadline) {

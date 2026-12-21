@@ -51,7 +51,7 @@ public class LeaseDiagnosticRegistry {
         failures.compute(key, (k, previous) -> lastSuccess.getOrDefault(k, 0L) > now ||
                 (previous != null && (previous.observedAt() > now
                         || ("CUT_UNCONFIRMED".equals(code) && previous.observedAt() + ENTRY_TTL_MS > now
-                            && issueRank(mapToUiIssue(previous.code(), previous.pauseReason())) < 6))) ? previous : failure);
+                            && issueRank(mapToUiIssue(previous.code(), previous.pauseReason())) < issueRank("UNCONFIRMED")))) ? previous : failure);
         evictIfNeeded(now);
     }
 
@@ -149,6 +149,7 @@ public class LeaseDiagnosticRegistry {
     }
 
     private static String mapToUiIssue(String code, String pauseReason) {
+        if ("DNS_GUARD_PENDING".equals(code)) return "DNS_GUARD_PENDING";
         if ("USAGE_PENDING".equals(code)) return "USAGE_PENDING";
         if ("CLOCK_ANOMALY".equals(code) || "CLOCK_ANOMALY".equals(pauseReason)) return "CLOCK_ANOMALY";
         if ("RESTART_UNVERIFIED".equals(code) || "RESTART_UNVERIFIED".equals(pauseReason)) return "RESTART_UNVERIFIED";
@@ -164,7 +165,8 @@ public class LeaseDiagnosticRegistry {
             case "RESTART_UNVERIFIED" -> 3;
             case "RECOVERING" -> 4;
             case "EXPIRED" -> 5;
-            case "UNCONFIRMED" -> 6;
+            case "DNS_GUARD_PENDING" -> 6;
+            case "UNCONFIRMED" -> 7;
             default -> 99;
         };
     }

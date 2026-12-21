@@ -34,11 +34,13 @@ public class TunnelUpdateDto {
     private String protocol;
 
     // TCP监听地址
-    @NotBlank
+    @com.fasterxml.jackson.annotation.JsonSetter(nulls = com.fasterxml.jackson.annotation.Nulls.FAIL)
+    @javax.validation.constraints.Pattern(regexp = "(?s).*\\S.*", message = "监听地址不能为空")
     private String tcpListenAddr;
     
     // UDP监听地址
-    @NotBlank
+    @com.fasterxml.jackson.annotation.JsonSetter(nulls = com.fasterxml.jackson.annotation.Nulls.FAIL)
+    @javax.validation.constraints.Pattern(regexp = "(?s).*\\S.*", message = "监听地址不能为空")
     private String udpListenAddr;
 
     @TableField(updateStrategy = FieldStrategy.IGNORED)

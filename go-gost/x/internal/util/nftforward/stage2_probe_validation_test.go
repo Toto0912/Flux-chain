@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -80,6 +82,43 @@ func TestStage2ValidatePlanItemMatrix(t *testing.T) {
 		}
 		if code != tc.want {
 			t.Errorf("%s: expected code %s, got %s (%v)", tc.name, tc.want, code, err)
+		}
+	}
+}
+
+func TestExitAddressChangeInvalidatesDialResult(t *testing.T) {
+	srv := NewScopedTcpProbeServer(nil)
+	defer srv.Close()
+	addr, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := addr.Addr().(*net.TCPAddr).Port
+	addr.Close()
+	if err := srv.EnsureListener("127.0.0.1", port); err != nil {
+		t.Fatal(err)
+	}
+	for _, refused := range []bool{false, true} {
+		target, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dest := target.Addr().(*net.TCPAddr).Port
+		if refused {
+			target.Close()
+		}
+		var checks atomic.Int32
+		scope := TcpProbeScope{ChainID: 10, DeploymentID: "deployment", Revision: 1, RoundID: "round",
+			SourceNodeID: 1, DestNodeID: 2, SuffixKey: "suffix", Nonce: "nonce"}
+		ticket, err := srv.registerGrant(TcpProbeGrant{Scope: scope, TargetHost: "127.0.0.1", TargetPort: dest,
+			validTarget: func() bool { return checks.Add(1) == 1 }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, phase, err := srv.ProbeChainDuration(context.Background(), addr.Addr().String(), nil, scope, ticket, nil, 1500)
+		target.Close()
+		if !errors.Is(err, ErrProbeTargetChanged) || phase != "TARGET" || checks.Load() != 2 {
+			t.Fatalf("refused=%t checks=%d phase=%s err=%v", refused, checks.Load(), phase, err)
 		}
 	}
 }

@@ -40,6 +40,7 @@ type segmentEndpoint struct {
 	Port          int
 }
 type segmentCommand struct {
+	Domain                                                                                    *nftforward.ProbeTarget `json:"domain,omitempty"`
 	ChainID, SourceNodeID, DestNodeID                                                         int64
 	DeploymentID, RoundID, EdgeID, Kind, Transport, SourceService, TargetRef, Ticket, EchoKey string
 	Endpoint                                                                                  segmentEndpoint
@@ -55,6 +56,9 @@ func (q segmentCommand) scope() string {
 
 func (q segmentCommand) valid(prepare bool) bool {
 	e := q.Endpoint
+	if q.Domain != nil && (prepare || q.Kind != "TCP_TARGET" && q.Kind != "UDP_ECHO_TARGET") {
+		return false
+	}
 	if q.ChainID <= 0 || q.SourceNodeID <= 0 || q.DeploymentID == "" || q.RoundID == "" || q.EdgeID == "" ||
 		len(q.DeploymentID) > 64 || len(q.RoundID) > 64 || len(q.EdgeID) > 64 || q.TimeoutMs < 1000 || q.TimeoutMs > 5000 ||
 		e.Port < 1 || e.Port > 65535 || len(e.Host) > 253 || e.Host == "" || strings.ContainsAny(e.Host, " /\\\t\n\r,[]") {
@@ -182,8 +186,38 @@ func handleSegment(ctx context.Context, command string, data any) (any, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(q.TimeoutMs)*time.Millisecond)
 	defer cancel()
+	var validate func() bool
+	if q.Kind == "TCP_TARGET" || q.Kind == "UDP_ECHO_TARGET" {
+		c := nftforward.DefaultCoordinator()
+		if q.Domain != nil {
+			d := *q.Domain
+			if d.Owner.ID != q.ChainID || d.Owner.Kind != "chain" || d.Service != q.SourceService || d.Echo != (q.Kind == "UDP_ECHO_TARGET") ||
+				d.Version == 0 || !d.Echo && (len(d.IDs) != 1 || d.IDs[0] != q.TargetRef) {
+				return nil, segment.Invalid
+			}
+			host := q.Endpoint.Host
+			ip, v, err := c.SnapshotTarget(d, host, q.Endpoint.Port)
+			if err != nil {
+				return nil, segment.Invalid
+			}
+			q.Endpoint.Host = ip
+			out["addressVersion"] = v
+			if len(d.Versions) > 0 {
+				out["addressVersions"] = d.Versions
+			}
+			validate = func() bool {
+				current, _, err := c.SnapshotTarget(d, host, q.Endpoint.Port)
+				return err == nil && current == ip
+			}
+		} else if c.DomainExit(q.ChainID, q.SourceService) {
+			return nil, segment.Invalid
+		}
+	}
 	started := time.Now()
 	phase, reused, err := q.run(ctx)
+	if validate != nil && !validate() {
+		return nil, segment.Invalid
+	}
 	out["phase"] = phase
 	out["reused"] = reused
 	if err == nil && ctx.Err() == nil {

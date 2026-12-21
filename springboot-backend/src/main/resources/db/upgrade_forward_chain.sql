@@ -357,6 +357,10 @@ SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema
   'SELECT 1', 'ALTER TABLE user_tunnel ADD COLUMN allow_nft_network_accounting TINYINT(1) NOT NULL DEFAULT 0');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward' AND column_name='nft_target_family'),
+  'SELECT 1', 'ALTER TABLE forward ADD COLUMN nft_target_family TINYINT NULL DEFAULT NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward' AND column_name='forward_engine'),
   'SELECT 1', 'ALTER TABLE forward ADD COLUMN forward_engine VARCHAR(16) NOT NULL DEFAULT ''gost''');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;

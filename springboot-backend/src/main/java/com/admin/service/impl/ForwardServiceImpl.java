@@ -1,9 +1,12 @@
 package com.admin.service.impl;
 
+import com.admin.common.utils.NftProbeScope;
+import com.admin.common.utils.ForwardChainTargets;
 import com.admin.common.utils.DisplayNames;
 import com.admin.common.dto.ForwardDto;
 import com.admin.common.dto.ForwardTargetHealthConfig;
 import com.admin.common.annotation.SerializeNodePorts;
+import com.admin.service.nft.DomainDeployment;
 import com.admin.common.dto.ForwardUpdateDto;
 import com.admin.common.dto.ForwardWithTunnelDto;
 import com.admin.common.dto.GostDto;
@@ -129,11 +132,13 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         if (targetError != null) return R.err(targetError);
         String forwardEngine = normalizeForwardEngine(forwardDto.getForwardEngine(), "gost");
         if (forwardEngine == null) return R.err("转发引擎仅支持 gost 或 nftables");
+        if (!"nftables".equals(forwardEngine)) forwardDto.setNftTargetFamily(null);
         if ("nftables".equals(forwardEngine) && engineEligibilityService != null) {
             var pf = engineEligibilityService.preflightForward(forwardDto, currentUser.getUserId(), currentUser.getRoleId(), null);
             if (!pf.isEligible()) {
                 return R.err(pf.getReasons().isEmpty() ? "当前规则不满足 nftables 准入条件" : String.join("；", pf.getReasons()));
             }
+            forwardDto.setNftTargetFamily(pf.isDomainTargets() ? pf.getNftTargetFamily() : null);
         }
 
         // 4. 分配端口
@@ -153,6 +158,10 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         if (invalidGrantLimiter(grant)) return R.err("授权限速已失效，请更换或清除");
         String unavailable=preflight(null,tunnel,false);
         if(unavailable!=null)return R.err(unavailable);
+        if ("nftables".equals(forwardEngine)) {
+            R check = checkDomains(forward, null, tunnel, grant, nodeInfo.getInNode(), 0);
+            if (check != null) return check;
+        }
         String token=intents.create(forward,tunnel,grant);
         if(token==null)return R.err("账号或授权已到期、额度用尽或转发数量已满");
         try {
@@ -232,6 +241,22 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
     @Override
     @SerializeNodePorts
     public R updateForward(ForwardUpdateDto forwardUpdateDto) {
+        return updateUnderLock(forwardUpdateDto);
+    }
+
+    @Resource private org.springframework.jdbc.core.JdbcTemplate listenerDb;
+
+    @Override
+    @SerializeNodePorts(boundedWait = true)
+    public R syncListener(ForwardUpdateDto dto, String generation, Long revision, Long updatedAt) {
+        Boolean ready = listenerDb.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM tunnel_sync s JOIN forward f ON f.id=s.forward_id AND f.tunnel_id=s.tunnel_id
+                   WHERE s.generation=? AND s.tunnel_id=? AND f.id=? AND f.desired_rev <=> ? AND f.updated_time <=> ?)
+                """, Boolean.class, generation, dto.getTunnelId(), dto.getId(), revision, updatedAt);
+        return Boolean.TRUE.equals(ready) ? updateUnderLock(dto) : R.err(409, "监听同步任务已失效");
+    }
+
+    private R updateUnderLock(ForwardUpdateDto forwardUpdateDto) {
         // 1. 获取当前用户信息
         UserInfo currentUser = getCurrentUserInfo();
         if (currentUser.getRoleId() != ADMIN_ROLE_ID) {
@@ -280,10 +305,24 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                 existForward.getForwardEngine() != null ? existForward.getForwardEngine() : "gost");
         if (targetEngine == null) return R.err("转发引擎仅支持 gost 或 nftables");
         updatedForward.setForwardEngine(targetEngine);
-        if (!repair && !tunnelChanged && !Objects.equals(updatedForward.getName(),existForward.getName())
+        updatedForward.setNftTargetFamily(null);
+        if ("nftables".equals(targetEngine)) {
+            try {
+                var selected = com.admin.service.nft.ChainPlanCompiler.forwardTargets(updatedForward.getRemoteAddr(),
+                        tunnel, forwardUpdateDto.getNftTargetFamily());
+                if (selected.hasDomain() && forwardUpdateDto.getNftTargetFamily() == null && existForward.getNftTargetFamily() != null) {
+                    selected = com.admin.service.nft.ChainPlanCompiler.forwardTargets(updatedForward.getRemoteAddr(),
+                            tunnel, existForward.getNftTargetFamily());
+                }
+                updatedForward.setNftTargetFamily(selected.storedFamily());
+            } catch (IllegalArgumentException e) { return R.err(e.getMessage()); }
+        }
+        if (!DomainDeployment.rechecking() && !repair && !tunnelChanged
+                && !Objects.equals(updatedForward.getName(),existForward.getName())
                 && Objects.equals(targetEngine,existForward.getForwardEngine())
                 && Objects.equals(targetEngine,existForward.getEffectiveEngine())
                 && Objects.equals(updatedForward.getRemoteAddr(),existForward.getRemoteAddr())
+                && Objects.equals(updatedForward.getNftTargetFamily(),existForward.getNftTargetFamily())
                 && Objects.equals(updatedForward.getStrategy(),existForward.getStrategy())
                 && Objects.equals(updatedForward.getProbeMode(),existForward.getProbeMode())
                 && Objects.equals(updatedForward.getUdpEchoPort(),existForward.getUdpEchoPort())
@@ -304,6 +343,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             pfDto.setInPort(updatedForward.getInPort());
             pfDto.setTargetHealth(ForwardTargetHealthConfig.read(updatedForward.getTargetHealthConfig()));
             pfDto.setRemoteAddr(updatedForward.getRemoteAddr());
+            pfDto.setNftTargetFamily(updatedForward.getNftTargetFamily());
             pfDto.setStrategy(updatedForward.getStrategy());
             pfDto.setInterfaceName(updatedForward.getInterfaceName());
             pfDto.setForwardEngine(targetEngine);
@@ -330,6 +370,10 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         if(unavailable!=null)return R.err(unavailable);
         if (engineDeploymentService != null && engineDeploymentService.awaitingConfirmation("forward", existForward.getId()))
             return R.err(202, "前次转发尚待确认，暂不能继续修改");
+        R check = "nftables".equals(targetEngine)
+                ? checkDomains(updatedForward, existForward, tunnel, userTunnel, nodeInfo.getInNode(), 0)
+                : DomainDeployment.withoutDomainCheck();
+        if (check != null) return check;
         if(!intents.claim(existForward.getId()))return R.err("该转发正在同步");
         try {
             boolean wasNft = "nftables".equals(existForward.getEffectiveEngine());
@@ -398,7 +442,8 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             updatedForward.setInFlow(null);
             updatedForward.setOutFlow(null);
             boolean saved=intents.finish(existForward,tunnel,userTunnel,token,()->update(updatedForward,
-                    new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>().eq("id",updatedForward.getId()).eq("status",-3).set(updatedForward.getOutPort()==null,"out_port",null)));
+                    new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>().eq("id",updatedForward.getId()).eq("status",-3).set(updatedForward.getOutPort()==null,"out_port",null)
+                            .set(updatedForward.getNftTargetFamily()==null, "nft_target_family", null)));
             if (saved && "nftables".equals(updatedForward.getEffectiveEngine()) && engineDeploymentService != null)
                 engineDeploymentService.recheckForwardDeadline(updatedForward);
             return saved?R.ok("端口转发更新成功"):R.err("授权或操作已变更，节点将同步暂停");
@@ -587,6 +632,16 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             String unavailable=preflight(null,tunnel,false);
             if(unavailable!=null)return R.err(unavailable);
         }
+        if (!pause && DomainDeployment.rechecking() && !"nftables".equals(forward.getEffectiveEngine()))
+            return DomainDeployment.withoutDomainCheck();
+        if (!pause && "nftables".equals(forward.getEffectiveEngine())) {
+            if (engineEligibilityService != null) {
+                var pf = nftPreflight(forward, owner);
+                if (!pf.isEligible()) return R.err(String.join("；", pf.getReasons()));
+            }
+            R check = checkDomains(forward, forward, tunnel, userTunnel, nodeInfo.getInNode(), 0);
+            if (check != null) return check;
+        }
         if(!intents.claim(id))return R.err("该转发正在同步");
         try {
         String token=pause?null:intents.begin(forward,tunnel,userTunnel,intents.end(forward,tunnel,userTunnel),forward);
@@ -606,15 +661,6 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                         .eq("id", id).eq("status", forward.getStatus()).set("status", 0));
                 return pausedOk ? R.ok("服务已" + operation) : R.err("更新状态失败");
             } else {
-                if (engineEligibilityService != null) {
-                    var pf = nftPreflight(forward, owner);
-                    if (!pf.isEligible()) {
-                        intents.finish(forward, tunnel, userTunnel, token, () -> update(
-                                new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
-                                        .eq("id", id).eq("status", -3).set("status", 0)));
-                        return R.err(pf.getReasons().isEmpty() ? "当前规则不满足 nftables 准入条件" : String.join("；", pf.getReasons()));
-                    }
-                }
                 forward.setStatus(FORWARD_STATUS_ACTIVE);
                 List<String> oldIds = engineDeploymentService.listResourceIds("forward", id, entryId);
                     R resumeRes = engineDeploymentService.deployOrdinaryForward(forward, tunnel, nodeInfo.getInNode(), "resume");
@@ -726,6 +772,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                 }
             }
 
+            boolean domain = "nftables".equals(forward.getEffectiveEngine()) && forward.getNftTargetFamily()!=null;
             List<String[]> parsedTargets = new ArrayList<>();
             if (!udpStun) {
                 for (String remoteAddress : forward.getRemoteAddr().split(",")) {
@@ -763,17 +810,18 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                 Node targetSource = outNode == null ? inNode : outNode;
                 String description = outNode == null ? "入口 → 目标（UDP 回显）" : "出口 → 目标（UDP 回显）";
                 int echoPort = normalizeUdpEchoPort(forward.getUdpEchoPort());
-                Set<String> seenHosts = new LinkedHashSet<>();
+                Map<String,String> seenHosts = new LinkedHashMap<>();
                 for (String[] target : parsedTargets) {
-                    seenHosts.add(target[0]);
+                    seenHosts.putIfAbsent(domain ? ForwardChainTargets.hostKey(target[0]) : target[0], target[0]);
                 }
-                for (String targetIp : seenHosts) {
+                for (String targetIp : seenHosts.values()) {
                     if (clock.getAsLong() >= deadline) {
                         truncated = true;
                         skippedCount++;
                         continue;
                     }
-                    results.add(probeUdpEcho(targetSource, targetIp, echoPort, forward.getInterfaceName(), description));
+                    results.add(domain ? diagnoseInstalled(forward,targetSource,targetIp,echoPort,true,description)
+                            : probeUdpEcho(targetSource, targetIp, echoPort, forward.getInterfaceName(), description));
                 }
             } else {
                 if (outNode != null) {
@@ -787,7 +835,9 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                         skippedCount++;
                         continue;
                     }
-                    results.add(performTcpPingDiagnosis(targetSource, target[0], Integer.parseInt(target[1]), description));
+                    int targetPort = Integer.parseInt(target[1]);
+                    results.add(domain ? diagnoseInstalled(forward,targetSource,target[0],targetPort,false,description)
+                            : performTcpPingDiagnosis(targetSource, target[0], targetPort, description));
                 }
             }
 
@@ -965,6 +1015,45 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
 
     private static int normalizeUdpEchoPort(Integer port) {
         return port != null && port >= 1 && port <= 65535 ? port : UDP_ECHO_PORT;
+    }
+
+    private DiagnosisResult diagnoseInstalled(Forward f, Node node, String host, int port, boolean echo, String description) {
+        DiagnosisResult result = newUdpDiagnosis(node,host,port,description);
+        result.setMessage("当前部署地址待核实，未取得有效探测结果");
+        String session = WebSocketServer.activeNftSessionId(node.getId());
+        if (session==null || !Objects.equals(f.getStatus(), 1) || f.getConfirmedRev()==null) return result;
+        var endpoints = Arrays.stream(f.getRemoteAddr().split(",")).map(String::trim).toList();
+        var owner = Map.of("kind","forward","id",f.getId());
+        var scope = JSONObject.of("owner",owner,"revision",f.getConfirmedRev(),"policyEpoch",f.getPolicyEpoch());
+        var request = new JSONObject(scope);
+        scope.put("family", f.getNftTargetFamily());
+        scope.put("targetIds",NftProbeScope.slots(endpoints,host,port,echo));
+        scope.put("echo",echo);
+        request.put("schema",2);
+        request.put("nodeId",node.getId());
+        request.put("sessionId",session);
+        request.put("host",host);
+        request.put("port",port);
+        request.put("target",scope);
+        request.put("timeoutMs",echo ? UDP_PROBE_TIMEOUT_MS : 3000);
+        if (echo) request.put("echoKey", UdpEchoKeyUtil.getEchoKey());
+        var response = WebSocketServer.send_msg(node.getId(), request, "NftDiagnoseTarget","nftDomainV1");
+        if (!session.equals(WebSocketServer.activeNftSessionId(node.getId())) || response==null ||
+                !Integer.valueOf(0).equals(response.getCode()) || !(response.getData() instanceof JSONObject data)
+                || data.getLongValue("addressVersion")<=0) return result;
+        if (!data.getBooleanValue("success")) {
+            result.setMessage("当前转发目标未响应");
+            result.setPacketLoss(100.0);
+            return result;
+        }
+        result.setSuccess(true);
+        result.setMessage(echo ? "当前转发目标 UDP 回显成功" : "当前转发目标 TCP 连接成功");
+        if (echo) result.setLatencyMs(data.getDoubleValue("latencyMs"));
+        else {
+            result.setAverageTime(data.getDoubleValue("averageTime"));
+            result.setPacketLoss(data.getDoubleValue("packetLoss"));
+        }
+        return result;
     }
 
     private DiagnosisResult probeUdpEcho(Node node, String targetHost, int echoPort, String interfaceName, String description) {
@@ -1482,6 +1571,14 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.admin.service.nft.EngineDeploymentService engineDeploymentService;
 
+    @Resource private DomainDeployment domains;
+
+    private R checkDomains(Forward candidate, Forward previous, Tunnel tunnel, UserTunnel grant, Node node, long recovery) {
+        if (domains == null) return null;
+        return domains.forward(candidate, previous, tunnel, grant, node, recovery);
+    }
+
+
     private static String normalizeForwardEngine(String raw, String fallback) {
         if (raw == null || raw.trim().isEmpty()) {
             return fallback;
@@ -1573,6 +1670,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         check.setTunnelId(desired.getTunnelId());
         check.setInPort(desired.getInPort());
         check.setRemoteAddr(desired.getRemoteAddr());
+        check.setNftTargetFamily(desired.getNftTargetFamily());
         check.setStrategy(desired.getStrategy());
         check.setInterfaceName(desired.getInterfaceName());
         check.setTargetHealth(ForwardTargetHealthConfig.read(desired.getTargetHealthConfig()));
@@ -1585,6 +1683,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
      * Strictly requires DB status==1 and effective_engine=='nftables', re-validates
      * full quota/tunnel/node eligibility, and executes atomic T1 -> RPC -> T2/T3.
      */
+    @SerializeNodePorts(boundedWait = true)
     public R autoRecoverExpiredNftForward(long forwardId,
             com.admin.service.nft.EngineLeaseRecoveryService.RecoveryProof proof) {
         if (proof == null || forwardId != proof.forwardId()) return R.err(409, "NOT_ELIGIBLE_STATE");
@@ -1624,6 +1723,8 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         if (engineDeploymentService == null) {
             return R.err("nftables 部署服务未就绪");
         }
+        R check = checkDomains(forward, forward, tunnel, grant, nodeInfo.getInNode(), proof.generation());
+        if (check != null) return check;
         return engineDeploymentService.autoRecoverOrdinaryForward(
                 forward, tunnel, nodeInfo.getInNode(), intents, grant, intents.end(forward, tunnel, grant), proof);
     }
@@ -1638,6 +1739,21 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         UserTunnel grant = getUserTunnel(current.getUserId(), desired.getTunnelId());
         if (grant == null && Objects.equals(owner.getRoleId(), ADMIN_ROLE_ID)) return true;
         return !invalidGrantLimiter(grant) && checkUserFlowLimits(current.getUserId(),dest).getCode() == 0;
+    }
+
+    public boolean rollbackUndelivered(Forward current, String autoOpId, long previousEpoch, boolean restoreGost,
+                                       java.util.function.BooleanSupplier cleanCandidate) {
+        if (!intents.claim(current.getId())) return false;
+        try {
+            var pending = intents.operation(current.getId());
+            Tunnel old = validateTunnel(current.getTunnelId());
+            if (old == null || pending == null || !Objects.equals(autoOpId, pending.engineOpId())) return false;
+            UserTunnel grant = getUserTunnel(current.getUserId(), current.getTunnelId());
+            return intents.rollbackUnappliedDeployment(current, old, grant, pending.token(), current.getDesiredRev(),
+                    current.getPolicyEpoch(), previousEpoch, restoreGost, cleanCandidate);
+        } finally {
+            intents.release(current.getId());
+        }
     }
 
     public boolean confirmRecovered(Forward current, Forward desired, long revision, long epoch, boolean creation, String autoOpId) {
@@ -1657,6 +1773,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                     .set("out_port",desired.getOutPort()).set("remote_addr",desired.getRemoteAddr()).set("strategy",desired.getStrategy())
                     .set("interface_name",desired.getInterfaceName()).set("target_health_config",desired.getTargetHealthConfig())
                     .set("probe_mode",desired.getProbeMode()).set("udp_echo_port",desired.getUdpEchoPort())
+                    .set("nft_target_family",desired.getNftTargetFamily())
                     .set("forward_engine","nftables").set("effective_engine","nftables").set("confirmed_rev",revision)
                     .set("status",recoveredStatus).set("updated_time",System.currentTimeMillis()));
             if (autoOpId != null) return intents.finishAutoRecover(current, tunnel, grant, pending.token(), revision, epoch, persist);
@@ -1683,7 +1800,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                 R cleaned = engineDeploymentService.retireAllForwards(id);
                 if (cleaned.getCode() != 0) return cleaned;
                 return update(new UpdateWrapper<Forward>().eq("id", id).eq("desired_rev", expectedRev)
-                        .eq("status",rule.getStatus()).eq("effective_engine","gost").set("forward_engine","gost"))
+                        .eq("status",rule.getStatus()).eq("effective_engine","gost").set("forward_engine","gost").set("nft_target_family", null))
                         ? R.ok() : R.err(409, "状态已变化");
             }
             if (!"nftables".equals(rule.getEffectiveEngine())) return R.err(409, "引擎状态已变化");
@@ -1717,6 +1834,21 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         Forward current = getById(id);
         if (current == null || !Objects.equals(current.getStatus(), -3) || op == null
                 || !op.switchesEngine() || !op.token().equals(token)) return R.err(409, "迁移状态已变化");
+        if (ForwardIntentService.RESTORE_NFT.equals(op.type())) {
+            Tunnel previous = validateTunnel(current.getTunnelId());
+            UserTunnel oldGrant = getUserTunnel(current.getUserId(), current.getTunnelId());
+            if (previous == null || !intents.canRestore(current, previous, oldGrant, token)) {
+                intents.cancelSwitch(current, op, false);
+                return R.err(409, "原授权已变化，已取消恢复");
+            }
+            NodeInfo oldNodes = getRequiredNodes(previous);
+            current.setStatus(1);
+            if (oldNodes.isHasError() || !mayRecover(current,current)) return R.err(202,"等待原节点满足恢复条件");
+            R checked = checkDomains(current,current,previous,oldGrant,oldNodes.getInNode(),0);
+            if (checked != null) return checked;
+            if (!intents.advanceSwitch(current,op,"deploy")) return R.err(202,"等待确认恢复操作");
+            return finishNftRollback(current,previous,oldGrant,oldNodes,token,R.err("原引擎切换未完成"));
+        }
         Forward target = intents.switchTarget(id, op);
         boolean restore = ForwardIntentService.RESTORE_GOST.equals(op.type());
         if (target == null || !Objects.equals(target.getId(), id)
@@ -1776,7 +1908,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                     .set("remote_addr", target.getRemoteAddr()).set("strategy", target.getStrategy())
                     .set("interface_name", target.getInterfaceName()).set("target_health_config", target.getTargetHealthConfig())
                     .set("probe_mode", target.getProbeMode()).set("udp_echo_port", target.getUdpEchoPort())
-                    .set("forward_engine", "gost").set("effective_engine", "gost")
+                    .set("forward_engine", "gost").set("effective_engine", "gost").set("nft_target_family", null)
                     .set("status", paused ? 0 : 1).set("updated_time", System.currentTimeMillis()));
             if (committed && !restore) engineDeploymentService.confirmGost("forward", id, fresh.getDesiredRev());
             return committed;
@@ -1792,16 +1924,26 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
                                     boolean restoring, R failure) {
         if (deleteOldGostServices(candidate, dest).getCode() != 0) return R.err(202, "等待候选监听清理确认");
         var op = intents.operation(current.getId());
+        boolean checkAgain = !restoring && (current.getNftTargetFamily()!=null ||
+                Objects.toString(current.getTargetHealthConfig(),"").contains("udpTargets"));
         if (op == null || !op.token().equals(token) || !op.switchesEngine()
-                || !intents.advanceSwitch(current, op, "deploy")) return R.err(202, "等待操作确认");
+                || !intents.advanceSwitch(current, op, checkAgain ? ForwardIntentService.RESTORE_NFT : "deploy"))
+            return R.err(202, "等待操作确认");
         if (restoring) return failure;
         if (switches != null) switches.stage("forward", current.getId(), "RESTORING_NFT");
+        // The previous listener is gone. The worker resumes this durable
+        // operation outside the failed GOST request, with a new DNS check.
+        if (checkAgain) return R.err(202, "GOST 部署失败，正在重新核实原域名转发");
         Tunnel old = validateTunnel(current.getTunnelId());
         UserTunnel grant = getUserTunnel(current.getUserId(), current.getTunnelId());
         if (old == null || !intents.canRestore(current, old, grant, token)) return failure;
         current.setStatus(1);
         NodeInfo nodes = getRequiredNodes(old);
         if (nodes.isHasError() || !mayRecover(current, current)) return failure;
+        return finishNftRollback(current, old, grant, nodes, token, failure);
+    }
+
+    private R finishNftRollback(Forward current, Tunnel old, UserTunnel grant, NodeInfo nodes, String token, R failure) {
         R rolled = engineDeploymentService.deployOrdinaryForward(current, old, nodes.getInNode(), "restore");
         if (rolled.getCode() == 202) return rolled;
         if (rolled.getCode() == 0 && intents.finish(current, old, grant, token, () ->

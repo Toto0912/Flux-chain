@@ -20,7 +20,7 @@ export function targetKey(address: string): string {
   const normalized = normalizeTarget(address);
   const colon = normalized.lastIndexOf(":");
   const host = normalized.slice(0, colon);
-  let key = host.startsWith("[") ? new URL("http://" + host).hostname : host.toLowerCase();
+  let key = host.startsWith("[") ? new URL("http://" + host).hostname : host.toLowerCase().replace(/\.$/, "");
   // URL serializes mapped IPv6 literals with two trailing hexadecimal words.
   const mapped = /^\[::ffff:([\da-f]+):([\da-f]+)\]$/.exec(key);
   if (mapped) {
@@ -42,6 +42,34 @@ export function validTarget(address: string): boolean {
   }
   const labels = host.endsWith(".") ? host.slice(0, -1) : host;
   return labels.length <= 253 && labels.split(".").every(part => /^[a-z\d]([a-z\d-]{0,61}[a-z\d])?$/i.test(part));
+}
+
+export type NftFamily = 4 | 6;
+
+export function nftTargetOptions(input: string, allowed: NftFamily[] = [4, 6], selected?: NftFamily) {
+  const keys = new Set<string>();
+  let domain = false;
+  let duplicate = false;
+  let error = "";
+  let options = allowed;
+  for (const address of input.split(/[,\r\n]+/).map(a => a.trim()).filter(Boolean)) {
+    if (!validTarget(address)) continue;
+    const key = targetKey(address);
+    const host = key.slice(0, key.lastIndexOf(":"));
+    if (keys.has(key)) duplicate = true;
+    keys.add(key);
+    if (host.startsWith("[") || /^[\d.]+$/.test(host)) {
+      options = options.filter(f => f === (host.startsWith("[") ? 6 : 4));
+    } else {
+      domain = true;
+      if (!/[a-z]/i.test(host)) error = "nftables 目标域名须至少包含一个英文字母";
+      if (host === "localhost" || host.endsWith(".localhost")) error = "目标不能使用 localhost 或其子域";
+    }
+  }
+  if (domain && duplicate) error = "请合并重复的目标地址和端口";
+  if (!options.length) error = "目标 IP 与监听地址的地址族不兼容";
+  const family = selected && options.includes(selected) ? selected : options[0];
+  return { domain, family: domain ? family : undefined, fixed: options.length === 1, error };
 }
 
 export function formatBytes(value: number, rate = false): string {

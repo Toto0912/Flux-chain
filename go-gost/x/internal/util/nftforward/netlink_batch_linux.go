@@ -704,22 +704,7 @@ func (r *batchRunner) prepareMappings(live *LiveFamilyState, diff *FamilyDiff) e
 		return err
 	}
 	for _, sw := range diff.DNATSwaps {
-		key := encodeMarkBytes(sw.Token)
-		pool := setEdit{set: sets[mapPoolVmap]}
-		if sw.AddPoolVmap != "" {
-			pool.add = []nftables.SetElement{{
-				Key:         key,
-				VerdictData: &expr.Verdict{Kind: expr.VerdictJump, Chain: sw.AddPoolVmap},
-			}}
-		}
-		if err := r.swap(
-			removeKey(sets[mapDNATIP], key, sw.DelDNATIP),
-			removeKey(sets[mapDNATPort], key, sw.DelDNATPort),
-			removeKey(sets[mapPoolVmap], key, sw.DelPoolVmap),
-			addKey(sets[mapDNATIP], key, sw.AddDNATIP, len(sw.AddDNATIP) > 0),
-			addKey(sets[mapDNATPort], key, sw.AddDNATPort, len(sw.AddDNATPort) > 0),
-			pool,
-		); err != nil {
+		if err := r.swap(dnatEdits(sets, sw)...); err != nil {
 			return err
 		}
 	}
@@ -817,14 +802,37 @@ func (r *batchRunner) swap(edits ...setEdit) error {
 	return r.flush()
 }
 
+func dnatEdits(sets map[string]*nftables.Set, sw TokenDNATSwap) []setEdit {
+	key := encodeMarkBytes(sw.Token)
+	pool := setEdit{set: sets[mapPoolVmap]}
+	if sw.AddPoolVmap != "" {
+		pool.add = []nftables.SetElement{{
+			Key:         key,
+			VerdictData: &expr.Verdict{Kind: expr.VerdictJump, Chain: sw.AddPoolVmap},
+		}}
+	}
+	return []setEdit{
+		removeKey(sets[mapDNATIP], key, sw.DelDNATIP),
+		removeKey(sets[mapDNATPort], key, sw.DelDNATPort),
+		removeKey(sets[mapPoolVmap], key, sw.DelPoolVmap),
+		addKey(sets[mapDNATIP], key, sw.AddDNATIP, len(sw.AddDNATIP) > 0),
+		addKey(sets[mapDNATPort], key, sw.AddDNATPort, len(sw.AddDNATPort) > 0),
+		pool,
+	}
+}
+
+func ingressEdits(sets map[string]*nftables.Set, pg PublishGroup) []setEdit {
+	return []setEdit{
+		{sets[mapIngressIP], keysToSetElems(pg.IngressIPDel), kvToSetElems(pg.IngressIPAdd)},
+		{sets[mapIngressAny], keysToSetElems(pg.IngressAnyDel), kvToSetElems(pg.IngressAnyAdd)},
+		{sets[mapMarkIP], keysToSetElems(pg.MarkIPDel), verdictKVToSetElems(pg.MarkIPAdd)},
+		{sets[mapMarkAny], keysToSetElems(pg.MarkAnyDel), verdictKVToSetElems(pg.MarkAnyAdd)},
+	}
+}
+
 func (r *batchRunner) publish(sets map[string]*nftables.Set, diff *FamilyDiff) error {
 	for _, pg := range diff.PublishGroups {
-		if err := r.queueGroup(256,
-			setEdit{sets[mapIngressIP], keysToSetElems(pg.IngressIPDel), kvToSetElems(pg.IngressIPAdd)},
-			setEdit{sets[mapIngressAny], keysToSetElems(pg.IngressAnyDel), kvToSetElems(pg.IngressAnyAdd)},
-			setEdit{sets[mapMarkIP], keysToSetElems(pg.MarkIPDel), verdictKVToSetElems(pg.MarkIPAdd)},
-			setEdit{sets[mapMarkAny], keysToSetElems(pg.MarkAnyDel), verdictKVToSetElems(pg.MarkAnyAdd)},
-		); err != nil {
+		if err := r.queueGroup(256, ingressEdits(sets, pg)...); err != nil {
 			return err
 		}
 	}
@@ -1103,13 +1111,10 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 	}
 	switch chainName {
 	case "pre_filter":
-		notInIngressIP := append(loadIPProtoPortExprs(family),
-			&expr.Lookup{SourceRegister: 1, SetName: ingressIP.Name, SetID: ingressIP.ID, Invert: true},
-		)
 		ipIngressLookup := append(append(matchLocalNewExprs(), loadIPProtoPortExprs(family)...),
 			&expr.Lookup{SourceRegister: 1, DestRegister: 1, IsDestRegSet: true, SetName: ingressIP.Name, SetID: ingressIP.ID},
 		)
-		anyIngressLookup := append(append(append(matchLocalNewExprs(), notInIngressIP...), loadProtoPortExprs()...),
+		anyIngressLookup := append(append(matchLocalNewExprs(), loadProtoPortExprs()...),
 			&expr.Lookup{SourceRegister: 1, DestRegister: 1, IsDestRegSet: true, SetName: ingressAny.Name, SetID: ingressAny.ID},
 		)
 		return [][]expr.Any{
@@ -1149,6 +1154,14 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 				&expr.Lookup{SourceRegister: 1, SetName: peerAllow.Name, SetID: peerAllow.ID, Invert: true},
 				&expr.Verdict{Kind: expr.VerdictDrop},
 			),
+			// Older kernels reject inverted lookups against maps. Finish this
+			// hook after a checked explicit match. A reserved address with no
+			// active ingress must still drop before the wildcard is considered.
+			append(ipIngressLookup, &expr.Verdict{Kind: expr.VerdictReturn}),
+			append(append(matchLocalNewExprs(), loadIPProtoPortExprs(family)...),
+				&expr.Lookup{SourceRegister: 1, SetName: managedIP.Name, SetID: managedIP.ID},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			),
 			// 6a. New flow hitting wildcard ingress (not explicit-IP) -> drop if in drop_set
 			append(append([]expr.Any(nil), anyIngressLookup...),
 				&expr.Lookup{SourceRegister: 1, SetName: dropSet.Name, SetID: dropSet.ID},
@@ -1166,16 +1179,9 @@ func buildBaseChainRules(family int, chainName string, sets map[string]*nftables
 				&expr.Lookup{SourceRegister: 1, SetName: peerAllow.Name, SetID: peerAllow.ID, Invert: true},
 				&expr.Verdict{Kind: expr.VerdictDrop},
 			),
-			// 7. New flow hitting paused/prepared/draining-only explicit-IP managed port
-			append(append(matchLocalNewExprs(), loadIPProtoPortExprs(family)...),
-				&expr.Lookup{SourceRegister: 1, SetName: managedIP.Name, SetID: managedIP.ID},
-				&expr.Lookup{SourceRegister: 1, SetName: ingressIP.Name, SetID: ingressIP.ID, Invert: true},
-				&expr.Verdict{Kind: expr.VerdictDrop},
-			),
-			// 8. New flow hitting paused/prepared/draining-only wildcard managed port
-			append(append(append(matchLocalNewExprs(), notInIngressIP...), loadProtoPortExprs()...),
+			append(anyIngressLookup, &expr.Verdict{Kind: expr.VerdictReturn}),
+			append(append(matchLocalNewExprs(), loadProtoPortExprs()...),
 				&expr.Lookup{SourceRegister: 1, SetName: managedAny.Name, SetID: managedAny.ID},
-				&expr.Lookup{SourceRegister: 1, SetName: ingressAny.Name, SetID: ingressAny.ID, Invert: true},
 				&expr.Verdict{Kind: expr.VerdictDrop},
 			),
 		}
@@ -1294,4 +1300,33 @@ func verdictKVToSetElems(kvs []VerdictElemKV) []nftables.SetElement {
 		})
 	}
 	return out
+}
+
+// Only unreferenced pool objects can be prepared in advance. Nothing visible
+// to new flows changes until this single, size-checked netlink transaction.
+func (r *batchRunner) publishDomain(live *LiveFamilyState, d *FamilyDiff, check func() error) error {
+	for _, pool := range d.CreatePools {
+		if live.PoolVmap[pool.Token] == pool.Chain {
+			return fmt.Errorf("incomplete live pool")
+		}
+	}
+	if err := r.createObjects(live, &FamilyDiff{CreatePools: d.CreatePools}); err != nil {
+		return err
+	}
+	sets := live.Sets
+	edits := []setEdit{
+		{sets[mapDNATIP], keysToSetElems(d.DNATIPDel), kvToSetElems(d.DNATIPAdd)},
+		{sets[mapDNATPort], keysToSetElems(d.DNATPortDel), kvToSetElems(d.DNATPortAdd)},
+		{sets[mapPoolVmap], keysToSetElems(d.PoolVmapDel), verdictKVToSetElems(d.PoolVmapAdd)},
+	}
+	for _, s := range d.DNATSwaps {
+		edits = append(edits, dnatEdits(sets, s)...)
+	}
+	for _, p := range d.PublishGroups {
+		edits = append(edits, ingressEdits(sets, p)...)
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	return r.swap(edits...)
 }

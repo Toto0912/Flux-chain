@@ -41,11 +41,12 @@ public class ForwardIntentService {
     public static final String TO_GOST = "switch_gost";
     public static final String OPEN_GOST = "open_gost";
     public static final String RESTORE_GOST = "restore_gost";
+    public static final String RESTORE_NFT = "restore_nft";
 
     public record End(long entry,Long exit,String name) {}
     public record Operation(String token, End previous, End candidate, int remaining, String type, String engineOpId) {
         public boolean switchesEngine() {
-            return TO_GOST.equals(type) || OPEN_GOST.equals(type) || RESTORE_GOST.equals(type);
+            return TO_GOST.equals(type) || OPEN_GOST.equals(type) || RESTORE_GOST.equals(type) || RESTORE_NFT.equals(type);
         }
 
         public Operation(String token, End previous, End candidate, int remaining, String type) {
@@ -361,6 +362,17 @@ public class ForwardIntentService {
     public boolean rollbackFailedAutoRecover(Forward rule, Tunnel dest, UserTunnel grant, String token,
                                              long expectedRev, long expectedEpoch, long previousEpoch,
                                              BooleanSupplier rollbackEngineRows) {
+        return rollbackUnappliedDeployment(rule, dest, grant, token, expectedRev, expectedEpoch,
+                previousEpoch, false, rollbackEngineRows);
+    }
+
+    // The same locked transition is used after a complete absence proof.
+    // Never open a listener here. A GOST handoff keeps its original snapshot
+    // and goes through the switch worker's authorization and port checks.
+    @Transactional
+    public boolean rollbackUnappliedDeployment(Forward rule, Tunnel dest, UserTunnel grant, String token,
+                                               long expectedRev, long expectedEpoch, long previousEpoch,
+                                               boolean restoreGost, BooleanSupplier rollbackEngineRows) {
         lockOwner(rule.getUserId());
         List<java.util.Map<String, Object>> locked = db.queryForList(
                 "SELECT status, desired_rev, policy_epoch FROM forward WHERE id=? AND user_id=? FOR UPDATE",
@@ -375,8 +387,20 @@ public class ForwardIntentService {
                 || op == null || !Objects.equals(token, op.token()) || !"deploy".equals(op.type())) {
             return false;
         }
-        if (!rollbackEngineRows.getAsBoolean()) throw new IllegalStateException("自动恢复候选资源回滚失败");
-        int restoredStatus = eligible(rule, dest, grant) ? 1 : -2;
+        boolean allowed = eligible(rule, dest, grant) && Objects.equals(op.previous(), end(rule, dest, grant));
+        Forward saved = restoreGost && allowed ? switchTarget(rule.getId(), op) : null;
+        if (restoreGost && allowed && (saved == null || !Objects.equals(saved.getId(), rule.getId())
+                || !Objects.equals(saved.getUserId(), rule.getUserId()) || !"gost".equals(saved.getEffectiveEngine())
+                || !Objects.equals(saved.getStatus(), 1))) return false;
+        if (!rollbackEngineRows.getAsBoolean()) throw new IllegalStateException("候选资源回滚失败");
+        if (saved != null) {
+            saved.setDesiredRev(expectedRev);
+            if (db.update("UPDATE forward_operation SET operation_type=?, switch_config=? WHERE forward_id=? AND token=? AND operation_type='deploy'",
+                    RESTORE_GOST, com.alibaba.fastjson2.JSON.toJSONString(saved), rule.getId(), token) != 1)
+                throw new IllegalStateException("原引擎恢复任务已变化");
+            return true;
+        }
+        int restoredStatus = allowed ? 1 : -2;
         int updated = db.update("UPDATE forward SET status=?, policy_epoch=? WHERE id=? AND status=-3 AND desired_rev=? AND policy_epoch=?",
                 restoredStatus, previousEpoch, rule.getId(), expectedRev, expectedEpoch);
         if (updated != 1 || db.update("DELETE FROM forward_operation WHERE forward_id=? AND token=?", rule.getId(), token) != 1) {

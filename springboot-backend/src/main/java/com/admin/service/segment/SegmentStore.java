@@ -1,6 +1,8 @@
 package com.admin.service.segment;
 
 import com.admin.common.lang.R;
+import com.admin.common.utils.ForwardChainTargets;
+import com.admin.common.utils.NftProbeScope;
 import com.admin.common.utils.WebSocketServer;
 import com.admin.entity.ForwardChain;
 import com.alibaba.fastjson2.*;
@@ -70,13 +72,19 @@ public final class SegmentStore {
         long sampledAt,
         long meanNanos,
         Map<Long, String> sessions,
+        Map<String, NftProbeScope.Stamp> stamps,
+        Map<String, SegmentRound.Sample> readings,
         FifoExit fifo,
         byte[] body,
         SampleIndex samples,
         ControlComparison.Totals comparisons
     ) {
+        boolean changed() {
+            return stamps.values().stream().anyMatch(NftProbeScope.Stamp::changed);
+        }
+
         int bytes() {
-            return body.length + samples.bytes;
+            return body.length + samples.bytes + 160 * readings.size() + 192 * stamps.size();
         }
     }
 
@@ -126,8 +134,8 @@ public final class SegmentStore {
     }
 
     public synchronized boolean needsFirstRound(ForwardChain c) {
-        latest(c.getId());
-        return !deployments.containsKey(c.getId());
+        var s = latest(c.getId());
+        return !deployments.containsKey(c.getId()) || s != null && s.changed();
     }
 
     // Invalid deployments have still used their scheduled attempt. Drop any old success
@@ -147,12 +155,15 @@ public final class SegmentStore {
             rounds.merge(id, 1, Integer::sum)
         );
         if (previous != null) round.estimateDuration(previous.meanNanos);
+        if (previous != null && previous.changed() && previous.sessions.equals(round.sessions))
+            round.reuseUnchanged(previous.stamps,previous.readings);
         active.put(id, round);
         return round;
     }
 
     public synchronized void finish(SegmentRound round) {
-        if (round != null) active.remove(round.chain.getId(), round);
+        if (round != null && active.remove(round.chain.getId(), round) && !round.addressesCurrent())
+            deployments.remove(round.chain.getId());
     }
 
     private String state(ForwardChain c, Snapshot s) {
@@ -168,16 +179,31 @@ public final class SegmentStore {
         m.put("state", state(c, s));
         m.put("effectivePlan", s == null ? "segmented" : s.mode);
         if (s != null) {
-            m.put("snapshotId", s.id);
-            m.put("finishedAt", s.at);
+            if (s.changed()) {
+                m.put("state", "WAITING");
+                m.put("dnsRefreshing", true);
+                m.put("serverTime", clock.getAsLong());
+                m.put("confirmedRev", c.getConfirmedRev());
+            } else {
+                m.put("snapshotId", s.id);
+                m.put("finishedAt", s.at);
+            }
             var exit = s.fifo;
             // A list and a detail request can complete out of order. Date the
             // selection even when it was withdrawn from the same snapshot.
             if (exit != null) m.put("serverTime", clock.getAsLong());
             if (exit != null && Objects.equals(c.getStatus(), 1) && c.getPendingOperation() == null) {
                 String address = WebSocketServer.fifoTarget(exit.node, s.sessions.get(exit.node), exit.service);
-                if (address != null && exit.columns.containsKey(address)) {
-                    m.put("fifoTarget", Map.of("address", address, "targetRef", exit.columns.get(address)));
+                if (address != null) {
+                    try {
+                        String key = ForwardChainTargets.endpointKey(address);
+                        exit.columns.forEach((label, column) -> {
+                            if (ForwardChainTargets.endpointKey(label).equals(key))
+                                m.put("fifoTarget", Map.of("address", label, "targetRef", column));
+                        });
+                    } catch (IllegalArgumentException | IndexOutOfBoundsException invalid) {
+                        // Ignore an unrecognized address reported by a legacy node.
+                    }
                 }
             }
         }
@@ -198,12 +224,12 @@ public final class SegmentStore {
         out.putIfAbsent("serverTime", clock.getAsLong());
         out.put("lastBusinessTarget", business);
         if (snapshot != null) {
-            if (s == null || !s.id.equals(snapshot)) return R.err("快照已更换，请刷新拓扑");
+            if (s == null || out.getBooleanValue("dnsRefreshing") || !s.id.equals(snapshot)) return R.err("快照已更换，请刷新拓扑");
             if (cursor != null && cursor < 0) return R.err("分页参数无效");
             int start = Objects.requireNonNullElse(cursor, 0);
             int total = s.samples.read(logical, start, out);
             if (start > total) return R.err("分页参数无效");
-        } else if (s != null) {
+        } else if (s != null && !out.getBooleanValue("dnsRefreshing")) {
             if (s.id.equals(known)) out.put("unchanged", true);
             else {
                 out.putAll(JSON.parseObject(s.body));
@@ -213,7 +239,7 @@ public final class SegmentStore {
             out.put("protocol", c.getProtocol());
             out.put("probeMode", c.getProbeMode());
             out.put("strategy", c.getStrategy());
-            out.put("warnings", List.of("等待探测"));
+            out.put("warnings", List.of(out.getBooleanValue("dnsRefreshing") ? "出口地址已变化，正在补测" : "等待探测"));
             try {
                 var graph = new ChainProbePlanner(c, "入口");
                 out.put("vertices", graph.vertices);
@@ -225,6 +251,7 @@ public final class SegmentStore {
                     return R.ok(out);
                 }
                 var chosen = selection(c, graph, null);
+                if (s != null) refreshingEdges(s, graph, out);
                 out.put("selected", chosen);
                 if (chosen.getBooleanValue("pending") && Objects.equals(1, c.getStatus())) out.put("state", "PENDING");
                 out.put(
@@ -241,6 +268,36 @@ public final class SegmentStore {
             }
         }
         return R.ok(out);
+    }
+
+    // Keep the confirmed route visible during remeasurement. Only references
+    // from the old graph are reusable. The old page cursor and end-to-end
+    // verification no longer identify the live set of exit addresses.
+    private static void refreshingEdges(Snapshot previous, ChainProbePlanner graph, JSONObject out) {
+        var outdated = new HashSet<String>();
+        previous.stamps.forEach((id, stamp) -> {
+            var edge = graph.edges.get(id);
+            if (edge != null && stamp.changed()) outdated.add(edge.logicalEdgeId());
+        });
+        var body = JSON.parseObject(previous.body);
+        var edges = body.getJSONArray("edges");
+        if (edges != null) {
+            for (int i = 0; i < edges.size(); i++) {
+                var e = edges.getJSONObject(i);
+                if (outdated.contains(e.getString("id"))) {
+                    edges.set(i, JSONObject.of("id",e.getString("id"),"from",e.getString("from"),
+                            "to",e.getString("to"),"state","UNKNOWN"));
+                }
+            }
+            out.put("edges",edges);
+        }
+        var samples = body.getJSONArray("samples");
+        if (samples != null) {
+            samples.removeIf(row -> outdated.contains(((JSONObject) row).getString("logicalEdgeId")));
+            out.put("samples",samples);
+            out.put("sampleCount",samples.size());
+        }
+        out.put("paths",graph.paths);
     }
 
     private static JSONObject savedSample(JSONArray samples, List<String> targets, int column) {
@@ -297,7 +354,7 @@ public final class SegmentStore {
                 selected.put("verifiedAt", actual.at());
                 selected.put("state", actual.state());
             }
-        } else if (!pending && !graph.invalid) {
+        } else if (!pending && !graph.invalid && (graph.stun || !NftProbeScope.required(c))) {
             // A coverage row stores an average. Only display the reading for the named target.
             var sample = savedSample(samples, graph.targets, t);
             Double ms = path.getDouble("activeTargetLatency");
@@ -535,6 +592,8 @@ public final class SegmentStore {
                 r.sampledAt > 0 ? r.sampledAt : finished,
                 r.meanTaskNanos(),
                 sessions,
+                Map.copyOf(r.stamps),
+                r.stamps.isEmpty() ? Map.of() : Map.copyOf(r.samples),
                 fifo,
                 body,
                 sampleIndex,

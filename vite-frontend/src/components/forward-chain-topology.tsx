@@ -2,10 +2,13 @@ import { useEffect, useMemo, useRef, useState, useId } from "react";
 import { Modal, ModalBody, ModalContent, ModalHeader } from "@heroui/modal";
 
 import { getChainTopology } from "@/api";
+import { targetKey, validTarget } from "@/utils/fields";
 import "./forward-chain-topology.css";
 
 type FifoTarget = { address: string; targetRef: string };
 export type ChainTopologySummary = {
+  dnsRefreshing?: boolean;
+  confirmedRev?: number;
   snapshotId?: string;
   state: string;
   effectivePlan: "segmented" | "full";
@@ -148,6 +151,12 @@ export function ChainTopology({
   const [retry, reload] = useState(0);
   const visible = useVisible();
   const stamp = chain.topologySummary;
+  // A detail request can already contain the completed re-probe while the
+  // previous list is still waiting. Never revive data older than that notice.
+  const waitingForDetail = stamp?.dnsRefreshing && snapshot?.snapshotId && (
+    !stamp.serverTime || !snapshot.serverTime || snapshot.serverTime < stamp.serverTime ||
+    (stamp.confirmedRev != null && stamp.confirmedRev !== snapshot.confirmedRev)
+  );
   const known = useRef<string>();
   const title = useRef<HTMLSpanElement>(null);
   const refresh = () => {
@@ -184,6 +193,9 @@ export function ChainTopology({
     chain.id,
     stamp?.snapshotId,
     stamp?.state,
+    stamp?.dnsRefreshing,
+    stamp?.dnsRefreshing ? stamp.serverTime : undefined,
+    stamp?.confirmedRev,
     stamp?.snapshotId ? "" : chain.pathsJson,
     visible,
     retry,
@@ -205,7 +217,7 @@ export function ChainTopology({
           </span>
           <span className="fc-chain">{chain.name}</span>
         </ModalHeader>
-        {error || !snapshot ? (
+        {error || !snapshot || waitingForDetail ? (
           <ModalBody>
             {error ? (
               <div role="alert">
@@ -229,6 +241,12 @@ export function ChainTopology({
       </ModalContent>
     </Modal>
   );
+}
+
+function configuredLabel(targets: string[] | undefined, address?: string | null) {
+  if (!address || !validTarget(address)) return undefined;
+  const key = targetKey(address);
+  return targets?.find(t => validTarget(t) && targetKey(t) === key);
 }
 
 function Icon({ kind }: { kind: string }) {
@@ -323,7 +341,7 @@ function TopologyView({
   // A newer list may change or withdraw the exit choice. Keep the detail
   // snapshot stable so a list poll cannot restart failed pagination.
   const fifoTarget =
-    stamp?.snapshotId &&
+    (stamp?.snapshotId || stamp?.dnsRefreshing) &&
     stamp.snapshotId === d.snapshotId &&
     (stamp.serverTime ?? 0) > (d.serverTime ?? 0)
       ? stamp.fifoTarget
@@ -334,9 +352,9 @@ function TopologyView({
     !sel?.pending &&
     d.state !== "PAUSED" &&
     fifoTarget &&
-    d.business.includes(fifoTarget.address) &&
+    configuredLabel(d.business, fifoTarget.address) &&
     d.targets?.some((_, i) => fifoTarget.targetRef === "T" + (i + 1))
-      ? fifoTarget
+      ? { ...fifoTarget, address: configuredLabel(d.business, fifoTarget.address) }
       : undefined;
   // The exit can switch independently of the last full-path measurement.
   const measuredTarget = sel?.targetRef || "T1";
@@ -509,7 +527,7 @@ function TopologyView({
   const failed = reading?.state === "DOWN";
   const businessTarget = multiple
     ? d.strategy === "latency"
-      ? sel?.activeTarget
+      ? configuredLabel(d.business, sel?.activeTarget)
       : fifo?.address
     : d.business?.[0];
   const sampleOnly =
@@ -764,7 +782,7 @@ function TopologyView({
         d.probeMode !== "udp_stun" && (
           <p>主备目标待出口确认，末段仅显示探测结果。</p>
         )}
-      {rotating && <p>最近业务目标　{business || "暂无业务目标记录"}</p>}
+      {rotating && <p>最近业务目标　{configuredLabel(d.business, business) || "暂无业务目标记录"}</p>}
       {leaseAlert || stale || d.degradedReason || d.warnings?.length || sel?.pending ? (
         <p className="fc-alert" role="status">
           {[
@@ -886,7 +904,8 @@ function TopologyView({
                       (b.x - dx) +
                       " " +
                       b.y;
-                  const active = chosen && state === "UP";
+                  const active = chosen && (state === "UP" ||
+                    (d.dnsRefreshing && state === "UNKNOWN" && !sel?.pending));
                   const candidateColor = adjacent
                     ? "var(--fc-focus)"
                     : "var(--fc-line)";
@@ -909,7 +928,7 @@ function TopologyView({
                         stroke={
                           state === "DOWN"
                             ? "var(--fc-red)"
-                            : state === "UNKNOWN"
+                            : state === "UNKNOWN" && !active
                               ? "var(--fc-muted)"
                               : active
                                 ? a.y === b.y ||

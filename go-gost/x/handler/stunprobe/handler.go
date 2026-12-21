@@ -2,12 +2,16 @@ package stunprobe
 
 import (
 	"context"
-	"github.com/go-gost/x/internal/util/segment"
+	"encoding/json"
+	"errors"
 	"net"
+	"strconv"
 	"strings"
 
 	"github.com/go-gost/core/handler"
 	md "github.com/go-gost/core/metadata"
+	"github.com/go-gost/x/internal/util/nftforward"
+	"github.com/go-gost/x/internal/util/segment"
 	"github.com/go-gost/x/internal/util/stunprobe"
 	mdutil "github.com/go-gost/x/metadata/util"
 	"github.com/go-gost/x/registry"
@@ -18,6 +22,7 @@ func init() {
 }
 
 type probeHandler struct {
+	domains     []nftforward.ProbeTarget
 	service     string
 	nextHop     string
 	echoTarget  string
@@ -43,6 +48,22 @@ func (h *probeHandler) Init(metadata md.Metadata) error {
 			h.echoTargets = append(h.echoTargets, trimmed)
 		}
 	}
+	h.domains = nil
+	if raw := mdutil.GetString(metadata, "nftDomainTargets"); raw != "" {
+		family := mdutil.GetInt(metadata, "echoFamily")
+		if len(h.echoTargets) == 0 && h.echoTarget != "" {
+			h.echoTargets = []string{h.echoTarget}
+		}
+		if h.nextHop != "" || family != 4 && family != 6 || json.Unmarshal([]byte(raw), &h.domains) != nil ||
+			len(h.domains) < 1 || len(h.domains) > 4 || len(h.domains) != len(h.echoTargets) {
+			return errors.New("invalid echo deployment")
+		}
+		for _, t := range h.domains {
+			if t.Service == "" || t.Service+"_stun" != h.service || !t.Echo || t.Owner.Kind != "chain" || t.Family != family || len(t.IDs) == 0 {
+				return errors.New("invalid echo column")
+			}
+		}
+	}
 	key, err := stunprobe.ParseKey(mdutil.GetString(metadata, "fluxchainStunKey"))
 	if err != nil {
 		return err
@@ -59,6 +80,27 @@ func (h *probeHandler) Init(metadata md.Metadata) error {
 		}
 	}
 	return nil
+}
+
+func (h *probeHandler) lookup(index int, configured string) (string, func() bool, error) {
+	if index < 0 || index >= len(h.domains) {
+		return "", nil, errors.New("invalid echo index")
+	}
+	host, raw, err := net.SplitHostPort(configured)
+	if err != nil {
+		return "", nil, err
+	}
+	port, err := strconv.Atoi(raw)
+	if err != nil {
+		return "", nil, err
+	}
+	q := h.domains[index]
+	coord := nftforward.DefaultCoordinator()
+	ip, valid, err := coord.BindEchoTarget(q, host, port)
+	if err != nil {
+		return "", nil, err
+	}
+	return net.JoinHostPort(ip, raw), valid, nil
 }
 
 func (h *probeHandler) Handle(ctx context.Context, conn net.Conn, _ ...handler.HandleOption) error {
@@ -81,7 +123,11 @@ func (h *probeHandler) Handle(ctx context.Context, conn net.Conn, _ ...handler.H
 		}
 		return err
 	}
-	reply, err := stunprobe.RelayTargets(ctx, h.nextHop, h.echoTargets, h.echoTarget, packet[:n], h.key, h.echoKey)
+	var lookup stunprobe.TargetLookup
+	if len(h.domains) > 0 {
+		lookup = h.lookup
+	}
+	reply, err := stunprobe.RelayCheckedTargets(ctx, h.nextHop, h.echoTargets, h.echoTarget, packet[:n], h.key, h.echoKey, lookup)
 	if err != nil || reply == nil {
 		return err
 	}

@@ -37,6 +37,9 @@ export function EnginePreflight({ request, chain = false }: { request: Request |
     title={`${chain ? "全链路 " : ""}nftables 预检${r.eligible ? "通过" : "未通过"}${cost}`}
     description={<div className="space-y-1 text-xs">
       <p>计费口径：{r.billingBasis || (chain ? "仅在入口按协议与方向统计链路流量" : "入口 IP 报文字节（含协议头）")}</p>
+      {r.requiresDomain && <p>{chain ? "由出口节点" : "由入口节点"}解析{r.domainTargets && r.nftTargetFamily ? "，目标地址族 IPv" + r.nftTargetFamily : "独立回显域名"}
+        {r.affectedNodes?.filter(n => n.role === (chain ? "exit" : "forward")).map(n => n.nodeName).filter(Boolean).map(name => " · " + name).join("")}
+      </p>}
       {r.reasons?.length > 0 && <ul className="list-disc pl-4">
         {r.reasons.map((reason, i) => <li key={i}>{reason}</li>)}
       </ul>}

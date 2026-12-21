@@ -110,6 +110,8 @@ public class ForwardWithTunnelDto {
 
     private String forwardEngine;
 
+    private Integer nftTargetFamily;
+
     private String effectiveEngine;
 
     private Long desiredRev;

@@ -116,10 +116,11 @@ type WebSocketReporter struct {
 	seenControl     map[string]int64
 	protocolSession string
 
-	connMutex              sync.Mutex        // 新增：连接状态锁
-	aesCrypto              *crypto.AESCrypto // 新增：AES加密器
-	probeDispatcher        *boundedProbeDispatcher
-	nftControl, nftChanges *boundedProbeDispatcher
+	connMutex                             sync.Mutex        // 新增：连接状态锁
+	aesCrypto                             *crypto.AESCrypto // 新增：AES加密器
+	probeDispatcher                       *boundedProbeDispatcher
+	nftControl, nftChecks, nftDiagnostics *boundedProbeDispatcher
+	nftChanges                            *changeDispatcher
 }
 
 // NewWebSocketReporter 创建一个新的WebSocket报告器
@@ -146,7 +147,10 @@ func NewWebSocketReporter(serverURL string, secret string) *WebSocketReporter {
 
 		aesCrypto:       aesCrypto,
 		probeDispatcher: newBoundedProbeDispatcher(ctx, 16),
-		nftControl:      newBoundedProbeDispatcher(ctx, 4), nftChanges: newBoundedProbeDispatcher(ctx, 1),
+		nftControl:      newBoundedProbeDispatcher(ctx, 4),
+		nftChanges:      &changeDispatcher{ctx: ctx, wait: 200 * time.Millisecond},
+		nftChecks:       newBoundedProbeDispatcher(ctx, 2),
+		nftDiagnostics:  newBoundedProbeDispatcher(ctx, 2),
 	}
 }
 
@@ -233,6 +237,9 @@ func (w *WebSocketReporter) connect() (*websocket.Conn, error) {
 		w.protocolSession = sid
 		if nid > 0 && sid != "" {
 			nftforward.DefaultCoordinator().ResetSession(nid, sid)
+			if seconds, parseErr := strconv.Atoi(handshake.Header.Get("X-FluxChain-Nft-Dns-Refresh")); parseErr == nil {
+				nftforward.DefaultCoordinator().SetDNSInitial(sid, seconds)
+			}
 		} else {
 			w.protocolSession = ""
 		}
@@ -255,7 +262,7 @@ func (w *WebSocketReporter) handleConnection(conn *websocket.Conn) {
 		nftforward.DefaultCoordinator().ResetSession(0, "")
 	}()
 	// 主发送循环
-	var previousTargets, previousFIFO map[string]string
+	var previousTargets, previousFIFO, previousVersions map[string]string
 	var refreshFIFO time.Time
 	var refreshCap time.Time
 	ticker := time.NewTicker(w.pingInterval)
@@ -295,6 +302,11 @@ func (w *WebSocketReporter) handleConnection(conn *websocket.Conn) {
 			// Renew unchanged selections too, so a stalled reporter cannot leave
 			// a permanent confirmation in the panel.
 			renew := time.Now().After(refreshFIFO)
+			currentVersions := nftforward.DefaultCoordinator().DomainVersions()
+			if err := w.reportTargetChanges("chainDomainVersions", previousVersions, currentVersions, renew); err != nil {
+				return
+			}
+			previousVersions = currentVersions
 			if err := w.reportTargetChanges("chainFifoTargets", previousFIFO, fifo, renew); err != nil {
 				return
 			}
@@ -517,24 +529,33 @@ func (w *WebSocketReporter) acceptControl(cmd CommandMessage) bool {
 	return true
 }
 
-// Keep configuration commands on the ordered reader, but run slow diagnostics
-// separately with bounded admission so pause/update/delete remain responsive.
+// Keep slow diagnostics separate from deployment preflight and lease control.
 func (w *WebSocketReporter) dispatchCommand(cmd CommandMessage) {
+	busy := func() {
+		w.sendResponse(CommandResponse{Type: cmd.Type + "Response", RequestId: cmd.RequestId, ErrorKind: "BUSY", Success: false, Message: "节点配置任务繁忙"})
+	}
 	var worker *boundedProbeDispatcher
 	switch cmd.Type {
 	case "SetProtocol":
 		w.connMutex.Lock()
 		cmd.protocolSession = w.protocolSession
 		w.connMutex.Unlock()
-		worker = w.nftChanges
+		fallthrough
+	case "NftUpdateRuntimeConfig", "NftPreparePlan", "NftActivatePlan", "NftRetirePlan", "NftInspectPlan", "NftAbortPlan":
+		if !w.nftChanges.trySubmit(func() { w.routeCommand(cmd) }, busy) {
+			busy()
+		}
+		return
 	case "NftRenewLease", "NftFenceService", "NftClockSync":
 		worker = w.nftControl
-	case "NftPreparePlan", "NftActivatePlan", "NftRetirePlan", "NftInspectPlan", "NftAbortPlan":
-		worker = w.nftChanges
+	case "NftCheckDomainTargets":
+		worker = w.nftChecks
+	case "NftDomainStatus", "NftDiagnoseTarget":
+		worker = w.nftDiagnostics
 	}
 	if worker != nil {
 		if !worker.trySubmit(func() { w.routeCommand(cmd) }) {
-			w.sendResponse(CommandResponse{Type: cmd.Type + "Response", RequestId: cmd.RequestId, ErrorKind: "BUSY", Success: false, Message: "节点配置任务繁忙"})
+			busy()
 		}
 		return
 	}
@@ -683,6 +704,42 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 		response.Data = rep
 		if err == nil {
 			_ = w.sendReport(map[string]any{"nftCapability": rep})
+		}
+	case "NftDomainStatus", "NftDiagnoseTarget":
+		response.Type = cmd.Type + "Response"
+		raw, e := json.Marshal(cmd.Data)
+		if e != nil {
+			err = errors.New("invalid domain request")
+			break
+		}
+		if cmd.Type == "NftDomainStatus" {
+			var q nftforward.DomainQuery
+			if err = json.Unmarshal(raw, &q); err == nil {
+				response.Data, err = nftforward.DefaultCoordinator().DomainStatus(q)
+			}
+		} else {
+			var r nftforward.DiagnosticRequest
+			if err = json.Unmarshal(raw, &r); err == nil {
+				response.Data, err = nftforward.DefaultCoordinator().Diagnose(w.ctx, r)
+			}
+		}
+	case "NftCheckDomainTargets":
+		response.Type = cmd.Type + "Response"
+		var check nftforward.DomainCheck
+		data, decode := json.Marshal(cmd.Data)
+		if decode != nil || json.Unmarshal(data, &check) != nil {
+			err = errors.New("invalid DNS check")
+		} else {
+			response.Data = nftforward.DefaultCoordinator().CheckDomainTargets(w.ctx, check)
+		}
+	case "NftUpdateRuntimeConfig":
+		response.Type = cmd.Type + "Response"
+		var config nftforward.RuntimeConfig
+		data, decode := json.Marshal(cmd.Data)
+		if decode != nil || json.Unmarshal(data, &config) != nil {
+			err = errors.New("invalid runtime configuration")
+		} else {
+			response.Data, err = nftforward.DefaultCoordinator().UpdateRuntimeConfig(config)
 		}
 	case "NftClockSync":
 		response.Type = "NftClockSyncResponse"
@@ -1220,7 +1277,7 @@ func StartWebSocketReporterWithConfig(addr string, secret string, http int, tls 
 	return reporter
 }
 
-const probeCapabilities = "&protocolStateV1=1&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1&chainSegmentProbeV1=1&localAck=1&targetProbe=1&segment_tcp=1&segment_udp=1&segment_tls=1&segment_quic=1&nftPlanV1=1&nftPlanV2=1&nftUsageV1=1&nftProbeV1=1&nftCapV1=1&nftLeaseV2=1"
+const probeCapabilities = "&protocolStateV1=1&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1&chainSegmentProbeV1=1&localAck=1&targetProbe=1&segment_tcp=1&segment_udp=1&segment_tls=1&segment_quic=1&nftPlanV1=1&nftPlanV2=1&nftUsageV1=1&nftProbeV1=1&nftCapV1=1&nftLeaseV2=1&nftDomainV1=1"
 
 func (w *WebSocketReporter) handleUdpStunProbe(data interface{}) (interface{}, error) {
 	var request struct {
@@ -1627,6 +1684,7 @@ func (w *WebSocketReporter) handleNftTcpProbe(cmdType string, data interface{}) 
 		NextPort    int                       `json:"nextPort"`
 		TargetHost  string                    `json:"targetHost"`
 		TargetPort  int                       `json:"targetPort"`
+		Domain      *nftforward.ProbeTarget   `json:"domain"`
 	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, fmt.Errorf("invalid nft tcp probe request: %w", err)
@@ -1662,7 +1720,7 @@ func (w *WebSocketReporter) handleNftTcpProbe(cmdType string, data interface{}) 
 	}
 	srv := nftforward.DefaultCoordinator().TcpProbeServer()
 	if req.Action == "issue" {
-		ticket, err := srv.IssueGrant(nftforward.TcpProbeGrant{
+		ticket, err := nftforward.DefaultCoordinator().IssueTcpGrant(req.Domain, nftforward.TcpProbeGrant{
 			Scope:       req.Scope,
 			Ticket:      req.Ticket,
 			ListenPort:  req.ListenPort,
@@ -1695,6 +1753,9 @@ func (w *WebSocketReporter) handleNftTcpProbe(cmdType string, data interface{}) 
 		msg := strings.ToLower(err.Error())
 		dataFail := segmentDataFailure(err)
 		switch {
+		case errors.Is(err, nftforward.ErrProbeTargetChanged):
+			res["state"], res["reason"], res["errorMessage"] = "UNKNOWN", "DNS_CHANGED", "出口地址已变化，等待补测"
+			dataFail = false
 		case strings.Contains(msg, "connection refused"):
 			res["state"] = "DOWN"
 			res["reason"] = "REFUSED"

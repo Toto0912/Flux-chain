@@ -65,6 +65,14 @@ func Relay(ctx context.Context, nextHop, echoTarget string, packet, key, echoKey
 // RelayTargets forwards or executes a terminal UDP probe against one of echoTargets (selected by packet[8]),
 // falling back to echoTarget or Google STUN when echoTargets is empty.
 func RelayTargets(ctx context.Context, nextHop string, echoTargets []string, echoTarget string, packet, key, echoKey []byte) ([]byte, error) {
+	return RelayCheckedTargets(ctx, nextHop, echoTargets, echoTarget, packet, key, echoKey, nil)
+}
+
+// A terminal handler can pin a configured column to its installed numeric
+// address. Never look up a target before authenticating the request and index.
+type TargetLookup func(int, string) (address string, current func() bool, err error)
+
+func RelayCheckedTargets(ctx context.Context, nextHop string, echoTargets []string, echoTarget string, packet, key, echoKey []byte, lookup TargetLookup) ([]byte, error) {
 	if !validSigned(packet, key, binding) {
 		return nil, nil
 	}
@@ -77,20 +85,32 @@ func RelayTargets(ctx context.Context, nextHop string, echoTargets []string, ech
 
 	var err error
 	switch {
-	case len(echoTargets) > 0:
+	case len(echoTargets) > 0 || echoTarget != "":
+		target := echoTarget
 		idx := int(packet[8])
-		if idx < 0 || idx >= len(echoTargets) {
-			return nil, errors.New("UDP 回显探测目标索引超出范围")
+		if len(echoTargets) > 0 {
+			if idx >= len(echoTargets) {
+				return nil, errors.New("UDP 回显探测目标索引超出范围")
+			}
+			target = echoTargets[idx]
+		}
+		var current func() bool
+		if lookup != nil {
+			target, current, err = lookup(idx, target)
+			if err != nil {
+				return nil, err
+			}
+			if current == nil {
+				return nil, errors.New("missing echo deployment")
+			}
 		}
 		dialer := net.Dialer{}
-		_, err = ProbeFixedEcho(ctx, echoTargets[idx], echoKey, func(ctx context.Context, addr string) (net.Conn, error) {
+		_, err = ProbeFixedEcho(ctx, target, echoKey, func(ctx context.Context, addr string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "udp", addr)
 		})
-	case echoTarget != "":
-		dialer := net.Dialer{}
-		_, err = ProbeFixedEcho(ctx, echoTarget, echoKey, func(ctx context.Context, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "udp", addr)
-		})
+		if current != nil && !current() {
+			return nil, errors.New("echo deployment changed")
+		}
 	default:
 		_, _, err = exchange(ctx, GoogleAddress, packet[:stunHeaderLen], maxSTUNReply, func(reply []byte) bool {
 			return validBindingReply(reply, packet)

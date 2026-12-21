@@ -600,3 +600,29 @@ func buildSingleDNATExprs(family int, t poolTargetSpec) []expr.Any {
 		&expr.NAT{Type: expr.NATTypeDestNAT, Family: nfFam, RegAddrMin: 1, RegProtoMin: 2},
 	}
 }
+
+func compileDomain(instanceID string, pair [2]PersistedItem, live *LiveFamilyState) (*CompiledFamily, error) {
+	var items []AppliedItem
+	for _, p := range pair {
+		if !live.BaseChainsOK || !live.TokensPresent[p.Token] || !live.Owned[p.Token] || live.Drops[p.Token] || live.LeaseExpires[p.Token] <= 0 ||
+			p.Item.Paused || p.Item.Draining || p.State != "active" || p.Item.Family != live.Family || groupName(p.Item) != groupName(pair[0].Item) {
+			return nil, fmt.Errorf("domain group no longer active")
+		}
+		items = append(items, AppliedItem{Item: p.Item, Token: p.Token})
+	}
+	cf, e := compileFamily(instanceID, live.Family, items, nil, nil, live.TokensPresent)
+	if e != nil {
+		return nil, e
+	}
+	for k := range cf.ManagedIP {
+		if tok := live.IngressIP[k]; !live.ManagedIP[k] || tok != 0 && !cf.Tokens[tok] {
+			return nil, fmt.Errorf("domain ingress changed")
+		}
+	}
+	for k := range cf.ManagedAny {
+		if tok := live.IngressAny[k]; !live.ManagedAny[k] || tok != 0 && !cf.Tokens[tok] {
+			return nil, fmt.Errorf("domain ingress changed")
+		}
+	}
+	return cf, nil
+}

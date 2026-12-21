@@ -181,6 +181,13 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
             return R.err(ERROR_TUNNEL_NOT_FOUND);
         }
 
+        // Omitted fields retain their saved values. A blank listener is never a hidden family change.
+        if (tunnelUpdateDto.getTcpListenAddr() == null) tunnelUpdateDto.setTcpListenAddr(existingTunnel.getTcpListenAddr());
+        if (tunnelUpdateDto.getUdpListenAddr() == null) tunnelUpdateDto.setUdpListenAddr(existingTunnel.getUdpListenAddr());
+        if (StrUtil.isBlank(tunnelUpdateDto.getTcpListenAddr()) || StrUtil.isBlank(tunnelUpdateDto.getUdpListenAddr()))
+            return R.err("监听地址不能为空");
+        if (tunnelUpdateDto.getInterfaceName() == null) tunnelUpdateDto.setInterfaceName(existingTunnel.getInterfaceName());
+
         // 2. 验证隧道名称唯一性（排除自身）
         R nameValidationResult = validateTunnelNameUniquenessForUpdate(tunnelUpdateDto.getName(), tunnelUpdateDto.getId());
         if (nameValidationResult.getCode() != 0) {
@@ -197,7 +204,8 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
 
         if(up!=0 && pendingOperations(tunnelUpdateDto.getId()))return R.err("目标隧道已有未完成的转发部署");
         if (engineEligibilityService != null) {
-            String conflict = engineEligibilityService.checkTunnelMutationConflicts(existingTunnel, tunnelUpdateDto.getInterfaceName());
+            String conflict = engineEligibilityService.checkTunnelMutationConflicts(existingTunnel, tunnelUpdateDto.getInterfaceName(),
+                    tunnelUpdateDto.getTcpListenAddr(), tunnelUpdateDto.getUdpListenAddr());
             if (conflict != null) return R.err(conflict);
         }
         if (up != 0 && forwardService.count(new QueryWrapper<Forward>().eq("tunnel_id", existingTunnel.getId())
@@ -226,11 +234,10 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
             return true;
         }));
         if (!saved) return R.err("隧道更新失败");
-        return retryListeners(existingTunnel.getId(), null);
+        return com.admin.common.aop.NodePortAllocationAspect.outside(ignored -> retryListeners(existingTunnel.getId(), null));
     }
 
     @Override
-    @com.admin.common.annotation.SerializeNodePorts(boundedWait=true)
     public R retryListeners(long tunnelId, String generation) {
         var pending = intentDb.queryForList("""
                 SELECT s.forward_id, s.generation, f.name FROM tunnel_sync s
@@ -254,7 +261,8 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
                 if (rule.getTargetHealthConfig()!=null && !rule.getTargetHealthConfig().isBlank())
                     dto.setTargetHealth(com.alibaba.fastjson2.JSON.parseObject(rule.getTargetHealthConfig(), com.admin.common.dto.ForwardTargetHealthConfig.class));
                 try {
-                    if (!com.admin.common.utils.WebSocketServer.withBudget(until,()->forwardService.updateForward(dto).getCode()==0)) { failed.add(id); continue; }
+                    if (!com.admin.common.utils.WebSocketServer.withBudget(until, () ->
+                            forwardService.syncListener(dto, current, rule.getDesiredRev(), rule.getUpdatedTime()).getCode()==0)) { failed.add(id); continue; }
                 } catch (com.admin.common.exception.ForwardValidationException rejected) { failed.add(id); continue; }
             }
             intentDb.update("DELETE FROM tunnel_sync WHERE tunnel_id=? AND forward_id=? AND generation=?",tunnelId,id,current);
@@ -669,6 +677,9 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
         dto.setName(tunnel.getName());
         dto.setIp(tunnel.getInIp());
         dto.setType(tunnel.getType());
+        var families = com.admin.service.nft.ChainPlanCompiler.allowedFamilies(tunnel);
+        dto.setNftAllowedFamilies(families);
+        if (families.isEmpty()) dto.setNftFamilyReason("TCP 与 UDP 监听地址不兼容");
         dto.setProtocol(tunnel.getProtocol());
 
         // 获取入口节点的端口范围信息
