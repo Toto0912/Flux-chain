@@ -349,6 +349,10 @@ SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema
   'SELECT 1', 'ALTER TABLE node ADD COLUMN nft_local_ip VARCHAR(45) DEFAULT NULL');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='nft_exit_ip'),
+  'SELECT 1', 'ALTER TABLE node ADD COLUMN nft_exit_ip VARCHAR(45) DEFAULT NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='nft_capability_json'),
   'SELECT 1', 'ALTER TABLE node ADD COLUMN nft_capability_json LONGTEXT NULL');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;

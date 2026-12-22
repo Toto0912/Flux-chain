@@ -840,12 +840,14 @@ EOF
 verify_forward_schema() {
   local valid
   if ! valid=$(docker exec gost-mysql sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -BN -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "$1"' sh \
-    "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward' AND column_name='nft_target_family' AND data_type='tinyint' AND is_nullable='YES' AND column_default IS NULL"); then
-    echo "无法核验 forward.nft_target_family，已停止部署。请检查数据库连接与查询权限后重试。" >&2
+    "SELECT COUNT(*)=2 FROM information_schema.columns WHERE table_schema=DATABASE() AND is_nullable='YES' AND column_default IS NULL AND (
+          (table_name='forward' AND column_name='nft_target_family' AND data_type='tinyint') OR
+          (table_name='node' AND column_name='nft_exit_ip' AND data_type='varchar' AND character_maximum_length=45))"); then
+    echo "无法核验 forward.nft_target_family 和 node.nft_exit_ip，已停止部署。请检查数据库连接与查询权限后重试。" >&2
     return 1
   fi
   if [[ "$valid" != 1 ]]; then
-    echo "forward.nft_target_family 应为可空 TINYINT，默认 NULL。请检查现有字段与数据，修正后重新部署。" >&2
+    echo "forward.nft_target_family 应为 TINYINT，node.nft_exit_ip 应为 VARCHAR(45)，两者均可空且默认 NULL。请检查现有字段与数据，修正后重新部署。" >&2
     return 1
   fi
 }

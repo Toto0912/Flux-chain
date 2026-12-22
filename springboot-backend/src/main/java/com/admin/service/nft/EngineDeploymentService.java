@@ -241,11 +241,16 @@ public class EngineDeploymentService {
     @Autowired
     private com.admin.service.impl.ForwardChainServiceImpl chainServices;
 
-    static boolean containsNode(ForwardChain chain, long nodeId) {
-        if (Objects.equals(chain.getInNodeId(), nodeId)) return true;
+    static boolean containsNode(ForwardChain chain, long nodeId, boolean exitOnly) {
+        if (!exitOnly && Objects.equals(chain.getInNodeId(), nodeId)) return true;
         if (chain.getHopsJson() == null || chain.getHopsJson().isBlank()) return false;
         var hops = JSON.parseArray(chain.getHopsJson(), com.admin.common.dto.ForwardChainDto.Hop.class);
-        return hops != null && hops.stream().anyMatch(h -> h != null && h.getNodeIds() != null && h.getNodeIds().contains(nodeId));
+        if (hops == null || hops.isEmpty()) return false;
+        for (int i = exitOnly ? hops.size() - 1 : 0; i < hops.size(); i++) {
+            var hop = hops.get(i);
+            if (hop != null && hop.getNodeIds() != null && hop.getNodeIds().contains(nodeId)) return true;
+        }
+        return false;
     }
 
     @Autowired(required = false)
@@ -1175,15 +1180,15 @@ public class EngineDeploymentService {
                 .and(w -> w.eq("forward_engine", "nftables").or().eq("effective_engine", "nftables")));
     }
 
-    private List<ForwardChain> affectedChains(long nodeId) {
+    private List<ForwardChain> affectedChains(long nodeId, boolean exitOnly) {
         if (forwardChainMapper == null) return List.of();
         return forwardChainMapper.selectList(new QueryWrapper<ForwardChain>()
                 .and(w -> w.eq("chain_engine", "nftables").or().eq("effective_engine", "nftables")))
-                .stream().filter(chain -> containsNode(chain, nodeId)).toList();
+                .stream().filter(chain -> containsNode(chain, nodeId, exitOnly)).toList();
     }
 
-    public boolean hasRunningNftChain(long nodeId) {
-        return affectedChains(nodeId).stream().anyMatch(chain -> !Objects.equals(chain.getStatus(), 0)
+    public boolean hasRunningNftChain(long nodeId, boolean exitOnly) {
+        return affectedChains(nodeId, exitOnly).stream().anyMatch(chain -> !Objects.equals(chain.getStatus(), 0)
                 || awaitingConfirmation("chain", chain.getId()));
     }
 
@@ -1191,7 +1196,7 @@ public class EngineDeploymentService {
         var forwards = affectedForwards(nodeId);
         int forwardCount = forwards.size();
         int pausedForwardCount = (int) forwards.stream().filter(f -> Objects.equals(f.getStatus(), 0)).count();
-        int chainCount = affectedChains(nodeId).size();
+        int chainCount = affectedChains(nodeId, false).size();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("nodeId", nodeId);
         out.put("forwardCount", forwardCount);
@@ -2122,7 +2127,7 @@ public class EngineDeploymentService {
                     firstProblem = DisplayNames.rule(f.getName()) + "：" + result.getMsg();
             }
         }
-        for (ForwardChain chain : affectedChains(nodeId)) {
+        for (ForwardChain chain : affectedChains(nodeId, false)) {
             R result = chainServices.restoreGost(chain.getId(), chain.getDesiredRev());
             ForwardChain after = forwardChainMapper.selectById(chain.getId());
             if (result != null && result.getCode() == 0 && after != null

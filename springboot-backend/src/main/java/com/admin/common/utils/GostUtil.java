@@ -612,6 +612,11 @@ public class GostUtil {
 
     public static GostDto deployUdpProbeStage(Long nodeId, String name, int port, String nextHop, List<String> echoTargets,
                                              String key, String echoKey, boolean update, List<JSONObject> domainTargets) {
+        return deployUdpProbeStage(nodeId, name, ":" + port, nextHop, echoTargets, key, echoKey, update, domainTargets);
+    }
+
+    public static GostDto deployUdpProbeStage(Long nodeId, String name, String listenAddr, String nextHop, List<String> echoTargets,
+                                             String key, String echoKey, boolean update, List<JSONObject> domainTargets) {
         JSONObject metadata = new JSONObject();
         metadata.put("fluxchainStunKey", key);
         if (nextHop != null) metadata.put("nextHop", nextHop);
@@ -641,7 +646,7 @@ public class GostUtil {
 
         JSONObject service = new JSONObject();
         service.put("name", name);
-        service.put("addr", ":" + port);
+        service.put("addr", listenAddr);
         service.put("handler", handler);
         service.put("listener", listener);
         return WebSocketServer.send_msg(nodeId,

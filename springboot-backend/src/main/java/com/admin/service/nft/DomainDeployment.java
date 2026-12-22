@@ -163,7 +163,7 @@ public class DomainDeployment {
         List<?> identity=Arrays.asList(f.getName(), f.getRemoteAddr(), f.getHopsJson(), f.getProtocol(), f.getProbeMode(),
                 f.getUdpEchoPort(), f.getProbeIntervalMs(), f.getProbeTimeoutMs(), f.getSwitchThresholdMs(), f.getStrategy(),
                 f.getInNodeId(), f.getInPort(), f.getStatus(), f.getSelectedPathIndex(), f.getConfirmedRev(), f.getDesiredRev(),
-                f.getPolicyEpoch(), layout.reservedPorts(), rules.localIps(), previous, nodes.values().stream()
+                f.getPolicyEpoch(), layout.reservedPorts(), rules.bindings(), previous, nodes.values().stream()
                     .sorted(Comparator.comparing(Node::getId)).map(node->Arrays.asList(node.getId(),node.getNftPolicyEpoch(),
                        node.getServerIp(),node.getIp(),WebSocketServer.activeNftSessionId(node.getId()),
                        WebSocketServer.activeSessionId(node.getId()))).toList());

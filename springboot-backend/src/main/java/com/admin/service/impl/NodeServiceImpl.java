@@ -178,23 +178,31 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         Long id = node.getId();
         String session = WebSocketServer.activeSessionId(id);
         var live = nftCapabilityRegistry == null ? null : nftCapabilityRegistry.getFreshLive(id, session);
-        // Do not overwrite an existing pin on updates from clients that omit the field.
-        String pin = nodeUpdateDto.getNftLocalIp();
-        String previousPin = Objects.toString(node.getNftLocalIp(), "");
-        if (pin == null) pin = previousPin;
-        pin = pin.trim();
-        if (!previousPin.equals(pin) || addressChanged && !pin.isEmpty()) {
-            if ("DRAINING".equals(node.getNftAdminState())) return R.err("节点排空期间不能修改转发链本机 IP");
-            if (engineDeploymentService.hasRunningNftChain(id))
-                return R.err("请先暂停使用该节点的 nftables 转发链，等待部署完成后再修改本机 IP");
-            updateNode.setNftLocalIp(pin);
-            if (!pin.isEmpty()) {
-                try {
-                    ChainPlanCompiler.chainLocalIp(updateNode, ChainPlanCompiler.literalFamily(updateNode.getServerIp()),
-                            live == null ? null : live.getLocalAddresses());
-                } catch (IllegalArgumentException invalid) {
-                    return R.err(invalid.getMessage());
+        // Missing fields from older panels retain the saved choice. Empty strings clear it.
+        String oldLocal = Objects.toString(node.getNftLocalIp(), "");
+        String oldExit = Objects.toString(node.getNftExitIp(), "");
+        String local = Objects.toString(nodeUpdateDto.getNftLocalIp(), oldLocal).trim();
+        String exit = Objects.toString(nodeUpdateDto.getNftExitIp(), oldExit).trim();
+        boolean changeLocal = !oldLocal.equals(local) || addressChanged && !local.isEmpty();
+        boolean changeExit = !oldExit.equals(exit) || addressChanged && !exit.isEmpty();
+        if (changeLocal || changeExit) {
+            if ("DRAINING".equals(node.getNftAdminState())) return R.err("节点排空期间不能修改转发链地址");
+            if (engineDeploymentService.hasRunningNftChain(id, !changeLocal))
+                return R.err(changeLocal ? "请先暂停使用该节点的 nftables 转发链，等待部署完成后再修改本机 IP"
+                        : "请先暂停以该节点为出口的 nftables 转发链，等待部署完成后再修改出口源 IP");
+            int family = ChainPlanCompiler.literalFamily(updateNode.getServerIp());
+            var reported = live == null ? null : live.getLocalAddresses();
+            try {
+                if (changeLocal) {
+                    updateNode.setNftLocalIp(local);
+                    if (!local.isEmpty()) ChainPlanCompiler.chainLocalIp(updateNode, family, reported);
                 }
+                if (changeExit) {
+                    updateNode.setNftExitIp(exit);
+                    if (!exit.isEmpty()) ChainPlanCompiler.checkedExitIp(updateNode, family, reported);
+                }
+            } catch (IllegalArgumentException invalid) {
+                return R.err(invalid.getMessage());
             }
         }
         boolean authorizationChanged = nodeUpdateDto.getNftEnabled() != null

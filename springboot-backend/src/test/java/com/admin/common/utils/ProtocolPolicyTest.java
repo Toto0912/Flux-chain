@@ -136,8 +136,9 @@ class ProtocolPolicyTest {
         var snap = report(1, true, false);
         snap.setLocalAddresses(List.of("10.0.0.1"));
         doReturn(List.of(entry, relay)).when(mapper).selectBatchIds(anyCollection());
-        var rules = new ChainPlanCompiler.ChainRules(1, 4, "fifo", List.of(), false, null,
-                Map.of(ID, "10.0.0.1", ID+1, "10.0.0.2"));
+        var original = Map.of(ID, new ChainPlanCompiler.ChainBinding("10.0.0.1", "10.0.0.1"),
+                ID+1, new ChainPlanCompiler.ChainBinding("10.0.0.2", "10.0.0.2"));
+        var rules = new ChainPlanCompiler.ChainRules(1, 4, "fifo", List.of(), false, null, original);
         var stages = new JSONObject();
         for (Node node : List.of(entry, relay))
             stages.put(node.getId().toString(), rules.entry(node, 20000, "test", "192.0.2.3", 21000)
@@ -175,12 +176,26 @@ class ProtocolPolicyTest {
             assertTrue(preflight.isEligible(), preflight.getReasons().toString());
             assertEquals(List.of("10.0.0.1", "10.0.0.2"), preflight.getAffectedNodes().stream()
                     .map(EngineEligibilityService.NodeCheckDetail::getListenIp).toList());
-            assertEquals(Map.of(ID, "10.0.0.1", ID+1, "10.0.0.2"), gate.chainLocalIps(List.of(entry, relay), 4));
+            assertEquals(original, gate.chainBindings(List.of(entry, relay), 4, List.of(ID+1)));
             assertNull(gate.chainPlanConflict(plan, 4));
+            relay.setNftExitIp("10.0.0.9");
+            assertTrue(gate.preflightChain(dto, null).getErrorCodes().contains("CHAIN_ADDRESS_CONFLICT"));
+            relay.setNftExitIp("172.17.0.1");
+            var pinned = gate.preflightChain(dto, null);
+            assertTrue(pinned.isEligible());
+            assertEquals("172.17.0.1", pinned.getAffectedNodes().get(1).getSnatIp());
+            for (var row : plan.getJSONArray(relay.getId().toString()).toJavaList(JSONObject.class)) {
+                row.put("role", "exit");
+                row.put("snat", "172.17.0.1");
+            }
+            assertNull(gate.chainPlanConflict(plan, 4));
+            relay.setNftExitIp(null);
+            assertNotNull(gate.chainPlanConflict(plan, 4));
+            relay.setNftExitIp("172.17.0.1");
             plan.getJSONArray(entry.getId().toString()).getJSONObject(1).put("snat", entry.getServerIp());
             assertNotNull(gate.chainPlanConflict(plan, 4));
             snap.setReceivedAtMillis(System.currentTimeMillis() - 91_000);
-            assertThrows(IllegalArgumentException.class, () -> gate.chainLocalIps(List.of(entry), 4));
+            assertThrows(IllegalArgumentException.class, () -> gate.chainBindings(List.of(entry), 4, List.of()));
         } finally {
             handler.afterConnectionClosed(peer, CloseStatus.NORMAL);
         }
@@ -233,7 +248,7 @@ class ProtocolPolicyTest {
         dto.setNftLocalIp("10.0.0.3");
         assertNotEquals(0, svc.updateNode(dto).getCode());
         dto.setNftLocalIp("10.0.0.2");
-        when(deploy.hasRunningNftChain(ID)).thenReturn(true, false);
+        when(deploy.hasRunningNftChain(ID, false)).thenReturn(true, false);
         assertNotEquals(0, svc.updateNode(dto).getCode());
         assertTrue(patches.isEmpty());
         assertEquals(0, svc.updateNode(dto).getCode());
@@ -246,6 +261,24 @@ class ProtocolPolicyTest {
         dto.setNftLocalIp("");
         assertEquals(0, svc.updateNode(dto).getCode());
         assertEquals("", patches.get(2).getNftLocalIp());
+
+        dto.setNftLocalIp(null);
+        dto.setNftExitIp("10.0.0.3");
+        assertNotEquals(0, svc.updateNode(dto).getCode());
+        dto.setNftExitIp("172.17.0.1");
+        when(deploy.hasRunningNftChain(ID, true)).thenReturn(true, false);
+        assertNotEquals(0, svc.updateNode(dto).getCode());
+        assertEquals(3, patches.size());
+        assertEquals(0, svc.updateNode(dto).getCode());
+        assertEquals("172.17.0.1", patches.get(3).getNftExitIp());
+        assertNull(patches.get(3).getNftLocalIp());
+        node.setNftExitIp("172.17.0.1");
+        dto.setNftExitIp(null);
+        assertEquals(0, svc.updateNode(dto).getCode());
+        assertNull(patches.get(4).getNftExitIp());
+        dto.setNftExitIp("");
+        assertEquals(0, svc.updateNode(dto).getCode());
+        assertEquals("", patches.get(5).getNftExitIp());
     }
 
     @Test void mergesPartialEditAndLeavesPolicyEpochUnchanged() {

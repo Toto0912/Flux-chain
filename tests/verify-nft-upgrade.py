@@ -71,6 +71,8 @@ if recent:
     sql("""INSERT INTO forward(id,user_id,user_name,name,tunnel_id,in_port,remote_addr,created_time,updated_time,status)
         VALUES(12601,1,'demo','old',11,41001,'game.test:443',1,1,1)""", recent_db)
     sql("""
+        INSERT INTO node(id,name,secret,server_ip,port_sta,port_end,created_time,status,nft_local_ip)
+        VALUES(200,'exit','test','192.0.2.2',1000,65535,1,1,'10.0.0.2');
         INSERT INTO user_tunnel(id,user_id,tunnel_id,num,flow,flow_reset_time,exp_time,status)
         VALUES(12602,2,11,5,100,1,2000000000000,1);
         INSERT INTO forward(id,user_id,user_name,name,tunnel_id,in_port,remote_addr,created_time,updated_time,status,
@@ -90,9 +92,13 @@ if recent:
             sql("SELECT value FROM vite_config WHERE name='nft_dns_refresh_interval'", recent_db)]
     before = preserved()
     assert all(before)
-    for _ in range(2):
+    for expected in ('default', '10.0.0.22'):
         sql(upgrade, recent_db)
         assert fields(recent_db) == fresh
+        assert sql("SELECT COALESCE(nft_exit_ip, 'default') FROM node WHERE id=200 AND nft_local_ip='10.0.0.2'",
+                   recent_db) == expected
+        if expected == 'default':
+            sql("UPDATE node SET nft_exit_ip='10.0.0.22' WHERE id=200", recent_db)
         after = preserved()
         assert after == before, (before, after)
         assert sql("SELECT COUNT(*) FROM forward WHERE nft_target_family IS NOT NULL", recent_db) == "0"
@@ -112,6 +118,10 @@ if recent:
         """ + check + "\nif verify_forward_schema; then echo ok; else echo invalid; fi\n"
         return subprocess.check_output(["docker","exec","-i",container,"bash","-eu"],
                                        input=script.encode()).strip() == b"ok"
+    assert installer_accepts()
+    sql("ALTER TABLE node MODIFY nft_exit_ip VARCHAR(15) NULL", recent_db)
+    assert not installer_accepts()
+    sql("ALTER TABLE node MODIFY nft_exit_ip VARCHAR(45) NULL", recent_db)
     assert installer_accepts()
     for definition in ("INT NULL", "TINYINT NOT NULL DEFAULT 4", "TINYINT NULL DEFAULT 6"):
         sql("UPDATE forward SET nft_target_family=4; ALTER TABLE forward MODIFY nft_target_family " + definition, recent_db)

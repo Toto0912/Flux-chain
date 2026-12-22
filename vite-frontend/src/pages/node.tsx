@@ -56,6 +56,7 @@ interface Node {
   socks?: number; // 0 关 1 开
   nftEnabled?: boolean;
   nftLocalIp?: string;
+  nftExitIp?: string;
   nftAdminState?: string;
   nftLiveCapability?: NftLiveCapability;
   nftActiveCount?: number;
@@ -88,7 +89,19 @@ interface NodeForm {
   socks: number; // 0 关 1 开
   nftEnabled: boolean;
   nftLocalIp: string;
+  nftExitIp: string;
 }
+
+const chainAddressFields = [
+  {
+    field: 'nftLocalIp', id: 'nft-local-ip', label: '转发链本机 IP', fallback: '自动匹配',
+    help: '用于接收转发流量。公网 IP 映射到内网时，选择对应的内网 IP。修改前请暂停相关 nftables 转发链。',
+  },
+  {
+    field: 'nftExitIp', id: 'nft-exit-ip', label: '转发链出口源 IP', fallback: '跟随转发链本机 IP',
+    help: '仅最后一跳使用。双 IP 节点可指定出站地址。修改前请暂停所有以此节点为出口的 nftables 转发链。',
+  },
+] as const;
 
 const capabilityLabel = (cap?: NftLiveCapability) => {
   if (!cap?.fresh) return '待复检';
@@ -144,6 +157,7 @@ export default function NodePage() {
     ipString: '',
     serverIp: '',
     nftLocalIp: '',
+    nftExitIp: '',
     portSta: 1000,
     portEnd: 65535,
     http: 0,
@@ -482,6 +496,9 @@ export default function NodePage() {
     return Object.keys(newErrors).length === 0;
   };
 
+  const chainAddresses = Array.from(new Set(protocolCap?.localAddresses))
+    .filter(ip => ip.includes(':') === form.serverIp.includes(':'));
+
   // 新增节点
   const handleAdd = () => {
     setDialogTitle('新增节点');
@@ -502,6 +519,7 @@ export default function NodePage() {
       ipString: node.ip ? node.ip.split(',').map(ip => ip.trim()).join('\n') : '',
       serverIp: node.serverIp || '',
       nftLocalIp: node.nftLocalIp || '',
+      nftExitIp: node.nftExitIp || '',
       portSta: node.portSta,
       portEnd: node.portEnd,
       http: node.http === 1 ? 1 : 0,
@@ -589,7 +607,7 @@ export default function NodePage() {
         .filter(ip => ip)
         .join(',');
         
-      const { http, tls, socks, nftLocalIp, ipString: _ipString, ...rest } = form;
+      const { http, tls, socks, nftLocalIp, nftExitIp, ipString: _ipString, ...rest } = form;
       const changingFlags = !!editingNode && (http !== editingNode.http || tls !== editingNode.tls || socks !== editingNode.socks);
       if (isEdit && changingFlags && protocolDisabled && knownFlags) {
         toast.error(protocolDisabledReason);
@@ -600,6 +618,7 @@ export default function NodePage() {
       const submitData = {
         ...rest, ip: ipString,
         ...(nftLocalIp !== (editingNode?.nftLocalIp || '') ? { nftLocalIp } : {}),
+        ...(nftExitIp !== (editingNode?.nftExitIp || '') ? { nftExitIp } : {}),
         ...(sendFlags ? { http, tls, socks } : {}),
       };
 
@@ -693,6 +712,7 @@ export default function NodePage() {
       ipString: '',
       serverIp: '',
       nftLocalIp: '',
+      nftExitIp: '',
       portSta: 1000,
       portEnd: 65535,
       http: 0,
@@ -1173,29 +1193,27 @@ export default function NodePage() {
                         受控环境复检
                       </Button>
                     </div>
-                    {(form.nftEnabled || form.nftLocalIp) && (
-                      <div className="space-y-1.5">
-                        <label htmlFor="nft-local-ip" className="text-sm font-medium">转发链本机 IP</label>
+                    {(form.nftEnabled || form.nftLocalIp || form.nftExitIp) && chainAddressFields.map(({field, id, label, fallback, help}) => (
+                      <div key={field} className="space-y-1.5">
+                        <label htmlFor={id} className="text-sm font-medium">{label}</label>
                         <select
-                          id="nft-local-ip"
+                          id={id}
                           className="block w-full rounded-lg bg-default-100 px-3 py-2 text-sm text-foreground"
-                          value={form.nftLocalIp}
+                          value={form[field]}
                           disabled={submitLoading || currentNode?.nftAdminState === 'DRAINING'}
-                          onChange={event => setForm({ ...form, nftLocalIp: event.target.value })}
+                          onChange={event => setForm({ ...form, [field]: event.target.value })}
                         >
-                          <option value="">自动匹配</option>
-                          {form.nftLocalIp && !protocolCap?.localAddresses?.includes(form.nftLocalIp) && (
-                            <option disabled value={form.nftLocalIp}>{form.nftLocalIp}（待复检）</option>
+                          <option value="">{fallback}</option>
+                          {form[field] && !chainAddresses.includes(form[field]) && (
+                            <option disabled value={form[field]}>{form[field]}（待复检）</option>
                           )}
-                          {Array.from(new Set(protocolCap?.localAddresses)).map(ip => (
+                          {chainAddresses.map(ip => (
                             <option key={ip} value={ip}>{ip}</option>
                           ))}
                         </select>
-                        <p className="text-xs text-default-500">
-                          仅影响 nftables 转发链。云服务器有多个地址时，请选择公网 IP 映射的本机地址。更改前请暂停相关转发链。
-                        </p>
+                        <p className="text-xs text-default-500">{help}</p>
                       </div>
-                    )}
+                    ))}
                     {protocolCap && (
                       <div className="text-xs text-default-600 mt-2">
                         协议屏蔽能力 · IPv4 {protocolCap.fresh && protocolCap.activeVerified && protocolCap.protocolBlockIPv4 ? '可用' : '待复检'} · IPv6 {protocolCap.fresh && protocolCap.activeVerified && protocolCap.protocolBlockIPv6 ? '可用' : '待复检'}

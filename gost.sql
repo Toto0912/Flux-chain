@@ -88,6 +88,7 @@ CREATE TABLE `node` (
   `nft_policy_epoch` bigint(20) NOT NULL DEFAULT '0',
   `nft_capability_json` longtext NULL,
   `nft_local_ip` varchar(45) DEFAULT NULL,
+  `nft_exit_ip` varchar(45) DEFAULT NULL,
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

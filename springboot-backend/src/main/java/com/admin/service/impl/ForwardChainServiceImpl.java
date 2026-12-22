@@ -1589,7 +1589,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         int family = ChainPlanCompiler.literalFamily(entry.getServerIp());
         if (family == 0) throw new IllegalArgumentException("入口节点缺少有效的转发 IP");
         if (engineEligibilityService == null) throw new IllegalArgumentException("无法核实转发链节点本机地址");
-        var localIps = engineEligibilityService.chainLocalIps(nodes.values(), family);
+        var bindings = engineEligibilityService.chainBindings(nodes.values(), family, hops.get(hops.size() - 1).getNodeIds());
         var targetSpecs = ChainPlanCompiler.parseAndValidateTargets(String.join(",", targets), family);
         var layout = ChainPlanCompiler.layout(chain, combinations, nodes, usedPorts, family, targetSpecs.size(), restore);
         if (UDP_ECHO.equals(chain.getProbeMode()) && targetSpecs.stream().anyMatch(t->"".equals(t.get("ip"))))
@@ -1598,7 +1598,7 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
         boolean udpProbe = usesUdpProbe(chain);
         boolean independent = ChainPlanCompiler.portsPerSuffix(strategy, targetSpecs.size()) > 1;
         JSONObject health = targetSpecs.size() > 1 && !independent ? chainTargetHealth(chain, !udpProbe) : null;
-        var rules = new ChainPlanCompiler.ChainRules(chain.getId(), family, strategy, targetSpecs, udpProbe, health, localIps);
+        var rules = new ChainPlanCompiler.ChainRules(chain.getId(), family, strategy, targetSpecs, udpProbe, health, bindings);
         return new NftLayout(nodes, entry, targets, layout, rules, independent);
     }
 
@@ -1686,22 +1686,19 @@ public class ForwardChainServiceImpl extends ServiceImpl<ForwardChainMapper, For
                     columns = NftProbeScope.echoColumns(chain, ep.getString("name"), rules.family(),
                             echoHosts, identity[0], identity[1]);
                 }
-                GostDto probeService = columns.isEmpty()
-                        ? GostUtil.AddUdpProbeStage(nodeId, stunServiceName(ep), ep.getIntValue("stunPort"),
-                                nextProbe, stageEchoTargets, stunKey, echoKey)
-                        : GostUtil.deployUdpProbeStage(nodeId, stunServiceName(ep), ep.getIntValue("stunPort"),
-                                nextProbe, stageEchoTargets, stunKey, echoKey, false, columns);
+                // A wildcard socket can reply from a different NIC address. The upstream
+                // probe expects the address it contacted, even when business SNAT differs.
+                String probeName = stunServiceName(ep);
+                String listen = formatAddress(rules.bindings().get(nodeId).listenIp(), ep.getIntValue("stunPort"));
+                GostDto probeService = GostUtil.deployUdpProbeStage(nodeId, probeName, listen, nextProbe,
+                        stageEchoTargets, stunKey, echoKey, false, columns);
                 // Fencing nft rules leaves the independent UDP probe running. Only
                 // refresh a duplicate that belongs to this chain's confirmed snapshot.
-                String probeName = stunServiceName(ep);
                 if (!success(probeService) && probeService != null
                         && ("service already exists: " + probeName).equals(probeService.getMsg())
                         && previousProbes.contains(new ResourceRef(nodeId, "service", probeName))) {
-                    probeService = columns.isEmpty()
-                            ? GostUtil.deployUdpProbeStage(nodeId, probeName, ep.getIntValue("stunPort"),
-                                    nextProbe, stageEchoTargets, stunKey, echoKey, true)
-                            : GostUtil.deployUdpProbeStage(nodeId, probeName, ep.getIntValue("stunPort"),
-                                    nextProbe, stageEchoTargets, stunKey, echoKey, true, columns);
+                    probeService = GostUtil.deployUdpProbeStage(nodeId, probeName, listen, nextProbe,
+                            stageEchoTargets, stunKey, echoKey, true, columns);
                 }
                 if (!success(probeService)) {
                     return R.err("创建 UDP 探测中继失败：" + node.getName() + "，" + (probeService == null ? "节点无响应" : probeService.getMsg()));

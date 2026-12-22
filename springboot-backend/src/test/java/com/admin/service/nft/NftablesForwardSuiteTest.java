@@ -468,8 +468,10 @@ class NftablesForwardSuiteTest {
         assertEquals(List.of(4L, 2L, 3L, 1L), EngineDeploymentService.downstreamFirst(
                 1L, nodes.keySet(), new ArrayList<>(layout.endpoints().values())));
         var targets = ChainPlanCompiler.parseAndValidateTargets("198.51.100.1:80,198.51.100.2:81", 4);
-        var rules = new ChainPlanCompiler.ChainRules(71, 4, "latency", targets, false, null,
-                Map.of(1L, "10.0.0.1", 2L, "10.0.0.2", 3L, "10.0.0.3", 4L, "10.0.0.4"));
+        var bindings = new java.util.HashMap<Long, ChainPlanCompiler.ChainBinding>();
+        nodes.forEach((id, node) -> bindings.put(id,
+                new ChainPlanCompiler.ChainBinding("10.0.0." + id, "10.0.0." + id)));
+        var rules = new ChainPlanCompiler.ChainRules(71, 4, "latency", targets, false, null, bindings);
         var relay = layout.endpoints().get("2_4");
         var exit = layout.downstream(relay);
         var items = rules.endpoint(nodes.get(2L), relay, layout.peers().get("2_4"), exit, "192.0.2.4");
@@ -488,13 +490,25 @@ class NftablesForwardSuiteTest {
         assertEquals(21001, items.get(0).item().get("probePort"));
         assertEquals(0, items.get(1).item().get("probePort"));
         assertEquals(Map.of("ip", "192.0.2.4", "port", 21002), items.get(1).item().get("next"));
-        assertEquals("ch-71-2_4_t2-udp-g9", items.get(3).stamp(71, 9).get("resourceId"));
         var exits = rules.endpoint(nodes.get(4L), exit, layout.peers().get("4"), null, null);
         for (var rule : exits) {
             assertEquals("10.0.0.4", rule.item().get("snat"));
             assertEquals(List.of("192.0.2.2", "192.0.2.3"), rule.item().get("allowedPeers"));
         }
         assertEquals(List.of(targets.get(1)), exits.get(3).item().get("targets"));
+
+        bindings.replaceAll((id, binding) -> new ChainPlanCompiler.ChainBinding(binding.listenIp(), "10.0.0.22"));
+        var pinned = new ChainPlanCompiler.ChainRules(71, 4, "latency", targets, false, null, bindings);
+        assertEquals(entryItems, pinned.entry(nodes.get(1L), 19000, "entry", "192.0.2.2", 21000));
+        assertEquals(items, pinned.endpoint(nodes.get(2L), relay, layout.peers().get("2_4"), exit, "192.0.2.4"));
+        assertEquals("ch-71-2_4_t2-udp-g9", items.get(3).stamp(71, 9).get("resourceId"));
+        var selected = pinned.endpoint(nodes.get(4L), exit, layout.peers().get("4"), null, null);
+        assertEquals(4, selected.size());
+        for (int i = 0; i < selected.size(); i++) {
+            var expected = new java.util.HashMap<>(exits.get(i).item());
+            expected.put("snat", "10.0.0.22");
+            assertEquals(expected, selected.get(i).item());
+        }
     }
 
     @Test
@@ -503,10 +517,16 @@ class NftablesForwardSuiteTest {
         var detail = new EngineEligibilityService.NodeCheckDetail();
         detail.setNodeId(7L);
         detail.setListenIp("10.0.0.7");
+        detail.setSnatIp("10.0.0.7");
         result.getAffectedNodes().add(detail);
         var item = JSONObject.of("listen", JSONObject.of("ip", "10.0.0.7"), "snat", "10.0.0.7");
         var plan = JSONObject.of("7", com.alibaba.fastjson2.JSONArray.of(item));
         result.setEligible(true);
+        assertFalse(result.conflictsWithBindings(plan));
+        detail.setSnatIp("10.0.0.22");
+        assertTrue(result.conflictsWithBindings(plan));
+        item.put("role", "exit");
+        item.put("snat", "10.0.0.22");
         assertFalse(result.conflictsWithBindings(plan));
         item.getJSONObject("listen").put("ip", "192.0.2.7");
         assertTrue(result.conflictsWithBindings(plan));
@@ -514,6 +534,38 @@ class NftablesForwardSuiteTest {
         assertFalse(result.conflictsWithBindings(plan));
         result.reject("CHAIN_ADDRESS_CONFLICT", "pin no longer present");
         assertTrue(result.conflictsWithBindings(plan));
+    }
+
+    @Test
+    void changingAnExitPinChecksAllLastHopCandidatesButNotRelays() {
+        var chain = new ForwardChain();
+        chain.setInNodeId(1L);
+        chain.setHopsJson("[{\"nodeIds\":[2,3]},{\"nodeIds\":[4,5]}]");
+        for (long id = 1; id <= 5; id++) {
+            assertTrue(EngineDeploymentService.containsNode(chain, id, false));
+            assertEquals(id >= 4, EngineDeploymentService.containsNode(chain, id, true));
+        }
+        assertFalse(EngineDeploymentService.containsNode(chain, 6, false));
+    }
+
+    @Test
+    void exitSourceMustStayOnTheNicAndOnlyAppliesToTheLastHop() {
+        Node node = new Node();
+        node.setServerIp("192.0.2.1");
+        var addresses = List.of("192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2");
+        var original = new ChainPlanCompiler.ChainBinding("192.0.2.1", "192.0.2.1");
+        assertEquals(original, ChainPlanCompiler.chainBinding(node, 4, addresses, true));
+        node.setNftExitIp("192.0.2.2");
+        assertEquals(original, ChainPlanCompiler.chainBinding(node, 4, addresses, false));
+        assertEquals("192.0.2.2", ChainPlanCompiler.chainBinding(node, 4, addresses, true).snatIp());
+        for (String invalid : List.of("192.0.2.3", "2001:db8::1", "0.0.0.0", "127.0.0.1", "bad.host", "169.254.1.1")) {
+            node.setNftExitIp(invalid);
+            assertThrows(IllegalArgumentException.class, () -> ChainPlanCompiler.chainBinding(node, 4, addresses, true));
+            assertEquals(original, ChainPlanCompiler.chainBinding(node, 4, addresses, false));
+        }
+        node.setServerIp("2001:db8::1");
+        node.setNftExitIp("2001:db8:0:0:0:0:0:2");
+        assertEquals(node.getNftExitIp(), ChainPlanCompiler.chainBinding(node, 6, addresses, true).snatIp());
     }
 
     @Test

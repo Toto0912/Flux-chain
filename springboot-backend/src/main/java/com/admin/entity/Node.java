@@ -46,6 +46,8 @@ public class Node extends BaseEntity {
 
     private String nftLocalIp;
 
+    private String nftExitIp;
+
     private String nftAdminState;
 
     private Long nftPolicyEpoch;

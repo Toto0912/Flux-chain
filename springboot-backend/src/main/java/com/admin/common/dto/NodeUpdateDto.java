@@ -26,6 +26,10 @@ public class NodeUpdateDto {
     @javax.validation.constraints.Size(max = 45)
     private String nftLocalIp;
 
+    // Optional source for the final nftables hop only. Empty restores the listener address.
+    @javax.validation.constraints.Size(max = 45)
+    private String nftExitIp;
+
     @NotNull(message = "起始端口不能为空")
     @Min(value = 1, message = "起始端口必须大于0")
     @Max(value = 65535, message = "起始端口不能超过65535")

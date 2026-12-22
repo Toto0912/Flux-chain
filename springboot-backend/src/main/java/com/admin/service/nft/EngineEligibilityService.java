@@ -34,6 +34,8 @@ public class EngineEligibilityService {
         private String role;
         private boolean ready;
         private String listenIp;
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        private String snatIp;
         private int portCost;
         private int probeCost;
         private String reason;
@@ -61,7 +63,8 @@ public class EngineEligibilityService {
         boolean conflictsWithBindings(JSONObject groups) {
             if (errorCodes.contains("CHAIN_ADDRESS_CONFLICT")) return true;
             return eligible && (affectedNodes.size() != groups.size() || affectedNodes.stream().anyMatch(d ->
-                    !ChainPlanCompiler.matchesLocalBindings(groups.getJSONArray(d.getNodeId().toString()), d.getListenIp())));
+                    !new ChainPlanCompiler.ChainBinding(d.getListenIp(), d.getSnatIp())
+                            .matches(groups.getJSONArray(d.getNodeId().toString()))));
         }
 
         public void reject(String code, String reason) {
@@ -402,9 +405,12 @@ public class EngineEligibilityService {
             String conflict = protocolConflict(node, family, cap);
             if (conflict != null) return "节点「" + node.getName() + "」" + conflict;
             try {
-                String local = ChainPlanCompiler.chainLocalIp(node, family, cap == null ? null : cap.getLocalAddresses());
-                if (!ChainPlanCompiler.matchesLocalBindings(plan.getJSONArray(id.toString()), local))
-                    return "节点「" + node.getName() + "」本机地址已变化，请暂停后重新启用转发链";
+                var items = plan.getJSONArray(id.toString());
+                boolean exit = items != null && !items.isEmpty() && items.getJSONObject(0) != null
+                        && "exit".equals(items.getJSONObject(0).getString("role"));
+                var binding = ChainPlanCompiler.chainBinding(node, family, cap == null ? null : cap.getLocalAddresses(), exit);
+                if (!binding.matches(items))
+                    return "节点「" + node.getName() + "」监听地址或出口源 IP 已变化，请暂停后重新启用转发链";
             } catch (IllegalArgumentException invalid) {
                 return invalid.getMessage();
             }
@@ -412,12 +418,13 @@ public class EngineEligibilityService {
         return null;
     }
 
-    public Map<Long, String> chainLocalIps(Collection<Node> nodes, int family) {
-        Map<Long, String> addresses = new HashMap<>();
+    public Map<Long, ChainPlanCompiler.ChainBinding> chainBindings(Collection<Node> nodes, int family, Collection<Long> exits) {
+        Map<Long, ChainPlanCompiler.ChainBinding> addresses = new HashMap<>();
         for (Node node : nodes) {
             Long id = node.getId();
             var cap = capabilityRegistry.getFreshLive(id, WebSocketServer.activeSessionId(id));
-            addresses.put(id, ChainPlanCompiler.chainLocalIp(node, family, cap == null ? null : cap.getLocalAddresses()));
+            addresses.put(id, ChainPlanCompiler.chainBinding(node, family,
+                    cap == null ? null : cap.getLocalAddresses(), exits.contains(id)));
         }
         return Map.copyOf(addresses);
     }
@@ -550,7 +557,7 @@ public class EngineEligibilityService {
             if (chains != null) {
                 for (ForwardChain fc : chains) {
                     if (fc == null) continue;
-                    if (Objects.equals(fc.getInNodeId(), nodeId) || EngineDeploymentService.containsNode(fc, nodeId)) {
+                    if (EngineDeploymentService.containsNode(fc, nodeId, false)) {
                         count++;
                     }
                 }
@@ -647,7 +654,9 @@ public class EngineEligibilityService {
 
         if (!"forward".equals(role)) {
             try {
-                d.setListenIp(ChainPlanCompiler.chainLocalIp(node, family, cap.getLocalAddresses()));
+                var binding = ChainPlanCompiler.chainBinding(node, family, cap.getLocalAddresses(), "exit".equals(role));
+                d.setListenIp(binding.listenIp());
+                d.setSnatIp(binding.snatIp());
             } catch (IllegalArgumentException invalid) {
                 d.setReady(false);
                 if (cap.getLocalAddresses() != null && !cap.getLocalAddresses().isEmpty())

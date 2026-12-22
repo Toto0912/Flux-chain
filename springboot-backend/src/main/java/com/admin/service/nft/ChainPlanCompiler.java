@@ -233,15 +233,38 @@ public class ChainPlanCompiler {
         throw new IllegalArgumentException(prefix + "无法唯一确定转发 IP 的映射，请在节点编辑页指定转发链本机 IP");
     }
 
-    static boolean matchesLocalBindings(JSONArray items, String expected) {
-        if (items == null || items.isEmpty() || expected == null) return false;
-        for (int i = 0; i < items.size(); i++) {
-            JSONObject item = items.getJSONObject(i);
-            JSONObject listen = item == null ? null : item.getJSONObject("listen");
-            if (listen == null || !sameIp(expected, listen.getString("ip")) || !sameIp(expected, item.getString("snat")))
-                return false;
+    // Only the last hop may use a different source. Upstream peers still identify
+    // an entry/relay by its advertised IP, and the listener must keep its DNAT key.
+    public record ChainBinding(String listenIp, String snatIp) {
+        boolean matches(JSONArray items) {
+            if (items == null || items.isEmpty() || listenIp == null || snatIp == null) return false;
+            for (int i = 0; i < items.size(); i++) {
+                JSONObject item = items.getJSONObject(i);
+                JSONObject listen = item == null ? null : item.getJSONObject("listen");
+                if (listen == null || !sameIp(listenIp, listen.getString("ip")) || !sameIp(snatIp, item.getString("snat")))
+                    return false;
+                if (!listenIp.equals(snatIp) && !"exit".equals(item.getString("role"))) return false;
+            }
+            return true;
         }
-        return true;
+    }
+
+    public static String checkedExitIp(Node node, int family, Collection<String> reported) {
+        String ip = node.getNftExitIp();
+        String prefix = "节点「" + node.getName() + "」";
+        if (family == 0 || literalFamily(ip) != family || isForbiddenHostLiteral(ip))
+            throw new IllegalArgumentException(prefix + "转发链出口源 IP 必须是与转发 IP 同地址族的有效本机地址");
+        String selected = unmapIpLiteral(ip);
+        if (reported == null || reported.stream().noneMatch(a -> sameIp(selected, a)))
+            throw new IllegalArgumentException(prefix + "转发链出口源 IP 不在当前网卡上，请复检并重新选择");
+        return selected;
+    }
+
+    static ChainBinding chainBinding(Node node, int family, Collection<String> reported, boolean exit) {
+        String listen = chainLocalIp(node, family, reported);
+        String source = exit && node.getNftExitIp() != null && !node.getNftExitIp().isBlank()
+                ? checkedExitIp(node, family, reported) : listen;
+        return new ChainBinding(listen, source);
     }
 
     private static boolean sameIp(String expected, String actual) {
@@ -257,7 +280,7 @@ public class ChainPlanCompiler {
     }
 
     public record ChainRules(long chainId, int family, String strategy, List<Map<String, Object>> targets,
-                             boolean udpProbe, JSONObject health, Map<Long, String> localIps) {
+                             boolean udpProbe, JSONObject health, Map<Long, ChainBinding> bindings) {
         private Map<String, Object> base(Node node, int port, String transport, String role, String name) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("ownerKind", "chain");
@@ -266,9 +289,9 @@ public class ChainPlanCompiler {
             item.put("engine", "nftables");
             item.put("family", family);
             item.put("transport", transport);
-            String local = Objects.requireNonNull(localIps.get(node.getId()), "missing verified local IP");
-            item.put("listen", Map.of("ip", local, "port", port));
-            item.put("snat", local);
+            ChainBinding binding = Objects.requireNonNull(bindings.get(node.getId()), "missing verified chain addresses");
+            item.put("listen", Map.of("ip", binding.listenIp(), "port", port));
+            item.put("snat", "exit".equals(role) ? binding.snatIp() : binding.listenIp());
             item.put("billing", "entry".equals(role) ? "chain" : "diagnostic");
             item.put("serviceName", name);
             item.put("leaseSeconds", 120);
