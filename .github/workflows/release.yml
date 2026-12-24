@@ -39,12 +39,14 @@ jobs:
         run: |
           python3 scripts/check_release.py
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then python3 scripts/check_release.py "$GITHUB_REF_NAME"; fi
-          for script in tests/compose-health-order.sh tests/nft-dns-fixture.sh panel_install.sh install.sh build_node.sh vite-frontend/public/udp-echo/install-udp-echo.sh; do bash -n "$script"; done
+          for script in tests/compose-health-order.sh tests/nft-dns-fixture.sh panel_install.sh install.sh tests/independent-update-smoke.sh build_node.sh vite-frontend/public/udp-echo/install-udp-echo.sh; do bash -n "$script"; done
           sh -n vite-frontend/enable-ipv6.sh
           bash tests/local-install-smoke.sh
           bash tests/online-install-smoke.sh
           bash tests/network-mode-smoke.sh
           bash tests/deployment-failure-smoke.sh
+          bash tests/independent-update-smoke.sh
+          python3 tests/upgrade-hangup.py
       - name: Compose startup order
         run: |
           docker pull alpine:3.20
@@ -64,6 +66,10 @@ jobs:
           docker exec -i flux-ci-db mysql -u"$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < gost.sql
           docker exec flux-ci-db mysql -uroot -pfixture-root -e "CREATE DATABASE flux_tg_accept; GRANT ALL ON flux_tg_accept.* TO 'fixture'@'%';"
           docker exec -i flux-ci-db mysql -u"$DB_USER" -p"$DB_PASSWORD" "$FLUXCHAIN_REMINDER_TEST_DB" < gost.sql
+          # The direct upgrade must continue to work with the unchanged current v1.2.7 database.
+          git fetch --depth=1 origin refs/tags/v1.2.7
+          git show FETCH_HEAD:gost.sql | cmp - gost.sql
+          # These fixtures exercise the standalone maintenance SQL only.
           git fetch --depth=1 origin refs/tags/v1.2.2
           git show FETCH_HEAD:gost.sql > "$RUNNER_TEMP/legacy.sql"
           git fetch --depth=1 origin refs/tags/v1.2.6
@@ -248,16 +254,10 @@ jobs:
           version=$(cat VERSION)
           python3 scripts/check_release.py "$GITHUB_REF_NAME"
           release_notes=$(cat <<'EOF'
-          FluxChain v1.2.7 新增 **nftables 域名转发**。
+          FluxChain v1.9.9 是 v1 系列迁往 v2 的过渡版本，仍使用 Java 面板、配套 Go 节点和 v1 通信协议。
 
-          - 普通端口转发和全链路 nftables 转发链可使用域名目标，支持 IPv4、IPv6 及同地址族的固定 IP 混用。
-          - 入口或各候选出口独立解析域名。可在「网站配置」调整 DNS 刷新间隔，默认 300 秒。换址确认后，新连接使用新地址。
-          - 「引擎进度」新增 DNS 状态，改进多端口探测、健康检查、换址清理和节点重启后的恢复。
-          - 双 IP 节点可在「转发链出口源 IP」指定 nftables 最后一跳访问业务目标时使用的源地址。默认沿用原地址。修复了多地址节点的 UDP 探测回包可能选错源地址的问题。
-
-          **升级提示**　先备份数据库和节点状态，使用本页最新的 `panel_install.sh` 执行 `bash panel_install.sh update`，更新面板并迁移数据库。已安装早期 v1.2.7 的面板也需执行一次，已升级到 v1.2.7 的节点无需重复升级。
-
-          从更早版本升级时，请在启用域名目标前升级普通转发入口或转发链的全部候选出口。已有纯 IP 规则无需改写，请勿直接将已保存新版 DNS 设置的节点降回 v1.2.6。
+          - 仅支持当前 v1.2.7 覆盖版直升。在原安装目录运行本页的 `bash panel_install.sh update`，再到各节点运行新版 `bash install.sh -u`。两者可分批更新，无需配置面板到节点的 SSH 或站点适配器。
+          - 保留数据库、原配置、节点身份和 nftables 计量状态。更新前自动备份，启动失败尝试恢复原程序。建议在低流量时段操作，节点重启可能中断现有连接并漏计少量未上报流量。
           EOF
           )
           release_notes+=$'\n\n'"[安装与更新说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md)"

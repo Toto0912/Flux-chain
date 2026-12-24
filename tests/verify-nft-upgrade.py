@@ -111,14 +111,24 @@ if recent:
     # Run the actual installer check with this container's mysql client and disposable schema.
     installer = Path("panel_install.sh").read_text(encoding="utf-8")
     check = re.search(r"(?ms)^verify_forward_schema\(\) \{.*?^\}", installer).group(0)
-    def installer_accepts():
-        script = """
-        export MYSQL_DATABASE=flux_upgrade_126 MYSQL_USER=root MYSQL_PASSWORD="$MYSQL_ROOT_PASSWORD"
+    def installer_accepts(database=recent_db):
+        assert re.fullmatch(r"[A-Za-z0-9_]+", database)
+        script = "export MYSQL_DATABASE=" + database + "\n" + """
+        export MYSQL_USER=root MYSQL_PASSWORD="$MYSQL_ROOT_PASSWORD"
         docker() { [[ "$1 $2" == "exec gost-mysql" ]] || return 1; shift 2; "$@"; }
         """ + check + "\nif verify_forward_schema; then echo ok; else echo invalid; fi\n"
         return subprocess.check_output(["docker","exec","-i",container,"bash","-eu"],
                                        input=script.encode()).strip() == b"ok"
+    assert installer_accepts(os.environ.get("DB_NAME", "flux_r3"))
     assert installer_accepts()
+    sql("CREATE TABLE _fc2_installation (id INT PRIMARY KEY)", recent_db)
+    assert not installer_accepts()
+    sql("DROP TABLE _fc2_installation", recent_db)
+    sql("RENAME TABLE engine_usage_cursor TO test_cursor", recent_db)
+    assert not installer_accepts()
+    sql("RENAME TABLE test_cursor TO engine_usage_cursor", recent_db)
+    assert installer_accepts()
+    print("current v1.2.7 installer accepts unchanged schemas and rejects incomplete or v2 databases")
     sql("ALTER TABLE node MODIFY nft_exit_ip VARCHAR(15) NULL", recent_db)
     assert not installer_accepts()
     sql("ALTER TABLE node MODIFY nft_exit_ip VARCHAR(45) NULL", recent_db)

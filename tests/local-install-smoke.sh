@@ -22,9 +22,9 @@ if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then
   fi
 fi
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-mkdir -p "$ROOT/work-logs"
-TEST_TMP=$(mktemp -d "$ROOT/work-logs/install-smoke-XXXXXX")
+TEST_TMP=$(mktemp -d)
 export TEST_TMP
+trap 'rm -rf -- "$TEST_TMP"' EXIT
 mkdir -p "$TEST_TMP/bin" "$TEST_TMP/package/springboot-backend/src/main/resources/db" "$TEST_TMP/package/vite-frontend"
 cp "$ROOT/panel_install.sh" "$ROOT/install.sh" "$ROOT/docker-compose-v4.yml" "$ROOT/docker-compose-v6.yml" "$ROOT/gost.sql" "$TEST_TMP/package/"
 cp "$ROOT/springboot-backend/Dockerfile" "$TEST_TMP/package/springboot-backend/"
@@ -46,7 +46,7 @@ case "$*" in
   "exec gost-mysql sh -c "*nft_target_family*) echo "${MOCK_FAMILY_VALID:-1}"; exit "${MOCK_SCHEMA_QUERY_FAIL:-0}" ;;
   "exec gost-mysql sh -c "*) exit "${MOCK_DB_READY_FAIL:-0}" ;;
   "exec springboot-backend env") printf 'DB_NAME=test_db\nDB_USER=test_user\nDB_PASSWORD=test_password\nDB_HOST=mysql\n' ;;
-  "exec -i gost-mysql sh -c "*) cat > "$TEST_TMP/migration.sql"; exit "${MOCK_MIGRATION_FAIL:-0}" ;;
+  "exec -i gost-mysql sh -c "*) cat > "$TEST_TMP/admin.sql" ;;
   "ps -a -q")
     [[ "${MOCK_PS_FAIL:-0}" == 1 ]] && exit 1
     [[ "${MOCK_IMAGES:-0}" == 1 ]] && printf 'cid_active\n'
@@ -71,8 +71,9 @@ case "$*" in
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.4\tsha256:old124\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.5\tsha256:old125\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.6\tsha256:old126\n'
-      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.7\tsha256:current127\n'
-      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.8\tsha256:newer128\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.2.7\tsha256:old127\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.9.9\tsha256:current199\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t2.0.0\tsha256:newer200\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\tlatest\tsha256:latesttag\n'
       printf 'ghcr.io/toto0912/flux-chain-frontend\t<none>\tsha256:danglingfe\n'
       printf 'nginx\tlatest\tsha256:nginx1\n'
@@ -104,61 +105,30 @@ grep -q '^compose build backend frontend$' "$TEST_TMP/docker.calls"
 grep -q '^compose up -d --no-deps --no-build --pull never --force-recreate backend frontend$' "$TEST_TMP/docker.calls"
 cp "$TEST_TMP/package/.env" "$TEST_TMP/env.before"
 grep -q '^compose up -d --no-build --pull never mysql$' "$TEST_TMP/docker.calls"
-grep -q 'CREATE TABLE IF NOT EXISTS `forward_chain`' "$TEST_TMP/migration.sql"
+! grep -q '^exec -i gost-mysql ' "$TEST_TMP/docker.calls"
 "${PYTHON:-python3}" - "$TEST_TMP/docker.calls" <<'PY'
 from pathlib import Path
 import sys
 calls=Path(sys.argv[1]).read_text().splitlines()
 start=calls.index('compose up -d --no-build --pull never mysql')
-migration=next(i for i,c in enumerate(calls) if c.startswith('exec -i gost-mysql sh -c '))
 application=calls.index('compose up -d --no-deps --no-build --pull never --force-recreate backend frontend')
 check=next(i for i,c in enumerate(calls) if 'nft_target_family' in c)
-if not start < migration < check < application: raise SystemExit("invalid deployment order")
+if not start < check < application: raise SystemExit("invalid deployment order")
 PY
-echo 'PASS first install migrates the initialized database before starting the panel'
+echo 'PASS first install verifies the current schema before starting the panel'
 
-for failure in readiness migration; do
+for failure in readiness schema; do
   cp -r "$TEST_TMP/package" "$TEST_TMP/$failure"
   rm "$TEST_TMP/$failure/.env"
   : > "$TEST_TMP/docker.calls"
   if [[ "$failure" == readiness ]]; then
     if printf '17002\n17003\n' | MOCK_DB_READY_FAIL=1 "$BASH" "$TEST_TMP/$failure/panel_install.sh" install > "$TEST_TMP/$failure.out" 2>&1; then echo 'FAIL expected readiness error'; exit 1; fi
   else
-    if printf '17002\n17003\n' | MOCK_MIGRATION_FAIL=7 "$BASH" "$TEST_TMP/$failure/panel_install.sh" install > "$TEST_TMP/$failure.out" 2>&1; then echo 'FAIL expected migration error'; exit 1; fi
+    if printf '17002\n17003\n' | MOCK_FAMILY_VALID=0 "$BASH" "$TEST_TMP/$failure/panel_install.sh" install > "$TEST_TMP/$failure.out" 2>&1; then echo 'FAIL expected schema error'; exit 1; fi
   fi
   ! grep -q '^compose up -d --no-deps --no-build --pull never --force-recreate backend frontend$' "$TEST_TMP/docker.calls"
 done
-echo 'PASS database initialization/migration errors prevent panel startup'
-
-# Updating preserves credentials and includes the custom schema migration.
-: > "$TEST_TMP/docker.calls"
-"$BASH" "$TEST_TMP/package/panel_install.sh" update > "$TEST_TMP/update.out"
-cmp "$TEST_TMP/env.before" "$TEST_TMP/package/.env"
-grep -q 'CREATE TABLE IF NOT EXISTS `forward_chain`' "$TEST_TMP/migration.sql"
-! grep -Eq '^compose (down|pull)' "$TEST_TMP/docker.calls"
-"${PYTHON:-python3}" - "$TEST_TMP/docker.calls" <<'PY'
-from pathlib import Path
-import sys
-calls=Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
-points=[next(i for i,c in enumerate(calls) if part in c) for part in
-        ["compose build backend frontend","compose stop backend","mysqldump ","exec -i gost-mysql","nft_target_family","--force-recreate backend frontend"]]
-if points != sorted(points): raise SystemExit("Unsafe update order")
-PY
-: > "$TEST_TMP/docker.calls"
-if MOCK_MIGRATION_FAIL=1 "$BASH" "$TEST_TMP/package/panel_install.sh" update; then echo 'expected update migration failure'; exit 1; fi
-if grep -q -- '--force-recreate backend frontend' "$TEST_TMP/docker.calls"; then echo 'backend started after failed migration'; exit 1; fi
-cmp "$TEST_TMP/env.before" "$TEST_TMP/package/.env"
-echo 'PASS update preserves credentials and backups, failed migration leaves application stopped'
-for failure in MOCK_FAMILY_VALID=0 MOCK_SCHEMA_QUERY_FAIL=1; do
-  : > "$TEST_TMP/docker.calls"
-  if env "$failure" "$BASH" "$TEST_TMP/package/panel_install.sh" update > "$TEST_TMP/schema.out" 2>&1; then
-    echo 'FAIL expected invalid or unreadable schema to block update'; exit 1
-  fi
-  grep -q 'nft_target_family' "$TEST_TMP/schema.out"
-  grep -q '旧后端已停止' "$TEST_TMP/schema.out"
-  if grep -q -- '--force-recreate backend frontend' "$TEST_TMP/docker.calls"; then echo 'FAIL invalid schema deployed'; exit 1; fi
-done
-echo 'PASS installer blocks service replacement on schema mismatch or query error'
+echo 'PASS database initialization/schema errors prevent panel startup'
 
 # Panel cleanup removes strictly older FluxChain images and preserves newer/latest/active/unrelated images.
 : > "$TEST_TMP/docker.calls"
@@ -178,7 +148,8 @@ grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.3$' "$TEST_TMP/docker.ca
 grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.4$' "$TEST_TMP/docker.calls"
 grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.5$' "$TEST_TMP/docker.calls"
 grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.6$' "$TEST_TMP/docker.calls"
-if grep -Eq '^rmi .*:1\.2\.[78]$' "$TEST_TMP/docker.calls"; then
+grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1\.2\.7$' "$TEST_TMP/docker.calls"
+if grep -Eq '^rmi .*:(1\.9\.9|2\.0\.0)$' "$TEST_TMP/docker.calls"; then
   echo 'FAIL cleanup removed current or newer image' >&2; exit 1
 fi
 ! grep -q 'latest' "$TEST_TMP/docker.calls"
@@ -196,15 +167,9 @@ for query_fail in MOCK_PS_FAIL MOCK_INSPECT_FAIL MOCK_IMAGES_FAIL; do
 done
 echo 'PASS panel cleanup fails closed on Docker query errors'
 
-# PANEL_CLEANUP_OLD_IMAGES=1 runs cleanup at the end of update.
-: > "$TEST_TMP/docker.calls"
-MOCK_IMAGES=1 PANEL_CLEANUP_OLD_IMAGES=1 "$BASH" "$TEST_TMP/package/panel_install.sh" update > "$TEST_TMP/update-cleanup.out"
-grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1.1.5$' "$TEST_TMP/docker.calls"
-echo 'PASS panel update supports automatic old image cleanup'
-
 # A failed build never reaches container recreation.
 : > "$TEST_TMP/docker.calls"
-if MOCK_BUILD_FAIL=23 "$BASH" "$TEST_TMP/package/panel_install.sh" update > "$TEST_TMP/failed-build.out" 2>&1; then
+if (source "$TEST_TMP/package/panel_install.sh"; DOCKER_CMD="docker compose"; export MOCK_BUILD_FAIL=23; prepare_local_images) > "$TEST_TMP/failed-build.out" 2>&1; then
   echo 'FAIL expected build error' >&2; exit 1
 fi
 ! grep -q '^compose up ' "$TEST_TMP/docker.calls"
@@ -215,7 +180,7 @@ echo 'PASS build failure leaves existing services untouched'
 mkdir -p "$TEST_TMP/package/images"
 printf 'mock image archive\n' > "$TEST_TMP/package/images/panel-images.tar.gz"
 : > "$TEST_TMP/docker.calls"
-PANEL_IMAGE_MODE=load "$BASH" "$TEST_TMP/package/panel_install.sh" update > "$TEST_TMP/load.out"
+(source "$TEST_TMP/package/panel_install.sh"; DOCKER_CMD="docker compose"; PANEL_IMAGE_MODE=load prepare_local_images) > "$TEST_TMP/load.out"
 grep -q '^load -i ' "$TEST_TMP/docker.calls"
 ! grep -Eq '(^pull |^compose (build|pull))' "$TEST_TMP/docker.calls"
 echo 'PASS local image archive mode does not pull/build'
@@ -223,18 +188,23 @@ echo 'PASS local image archive mode does not pull/build'
 # Missing inputs fail before any build or service replacement.
 mv "$TEST_TMP/package/gost.sql" "$TEST_TMP/package/gost.sql.hidden"
 : > "$TEST_TMP/docker.calls"
-if "$BASH" "$TEST_TMP/package/panel_install.sh" update > "$TEST_TMP/missing.out" 2>&1; then
+if (source "$TEST_TMP/package/panel_install.sh"; prepare_local_files) > "$TEST_TMP/missing.out" 2>&1; then
   echo 'FAIL expected missing resource error' >&2; exit 1
 fi
 ! grep -Eq '^compose (build|up)' "$TEST_TMP/docker.calls"
 echo 'PASS missing local resources stop deployment'
 
+# No real MainPID exists in the mocked systemd fixture. The mismatch case is covered separately.
+printf '\nnode_process_matches() { return 0; }\n' >> "$TEST_TMP/package/install.sh"
 # Node updates validate the new executable before stopping the old service.
 if "$BASH" > "$TEST_TMP/node-invalid.out" 2>&1 <<'NODE'; then
   source "$TEST_TMP/package/install.sh"
   INSTALL_DIR="$TEST_TMP/node"
   mkdir -p "$INSTALL_DIR"
   printf 'existing-config\n' > "$INSTALL_DIR/config.json"
+  printf '{"services":[]}\n' > "$INSTALL_DIR/gost.json"
+  printf '#!%s\necho FluxChain Node 1.2.7 old-version\n' "$BASH" > "$INSTALL_DIR/gost"
+  chmod 755 "$INSTALL_DIR/gost"
   printf "#!%s\nexit 8\n" "$BASH" > "$TEST_TMP/bad-gost"
   BINARY_FILE="$TEST_TMP/bad-gost"
   systemctl() { printf '%s\n' "$*" >> "$TEST_TMP/systemctl.calls"; }
@@ -250,7 +220,7 @@ echo 'PASS invalid node binary does not stop original service'
   source "$TEST_TMP/package/install.sh"
   INSTALL_DIR="$TEST_TMP/node"
   NODE_HEALTH_CHECKS=1 NODE_HEALTH_INTERVAL=0
-  printf '#!%s\necho gost-test\n' "$BASH" > "$TEST_TMP/good-gost"
+  printf '#!%s\necho FluxChain Node 1.9.9 gost-test\n' "$BASH" > "$TEST_TMP/good-gost"
   BINARY_FILE="$TEST_TMP/good-gost"
   systemctl() { printf '%s\n' "$*" >> "$TEST_TMP/systemctl.calls"; [[ "$1" == "show" ]] && echo 0; return 0; }
   update_gost
@@ -258,12 +228,16 @@ echo 'PASS invalid node binary does not stop original service'
 grep -q '^stop gost$' "$TEST_TMP/systemctl.calls"
 grep -q '^start gost$' "$TEST_TMP/systemctl.calls"
 grep -q 'existing-config' "$TEST_TMP/node/config.json"
-test ! -e "$TEST_TMP/node/gost.bak"
-echo 'PASS local node update preserves configuration and removes backup on success'
+backup=("$TEST_TMP/node"/.backup-1.2.7-*)
+[[ ${#backup[@]} == 1 && -s "$backup/gost" ]]
+grep -q 'old-version' "$backup/gost"
+cmp "$backup/config.json" "$TEST_TMP/node/config.json"
+cmp "$backup/gost.json" "$TEST_TMP/node/gost.json"
+echo 'PASS local node update preserves configuration and creates a private backup'
 
 # Node update rolls back when the new binary crashes on startup.
-printf '#!%s\necho old-version\n' "$BASH" > "$TEST_TMP/node/gost"
-printf '#!%s\necho new-version\n' "$BASH" > "$TEST_TMP/new-gost"
+printf '#!%s\necho FluxChain Node 1.2.7 old-version\n' "$BASH" > "$TEST_TMP/node/gost"
+printf '#!%s\necho FluxChain Node 1.9.9 new-version\n' "$BASH" > "$TEST_TMP/new-gost"
 : > "$TEST_TMP/systemctl.calls"
 if "$BASH" > "$TEST_TMP/node-rollback.out" 2>&1 <<'ROLLBACK'; then
   source "$TEST_TMP/package/install.sh"
@@ -289,11 +263,10 @@ ROLLBACK
   echo 'FAIL crashed node update should fail after rollback' >&2; exit 1
 fi
 grep -q 'old-version' "$TEST_TMP/node/gost"
-test ! -e "$TEST_TMP/node/gost.bak"
 echo 'PASS crashed node update rolls back to previous binary'
 
 # Node update also rolls back when systemd NRestarts > 0 even if is-active is true.
-printf '#!%s\necho old-version\n' "$BASH" > "$TEST_TMP/node/gost"
+printf '#!%s\necho FluxChain Node 1.2.7 old-version\n' "$BASH" > "$TEST_TMP/node/gost"
 rm -f "$TEST_TMP/active-checks"
 if "$BASH" > "$TEST_TMP/node-restart-rollback.out" 2>&1 <<'RESTART_ROLLBACK'; then
   source "$TEST_TMP/package/install.sh"
@@ -317,11 +290,10 @@ RESTART_ROLLBACK
   echo 'FAIL restarting node update should fail after rollback' >&2; exit 1
 fi
 grep -q 'old-version' "$TEST_TMP/node/gost"
-test ! -e "$TEST_TMP/node/gost.bak"
 echo 'PASS restarting node update rolls back to previous binary'
 
 # Backup failure happens before systemctl stop, leaving old service running.
-printf '#!%s\necho old-version\n' "$BASH" > "$TEST_TMP/node/gost"
+printf '#!%s\necho FluxChain Node 1.2.7 old-version\n' "$BASH" > "$TEST_TMP/node/gost"
 : > "$TEST_TMP/backup-fail-systemctl.calls"
 if "$BASH" > "$TEST_TMP/node-backup-fail.out" 2>&1 <<'BACKUP_FAIL'; then
   source "$TEST_TMP/package/install.sh"
@@ -335,12 +307,11 @@ BACKUP_FAIL
   echo 'FAIL backup failure should abort update' >&2; exit 1
 fi
 test ! -s "$TEST_TMP/backup-fail-systemctl.calls"
-test ! -e "$TEST_TMP/node/gost.bak"
 grep -q 'old-version' "$TEST_TMP/node/gost"
 echo 'PASS backup failure does not stop original node service'
 
 # Replacement (mv) failure after partial write triggers rollback and restores old service.
-printf '#!%s\necho old-version\n' "$BASH" > "$TEST_TMP/node/gost"
+printf '#!%s\necho FluxChain Node 1.2.7 old-version\n' "$BASH" > "$TEST_TMP/node/gost"
 if "$BASH" > "$TEST_TMP/node-mv-fail.out" 2>&1 <<'MV_FAIL'; then
   source "$TEST_TMP/package/install.sh"
   INSTALL_DIR="$TEST_TMP/node"
@@ -359,11 +330,10 @@ MV_FAIL
   echo 'FAIL mv failure should fail after rollback' >&2; exit 1
 fi
 grep -q 'old-version' "$TEST_TMP/node/gost"
-test ! -e "$TEST_TMP/node/gost.bak"
 echo 'PASS binary replacement failure rolls back and restores old binary'
 
 # Double mv failure (both replace and rollback mv fail) still restarts intact old binary.
-printf '#!%s\necho old-version\n' "$BASH" > "$TEST_TMP/node/gost"
+printf '#!%s\necho FluxChain Node 1.2.7 old-version\n' "$BASH" > "$TEST_TMP/node/gost"
 : > "$TEST_TMP/double-mv-systemctl.calls"
 if "$BASH" > "$TEST_TMP/node-double-mv-fail.out" 2>&1 <<'DOUBLE_MV_FAIL'; then
   source "$TEST_TMP/package/install.sh"
@@ -378,12 +348,11 @@ DOUBLE_MV_FAIL
 fi
 grep -q '^start gost$' "$TEST_TMP/double-mv-systemctl.calls"
 grep -q 'old-version' "$TEST_TMP/node/gost"
-test -s "$TEST_TMP/node/gost.bak"
-rm -f "$TEST_TMP/node/gost.bak"
+grep -q old-version "$TEST_TMP/node"/.backup-1.2.7-*/gost
 echo 'PASS double mv failure restarts intact old binary and preserves backup'
 
 # Unreadable NRestarts fails health confirmation and triggers rollback.
-printf '#!%s\necho old-version\n' "$BASH" > "$TEST_TMP/node/gost"
+printf '#!%s\necho FluxChain Node 1.2.7 old-version\n' "$BASH" > "$TEST_TMP/node/gost"
 if "$BASH" > "$TEST_TMP/node-nrestarts-fail.out" 2>&1 <<'NRESTARTS_FAIL'; then
   source "$TEST_TMP/package/install.sh"
   INSTALL_DIR="$TEST_TMP/node"
@@ -407,7 +376,6 @@ NRESTARTS_FAIL
   echo 'FAIL unreadable NRestarts should trigger rollback' >&2; exit 1
 fi
 grep -q 'old-version' "$TEST_TMP/node/gost"
-test ! -e "$TEST_TMP/node/gost.bak"
 echo 'PASS unreadable NRestarts fails closed and rolls back'
 
 # Fresh node install writes config/service and must never invoke uninstall_gost.
@@ -483,4 +451,4 @@ test ! -e "$TEST_TMP/node-fresh"
 test ! -e "$TEST_TMP/node-fresh.service"
 grep -q '^disable --now gost$' "$TEST_TMP/uninstall-systemctl.calls"
 echo 'PASS node uninstall respects confirmation and removes service/config'
-echo "Smoke-test output: $TEST_TMP"
+echo "PASS local installer suite"

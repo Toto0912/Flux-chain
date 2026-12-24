@@ -5,12 +5,10 @@ set -e
 export LANG=en_US.UTF-8
 export LC_ALL=C
 
-
-
 # 安装和更新仅使用 Toto0912/flux-chain 的匹配版本资源。
-RELEASE_VERSION="1.2.7"
+RELEASE_VERSION="1.9.9"
 RELEASE_URL="https://github.com/Toto0912/flux-chain/releases/download/v$RELEASE_VERSION"
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 cd "$SCRIPT_DIR"
 
 get_docker_compose_file() {
@@ -105,7 +103,6 @@ fetch_release_file() {
 }
 
 prepare_local_files() (
-  local mode="${1:-install}"
   local compose_file resource staged backup name
   local -a resources=() published=()
   compose_file=$(get_docker_compose_file) || return 1
@@ -142,9 +139,7 @@ prepare_local_files() (
       fetch_release_file "fluxchain-panel-v$RELEASE_VERSION.tar.gz" "$staged/panel.tar.gz" || return 1
       for resource in docker-compose-v4.yml docker-compose-v6.yml gost.sql springboot-backend/src/main/resources/db/upgrade_forward_chain.sql springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql; do
         if [[ "$resource" == gost.sql && -s "$SCRIPT_DIR/gost.sql" ]]; then
-          if [[ "$mode" == install ]]; then
-            echo "保留并使用安装目录已有的 gost.sql。"
-          fi
+          echo "保留并使用安装目录已有的 gost.sql。"
           continue
         fi
         mkdir -p "$staged/new/$(dirname "$resource")" || return 1
@@ -180,6 +175,12 @@ prepare_local_files() (
 )
 
 prepare_local_images() {
+  local resource image
+  local -a services=(backend frontend) images=()
+  if [[ ${1:-} != update ]]; then
+    services=(mysql backend frontend)
+    images=(mysql:5.7)
+  fi
   case "${PANEL_IMAGE_MODE:-pull}" in
     build)
       for resource in springboot-backend/Dockerfile vite-frontend/Dockerfile; do
@@ -194,9 +195,10 @@ prepare_local_images() {
       export BACKEND_IMAGE="ghcr.io/toto0912/flux-chain-backend:$RELEASE_VERSION"
       export FRONTEND_IMAGE="ghcr.io/toto0912/flux-chain-frontend:$RELEASE_VERSION"
       $DOCKER_CMD config -q || return 1
+      if [[ ${1:-} == update ]]; then check_compose_images "$RELEASE_VERSION" || return 1; fi
       if [[ "${PANEL_IMAGE_MODE:-pull}" == pull ]]; then
         echo "下载 FluxChain v$RELEASE_VERSION 面板镜像..."
-        if ! $DOCKER_CMD pull mysql backend frontend; then
+        if ! $DOCKER_CMD pull "${services[@]}"; then
           echo "镜像仓库暂不可用，改用同版本 Release 镜像包..."
           ( set -e
             workdir=$(mktemp -d) || exit 1
@@ -212,7 +214,7 @@ prepare_local_images() {
       fi
       ;;
   esac
-  for image in mysql:5.7 "$BACKEND_IMAGE" "$FRONTEND_IMAGE"; do
+  for image in "${images[@]}" "$BACKEND_IMAGE" "$FRONTEND_IMAGE"; do
     docker image inspect "$image" >/dev/null || return 1
   done
 }
@@ -243,7 +245,7 @@ check_docker() {
 # 显示菜单
 show_menu() {
   echo "==============================================="
-  echo "          FluxChain v1.2.7 面板管理脚本"
+  echo "          FluxChain v1.9.9 面板管理脚本"
   echo "==============================================="
   echo "请选择操作："
   echo "1. 安装面板"
@@ -266,8 +268,6 @@ generate_random() {
 # 获取用户输入的配置参数
 get_config_params() {
   echo "🔧 请输入配置参数："
-
-
 
   read -p "前端端口（默认 6366）: " FRONTEND_PORT
   FRONTEND_PORT=${FRONTEND_PORT:-6366}
@@ -306,548 +306,26 @@ wait_for_database_initialization() {
   return 1
 }
 
-migrate_database() {
-  # 执行数据库字段变更
-  echo "🔄 执行数据库结构更新..."
-
-  # 创建临时迁移文件（现在有了数据库信息）
-  local migration
-  migration=$(mktemp "$SCRIPT_DIR/.migration-XXXXXX") || return 1
-  cat > "$migration" <<EOF || { echo "迁移脚本写入失败：$migration" >&2; return 1; }
--- 数据库结构更新
-
-
--- user 表：删除 name 字段（如果存在）
-SET @sql = (
-  SELECT IF(
-    EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'user'
-        AND column_name = 'name'
-    ),
-    'ALTER TABLE \`user\` DROP COLUMN \`name\`;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- node 表：删除 port 字段、添加 server_ip 字段（如果不存在）
-SET @sql = (
-  SELECT IF(
-    EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'node'
-        AND column_name = 'port'
-    ),
-    'ALTER TABLE \`node\` DROP COLUMN \`port\`;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'node'
-        AND column_name = 'server_ip'
-    ),
-    'ALTER TABLE \`node\` ADD COLUMN \`server_ip\` VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- 将 ip 赋值给 server_ip（如果字段都存在）
-UPDATE \`node\`
-SET \`server_ip\` = \`ip\`
-WHERE \`server_ip\` IS NULL;
-
--- node 表：修改 ip 字段类型为 longtext
-SET @sql = (
-  SELECT IF(
-    EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'node'
-        AND column_name = 'ip'
-        AND data_type = 'varchar'
-    ),
-    'ALTER TABLE \`node\` MODIFY COLUMN \`ip\` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- node 表：添加 version 字段（如果不存在）
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'node'
-        AND column_name = 'version'
-    ),
-    'ALTER TABLE \`node\` ADD COLUMN \`version\` VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- node 表：添加 port_sta 字段（如果不存在）
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'node'
-        AND column_name = 'port_sta'
-    ),
-    'ALTER TABLE \`node\` ADD COLUMN \`port_sta\` INT(10) DEFAULT 1000 COMMENT ''端口起始范围'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- node 表：添加 port_end 字段（如果不存在）
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'node'
-        AND column_name = 'port_end'
-    ),
-    'ALTER TABLE \`node\` ADD COLUMN \`port_end\` INT(10) DEFAULT 65535 COMMENT ''端口结束范围'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- 为现有节点设置默认端口范围
-UPDATE \`node\`
-SET \`port_sta\` = 1000, \`port_end\` = 65535
-WHERE \`port_sta\` IS NULL OR \`port_end\` IS NULL;
-
--- node 表：添加 http、tls、socks 字段（如果不存在）
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'node'
-        AND column_name = 'http'
-    ),
-    'ALTER TABLE \`node\` ADD COLUMN \`http\` INT(10) DEFAULT 0 COMMENT ''HTTP 服务端口'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'node'
-        AND column_name = 'tls'
-    ),
-    'ALTER TABLE \`node\` ADD COLUMN \`tls\` INT(10) DEFAULT 0 COMMENT ''TLS 服务端口'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'node'
-        AND column_name = 'socks'
-    ),
-    'ALTER TABLE \`node\` ADD COLUMN \`socks\` INT(10) DEFAULT 0 COMMENT ''SOCKS 服务端口'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- 为现有节点设置 http、tls、socks 默认值
-UPDATE \`node\`
-SET \`http\` = IFNULL(\`http\`, 0),
-    \`tls\` = IFNULL(\`tls\`, 0),
-    \`socks\` = IFNULL(\`socks\`, 0);
-
--- tunnel 表：删除废弃字段（如果存在）
-SET @sql = (
-  SELECT IF(
-    EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'tunnel'
-        AND column_name = 'in_port_sta'
-    ),
-    'ALTER TABLE \`tunnel\` DROP COLUMN \`in_port_sta\`;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
-SET @sql = (
-  SELECT IF(
-    EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'tunnel'
-        AND column_name = 'in_port_end'
-    ),
-    'ALTER TABLE \`tunnel\` DROP COLUMN \`in_port_end\`;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
-SET @sql = (
-  SELECT IF(
-    EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'tunnel'
-        AND column_name = 'out_ip_sta'
-    ),
-    'ALTER TABLE \`tunnel\` DROP COLUMN \`out_ip_sta\`;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
-SET @sql = (
-  SELECT IF(
-    EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'tunnel'
-        AND column_name = 'out_ip_end'
-    ),
-    'ALTER TABLE \`tunnel\` DROP COLUMN \`out_ip_end\`;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- tunnel 表：添加 tcp_listen_addr、udp_listen_addr、protocol（如果不存在）
-
--- tcp_listen_addr
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'tunnel'
-        AND column_name = 'tcp_listen_addr'
-    ),
-    'ALTER TABLE \`tunnel\` ADD COLUMN \`tcp_listen_addr\` VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT ''[::]'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- udp_listen_addr
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'tunnel'
-        AND column_name = 'udp_listen_addr'
-    ),
-    'ALTER TABLE \`tunnel\` ADD COLUMN \`udp_listen_addr\` VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT ''[::]'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- protocol
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'tunnel'
-        AND column_name = 'protocol'
-    ),
-    'ALTER TABLE \`tunnel\` ADD COLUMN \`protocol\` VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT ''tls'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- traffic_ratio (流量倍率)
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'tunnel'
-        AND column_name = 'traffic_ratio'
-    ),
-    'ALTER TABLE \`tunnel\` ADD COLUMN \`traffic_ratio\` DECIMAL(10,1) NOT NULL DEFAULT 1.0 COMMENT ''流量倍率'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- 为现有数据设置默认流量倍率
-UPDATE \`tunnel\`
-SET \`traffic_ratio\` = 1.0
-WHERE \`traffic_ratio\` IS NULL;
-
--- forward 表：删除 proxy_protocol 字段（如果存在）
-SET @sql = (
-  SELECT IF(
-    EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'forward'
-        AND column_name = 'proxy_protocol'
-    ),
-    'ALTER TABLE \`forward\` DROP COLUMN \`proxy_protocol\`;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- forward 表：修改 remote_addr 字段类型为 longtext
-SET @sql = (
-  SELECT IF(
-    EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'forward'
-        AND column_name = 'remote_addr'
-        AND data_type = 'varchar'
-    ),
-    'ALTER TABLE \`forward\` MODIFY COLUMN \`remote_addr\` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- forward 表：添加 strategy 字段（负载均衡策略）
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'forward'
-        AND column_name = 'strategy'
-    ),
-    'ALTER TABLE \`forward\` ADD COLUMN \`strategy\` VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT ''fifo'' COMMENT ''负载均衡策略'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- 为现有数据设置默认负载均衡策略
-UPDATE \`forward\`
-SET \`strategy\` = 'fifo'
-WHERE \`strategy\` IS NULL;
-
--- forward 表：添加 inx 字段（排序索引）
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'forward'
-        AND column_name = 'inx'
-    ),
-    'ALTER TABLE \`forward\` ADD COLUMN \`inx\` INT(10) DEFAULT 0 COMMENT ''排序索引'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- 为现有数据设置默认排序索引
-UPDATE \`forward\`
-SET \`inx\` = 0
-WHERE \`inx\` IS NULL;
-
--- tunnel 表：添加 interface_name 字段（如果不存在）
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'tunnel'
-        AND column_name = 'interface_name'
-    ),
-    'ALTER TABLE \`tunnel\` ADD COLUMN \`interface_name\` VARCHAR(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- forward 表：添加 interface_name 字段（如果不存在）
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'forward'
-        AND column_name = 'interface_name'
-    ),
-    'ALTER TABLE \`forward\` ADD COLUMN \`interface_name\` VARCHAR(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL;',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- 创建 vite_config 表（如果不存在）
-CREATE TABLE IF NOT EXISTS \`vite_config\` (
-  \`id\` int(10) NOT NULL AUTO_INCREMENT,
-  \`name\` varchar(200) NOT NULL,
-  \`value\` varchar(200) NOT NULL,
-  \`time\` bigint(20) NOT NULL,
-  PRIMARY KEY (\`id\`),
-  UNIQUE KEY \`unique_name\` (\`name\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- 创建 statistics_flow 表（如果不存在）
-CREATE TABLE IF NOT EXISTS \`statistics_flow\` (
-  \`id\` bigint(20) NOT NULL AUTO_INCREMENT,
-  \`user_id\` int(10) NOT NULL,
-  \`flow\` bigint(20) NOT NULL,
-  \`total_flow\` bigint(20) NOT NULL,
-  \`time\` varchar(100) NOT NULL,
-  \`created_time\` bigint(20) NOT NULL,
-  PRIMARY KEY (\`id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- statistics_flow 表：添加 created_time 字段（如果不存在）
-SET @sql = (
-  SELECT IF(
-    NOT EXISTS (
-      SELECT 1
-      FROM information_schema.COLUMNS
-      WHERE table_schema = DATABASE()
-        AND table_name = 'statistics_flow'
-        AND column_name = 'created_time'
-    ),
-    'ALTER TABLE \`statistics_flow\` ADD COLUMN \`created_time\` BIGINT(20) NOT NULL DEFAULT 0 COMMENT ''创建时间毫秒时间戳'';',
-    'SELECT 1'
-  )
-);
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
--- 为现有记录设置当前毫秒时间戳（仅当 created_time 为 0 或 NULL 时）
-UPDATE \`statistics_flow\`
-SET \`created_time\` = UNIX_TIMESTAMP() * 1000
-WHERE \`created_time\` = 0 OR \`created_time\` IS NULL;
-
-EOF
-
-  cat "$SCRIPT_DIR/springboot-backend/src/main/resources/db/upgrade_forward_chain.sql" >> "$migration" || return 1
-  if docker exec -i gost-mysql sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql --default-character-set=utf8mb4 -u"$MYSQL_USER" "$MYSQL_DATABASE"' < "$migration"; then
-    rm -f -- "$migration"
-  else
-    echo "数据库迁移失败，保留原卷和诊断文件 $migration。请检查备份再恢复服务。" >&2
-    return 1
-  fi
-
-  verify_forward_schema || return 1
-}
-
-# Both engines use the same forward mapper. Check the actual column even if
-# the migration skipped an existing column with the same name.
+# 当前 v1.2.7 与 v1.9.9 共用业务表。只读检查关键字段，拒绝早期同名版本和跨代数据库。
 verify_forward_schema() {
   local valid
   if ! valid=$(docker exec gost-mysql sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -BN -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "$1"' sh \
-    "SELECT COUNT(*)=2 FROM information_schema.columns WHERE table_schema=DATABASE() AND is_nullable='YES' AND column_default IS NULL AND (
+    "SELECT COUNT(*)=2
+       AND (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE'
+         AND table_name IN ('forward','node','speed_limit','statistics_flow','tunnel','user','user_tunnel','vite_config',
+          'forward_chain','forward_operation','tunnel_sync','chain_cleanup','limiter_cleanup','telegram_config',
+          'telegram_user_alert_log','telegram_reminder_state','telegram_reminder_event','engine_operation','engine_switch',
+          'engine_operation_command','engine_operation_node','engine_resource','node_port_reservation','engine_owner_floor',
+          'engine_usage_binding','engine_usage_cursor'))=26
+       AND NOT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='_fc2_installation')
+      FROM information_schema.columns WHERE table_schema=DATABASE() AND is_nullable='YES' AND column_default IS NULL AND (
           (table_name='forward' AND column_name='nft_target_family' AND data_type='tinyint') OR
           (table_name='node' AND column_name='nft_exit_ip' AND data_type='varchar' AND character_maximum_length=45))"); then
     echo "无法核验 forward.nft_target_family 和 node.nft_exit_ip，已停止部署。请检查数据库连接与查询权限后重试。" >&2
     return 1
   fi
   if [[ "$valid" != 1 ]]; then
-    echo "forward.nft_target_family 应为 TINYINT，node.nft_exit_ip 应为 VARCHAR(45)，两者均可空且默认 NULL。请检查现有字段与数据，修正后重新部署。" >&2
+    echo "数据库不符合当前 v1.2.7 结构。请检查 26 张业务表、forward.nft_target_family、node.nft_exit_ip 及跨代标记。未执行迁移。" >&2
     return 1
   fi
 }
@@ -926,7 +404,7 @@ install_panel() {
     return 1
   fi
   validate_panel_network || return 1
-  prepare_local_files install || return 1
+  prepare_local_files || return 1
   get_config_params || return 1
   [[ -n "$DB_NAME" && -n "$DB_USER" && -n "$DB_PASSWORD" && -n "$JWT_SECRET" ]] || return 1
   umask 077
@@ -946,9 +424,9 @@ EOF
   echo "🚀 初始化数据库（优先使用已有 gost.sql）..."
   $DOCKER_CMD up -d --no-build --pull never mysql || return 1
   wait_for_database_initialization || return 1
-  migrate_database || return 1
+  verify_forward_schema || return 1
   initialize_admin || return 1
-  echo "🚀 数据库迁移完成，启动面板并应用日志限制..."
+  echo "🚀 数据库检查完成，启动面板并应用日志限制..."
   $DOCKER_CMD up -d --no-deps --no-build --pull never --force-recreate backend frontend || return 1
 
   wait_backend_healthy || return 1
@@ -957,7 +435,6 @@ EOF
   echo "📚 部署说明: https://github.com/Toto0912/flux-chain#readme"
   echo "💡 若使用备份，请使用原账号和密码；新装管理员账号为 admin_user，临时口令仅存于安装目录的 .initial-admin-password。"
   echo "⚠️  默认密码应在首次登录后修改。"
-
 
 }
 
@@ -982,47 +459,234 @@ wait_backend_healthy() {
   echo "后端健康检查超时" >&2; return 1
 }
 
-# 更新功能
-update_panel() {
-  echo "🔄 开始更新面板..."
-  check_docker || return 1
-
-  [[ -s .env ]] || { echo "更新需要原部署目录的 .env；请勿重新生成数据库凭据。" >&2; return 1; }
-  validate_panel_network || return 1
-  prepare_local_files update || return 1
-  prepare_local_images || return 1
-  $DOCKER_CMD up -d --no-recreate --no-build --pull never mysql || return 1
-  wait_for_database_initialization || return 1
-  check_initial_admin_file || return 1
-  $DOCKER_CMD stop backend || return 1
-  export_migration_sql || { echo "备份失败，后端保持停止。" >&2; return 1; }
-  migrate_database || {
-    echo "新版服务尚未替换，旧后端已停止。请保留原卷与本次 SQL 备份，修正数据库后重新执行 update。回退前请核对备份与原版本。" >&2
-    return 1
-  }
-  initialize_admin || return 1
-  $DOCKER_CMD up -d --no-deps --no-build --pull never --force-recreate backend frontend || return 1
-  wait_backend_healthy || return 1
-  echo "✅ 更新完成"
-  case "${PANEL_CLEANUP_OLD_IMAGES:-}" in
-    1|true|yes)
-      cleanup_old_images || echo "⚠️ 旧版镜像清理失败，面板已更新完成，请稍后排查 Docker 状态。" >&2
-      ;;
-    0|false|no)
-      ;;
-    *)
-      if [[ -t 0 ]]; then
-        local cleanup_confirm=""
-        read -r -p "是否顺便清理旧版 FluxChain 镜像以释放磁盘空间？(y/N): " cleanup_confirm || true
-        if [[ "$cleanup_confirm" == "y" || "$cleanup_confirm" == "Y" ]]; then
-          cleanup_old_images || echo "⚠️ 旧版镜像清理失败，面板已更新完成，请稍后排查 Docker 状态。" >&2
-        fi
-      else
-        echo "💡 如需清理旧版镜像，可执行：sudo bash panel_install.sh cleanup"
-      fi
-      ;;
-  esac
+check_compose_images() {
+  local target="$1" resolved app
+  resolved=$($DOCKER_CMD --project-directory "$SCRIPT_DIR" config --images) || return 1
+  for app in backend frontend; do
+    grep -Fxq "ghcr.io/toto0912/flux-chain-$app:$target" <<< "$resolved" ||
+      { echo "无法确认 $app 的版本，请核对 Compose 与 .env 中的镜像覆盖项。" >&2; return 1; }
+  done
 }
+
+# 只读取 Compose 规范化后的 ports，不执行 .env，也不把完整配置写入日志。
+# 官方应用各发布一个 TCP 端口。省略 host_ip 时 Docker 可能同时绑定 IPv4 和 IPv6。
+check_panel_ports() (
+  set -o pipefail
+  local format
+  format='{{range $key, $bindings := .HostConfig.PortBindings}}{{range $bindings}}{{printf "configured|%s|%s|%s\n" $key .HostIp .HostPort}}{{end}}{{end}}
+{{range $key, $bindings := .NetworkSettings.Ports}}{{range $bindings}}{{printf "active|%s|%s|%s\n" $key .HostIp .HostPort}}{{end}}{{end}}'
+  {
+    $DOCKER_CMD --project-directory "$SCRIPT_DIR" config || exit 1
+    printf '\n@backend\n'
+    docker inspect -f "$format" springboot-backend || exit 1
+    printf '@frontend\n'
+    docker inspect -f "$format" vite-frontend || exit 1
+  } | awk '
+    # 将 IPv6 压缩符两侧的字段分别补齐，让 ::1 和 0:0:0:0:0:0:0:1 相等。
+    function ip(s, a,n,i,left,right,tail,part) {
+      if (!index(s, ":") || index(s, ".")) return s
+      n=split(tolower(s),a,":")
+      for (i=1; i<=n; i++) {
+        if (a[i]=="") { tail=1; continue }
+        if (length(a[i])>4 || a[i] ~ /[^0-9a-f]/) return s
+        part=substr("0000" a[i],length(a[i])+1)
+        if (tail) right=right part; else left=left part
+      }
+      return "v6/" left substr("00000000000000000000000000000000",1,32-length(left right)) right
+    }
+    /^@(backend|frontend)$/ { live=substr($0,2); next }
+    live {
+      if (!NF) next
+      if (split($0,b,"[|]")!=4) { issue[live]="无法读取容器绑定"; next }
+      if (b[2]!=target[live] "/" proto[live]) issue[live]="容器端口或协议不一致"
+      if (b[4]!=port[live]) issue[live]="宿主机端口不一致"
+      if (b[1]=="configured") {
+        configured[live]++
+        if (ip(b[3])!=ip(host[live])) issue[live]="发布地址设置不一致"
+      } else if (b[1]=="active") {
+        active[live]++
+        if (host[live]=="") {
+          if (b[3]!="0.0.0.0" && ip(b[3])!=ip("::")) issue[live]="默认绑定地址不一致"
+        } else if (ip(b[3])!=ip(host[live])) issue[live]="实际绑定地址不一致"
+      } else issue[live]="无法识别的容器绑定"
+      next
+    }
+    /^[^ ]/ { services=($1=="services:"); indent=0; ports=0; next }
+    !services || !NF { next }
+    {
+      depth=match($0,/[^ ]/)-1
+      if (!indent) indent=depth
+      if (depth==indent) { app=$1; sub(/:$/,"",app); ports=0; next }
+      if (app!="backend" && app!="frontend") next
+      if (depth==2*indent) { ports=($1=="ports:"); next }
+      if (!ports) next
+      if ($1=="-") { count[app]++; sub(/^ +-[ ]+/,"") }
+      gsub(/["\047]/,"",$2)
+      if ($1=="host_ip:") host[app]=$2
+      if ($1=="published:") port[app]=$2
+      if ($1=="target:") target[app]=$2
+      if ($1=="protocol:") proto[app]=$2
+    }
+    function check(app, expected) {
+      if (count[app]!=1 || target[app]!=expected || proto[app]!="tcp" ||
+          port[app]!~/^[0-9]+$/ || port[app]+0<1 || port[app]+0>65535)
+        issue[app]="无法确认原 Compose 的单条 TCP 端口映射"
+      else if (configured[app]!=1 || !active[app]) issue[app]="无法确认运行容器的端口映射"
+      if (issue[app]) {
+        print toupper(app) "_PORT 核对失败（" issue[app] "）。请对照 .env、Compose 配置和当前容器。"
+        failed=1
+      }
+    }
+    END { check("backend",6365); check("frontend",80); exit failed }
+  ' >&2
+)
+
+# 同一套 Compose 配置仅更新两个应用镜像。先确认工作目录、实际运行镜像和原始凭据。
+check_panel_source() {
+  local name key ref actual tagged db_env line project=''
+  [[ -s .env && -s docker-compose.yml && ! -L docker-compose.yml ]] ||
+    { echo "请在原部署目录保留 .env 和 docker-compose.yml 后执行更新。" >&2; return 1; }
+  for name in gost-mysql springboot-backend vite-frontend; do
+    actual=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$name") || return 1
+    [[ $actual == "$SCRIPT_DIR" ]] || { echo "当前目录与 $name 的部署目录不同。" >&2; return 1; }
+    actual=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$name") || return 1
+    [[ -n $actual && $actual != '<no value>' && ${project:-$actual} == "$actual" ]] || return 1
+    project=$actual
+  done
+  export COMPOSE_PROJECT_NAME="$project"
+  for name in springboot-backend vite-frontend; do
+    ref=$(docker inspect -f '{{.Config.Image}}' "$name") || return 1
+    if [[ $name == springboot-backend ]]; then
+      installed=${ref##*:}
+      [[ $installed == 1.2.7 || $installed == "$RELEASE_VERSION" ]] || return 1
+    fi
+    [[ $ref == "ghcr.io/toto0912/flux-chain-${name##*-}:$installed" ]] || return 1
+    actual=$(docker inspect -f '{{.Image}}' "$name") || return 1
+    tagged=$(docker image inspect -f '{{.Id}}' "$ref") || return 1
+    [[ -n $actual && $actual == "$tagged" ]] ||
+      { echo "$name 的镜像标签与运行实例不符，无法保证回滚。" >&2; return 1; }
+  done
+  check_compose_images "$installed" || return 1
+  db_env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' springboot-backend) || return 1
+  for key in DB_NAME DB_USER DB_PASSWORD JWT_SECRET; do
+    line=$(grep "^$key=" .env) || return 1
+    [[ $line != "$key=" && $line != *$'\n'* && $'\n'$db_env$'\n' == *$'\n'"$line"$'\n'* ]] ||
+      { echo ".env 与运行中的后端配置不符，请核对 $key。" >&2; return 1; }
+  done
+  for key in FRONTEND_PORT BACKEND_PORT; do
+    line=$(grep "^$key=" .env) || return 1
+    [[ $line =~ ^[A-Z_]+=([^[:space:]]+:)?[0-9]{1,5}$ ]] || { echo "请检查 .env 的 $key。" >&2; return 1; }
+  done
+  if [[ ${PANEL_IPV6:-} == auto ]]; then unset PANEL_IPV6; fi
+  case "$(docker network inspect gost-network --format '{{.EnableIPv6}}')" in
+    true)  PANEL_IPV6=${PANEL_IPV6:-1} ;;
+    false) PANEL_IPV6=${PANEL_IPV6:-0} ;;
+    *) echo "无法确认现有面板网络。" >&2; return 1 ;;
+  esac
+  validate_panel_network || return 1
+  verify_forward_schema || return 1
+  check_initial_admin_file || return 1
+}
+
+check_panel_apps() {
+  local target=$1 name attempt ref
+  wait_backend_healthy || return 1
+  for name in springboot-backend vite-frontend; do
+    ref=$(docker inspect -f '{{.Config.Image}}' "$name") || return 1
+    [[ $ref == "ghcr.io/toto0912/flux-chain-${name##*-}:$target" ]] || return 1
+  done
+  check_panel_ports || return 1
+  for ((attempt=0; attempt<10; attempt++)); do
+    docker exec vite-frontend wget -q -T 5 -O /dev/null http://127.0.0.1/ && return 0
+    sleep 1
+  done
+  echo "前端首页健康检查未通过。" >&2
+  return 1
+}
+
+start_panel_apps() {
+  $DOCKER_CMD up -d --no-deps --no-build --pull never --force-recreate backend frontend &&
+    check_panel_apps "$1"
+}
+
+rollback_panel() {
+  unset BACKEND_IMAGE FRONTEND_IMAGE
+  cp -p "$backup/docker-compose.yml" "$staged" && mv -f "$staged" docker-compose.yml || return 1
+  (( ! switching )) || start_panel_apps 1.2.7
+}
+
+finish_panel_update() {
+  local rc=$? message
+  trap - EXIT
+  trap '' HUP INT TERM PIPE
+  set +e
+  if (( published )); then
+    # 恢复子进程不使用原终端。日志失败时继续消费输出，以恢复命令的状态为准。
+    rollback_panel </dev/null 2>&1 | { cat >&"$rollback_fd" || cat >/dev/null; } 2>/dev/null
+    if (( PIPESTATUS[0] == 0 )); then
+      message="已恢复原面板配置。数据库保留最新数据。"
+    else
+      message="未能确认原面板恢复，请检查容器状态。"
+    fi
+    printf '%s\n' "$message" >&"$rollback_fd" 2>/dev/null
+    printf '%s 备份目录 %s\n' "$message" "$backup" >&2
+    (( rc != 0 )) || rc=1
+  fi
+  rm -f -- "$staged"
+  exit "$rc"
+}
+
+update_panel() (
+  local installed='' backup staged rollback_fd published=0 switching=0
+  check_docker || return 1
+  exec 9<"$SCRIPT_DIR" || return 1
+  flock -n 9 || { echo "无法锁定面板目录，请检查 flock 和其他升级任务。" >&2; return 1; }
+  unset BACKEND_IMAGE FRONTEND_IMAGE DB_NAME DB_USER DB_PASSWORD JWT_SECRET FRONTEND_PORT BACKEND_PORT
+  export COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
+  check_panel_source || { echo "仅支持原部署目录中当前 v1.2.7 正式面板独立升级。未替换任何服务。" >&2; return 1; }
+  if [[ $installed == "$RELEASE_VERSION" ]]; then
+    check_panel_apps "$installed" || return 1
+    echo "本机面板已是 v$installed。"
+    return 0
+  fi
+  check_panel_ports || return 1
+  case "${PANEL_IMAGE_MODE:-pull}" in
+    pull|load) ;;
+    *) echo "升级使用官方镜像。在线使用 pull，离线使用 load。" >&2; return 1 ;;
+  esac
+  # 由原 Compose 的镜像变量预取新版。此时面板仍在运行，MySQL 不参与重建。
+  prepare_local_images update || return 1
+  umask 077
+  backup=$(mktemp -d "$SCRIPT_DIR/.backup-1.2.7-XXXXXXXX") || return 1
+  cp -p .env docker-compose.yml "$backup/" || return 1
+  if [[ -f .initial-admin-password ]]; then cp -p .initial-admin-password "$backup/" || return 1; fi
+  export_migration_sql "$backup" || { echo "备份未完成，未停止任何服务。" >&2; return 1; }
+  staged="$backup/compose.new.yml"
+  trap finish_panel_update EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # 只改当前文件中的默认镜像，保留原有端口、网络、卷及本地定制。
+  sed -E "s@(ghcr.io/toto0912/flux-chain-(back|front)end:)1\.2\.7([}]|$)@\\1$RELEASE_VERSION\\3@g" \
+    "$backup/docker-compose.yml" > "$staged" || return 1
+  unset BACKEND_IMAGE FRONTEND_IMAGE
+  chmod --reference=docker-compose.yml "$staged" || return 1
+  COMPOSE_FILE="$staged" check_compose_images "$RELEASE_VERSION" || return 1
+  COMPOSE_FILE="$staged" check_panel_ports || return 1
+  cmp -s "$backup/.env" .env && cmp -s "$backup/docker-compose.yml" docker-compose.yml || return 1
+  if ! { exec {rollback_fd}>>"$backup/rollback.log"; } 2>/dev/null; then
+    exec {rollback_fd}>/dev/null || return 1
+  fi
+  published=1
+  mv -f "$staged" docker-compose.yml || return 1
+  switching=1
+  start_panel_apps "$RELEASE_VERSION" || return 1
+  published=0
+  echo "面板已更新到 v$RELEASE_VERSION，备份目录 $backup。请在各节点分别执行节点更新命令。"
+  case "${PANEL_CLEANUP_OLD_IMAGES:-0}" in
+    1|true|yes) cleanup_old_images || echo "旧镜像清理失败，面板已更新完成。" >&2 ;;
+  esac
+)
 
 backup_failure_reason() {
   local diag="$1" state
@@ -1043,8 +707,8 @@ backup_failure_reason() {
 # 导出数据库备份
 export_migration_sql() (
   umask 077
-  local tmp diag final
-  tmp=$(mktemp "$SCRIPT_DIR/.database_backup_$(date +%Y%m%d_%H%M%S)_XXXXXXXX") || return 1
+  local tmp diag final directory="${1:-$SCRIPT_DIR}"
+  tmp=$(mktemp "$directory/.database_backup_$(date +%Y%m%d_%H%M%S)_XXXXXXXX") || return 1
   diag=$(mktemp) || { rm -f -- "$tmp"; echo "无法建立备份诊断文件，请检查临时目录和空间。" >&2; return 1; }
   trap 'rm -f -- "$tmp" "$diag"' EXIT
   trap 'exit 1' INT TERM HUP
@@ -1055,7 +719,7 @@ export_migration_sql() (
     docker exec gost-mysql sh -c 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysqldump --default-character-set=utf8mb4 --no-tablespaces --single-transaction --routines --triggers -uroot "$MYSQL_DATABASE"' > "$tmp" 2>"$diag" || { echo "数据库管理员备份失败。" >&2; backup_failure_reason "$diag"; return 1; }
   fi
   [[ -s "$tmp" ]] && grep -q '^-- Dump completed' "$tmp" || { echo "导出文件不完整" >&2; return 1; }
-  final="$SCRIPT_DIR/${tmp##*/.}.sql"
+  final="$directory/${tmp##*/.}.sql"
   ln -- "$tmp" "$final" || return 1
   echo "数据库备份已保存于 $final"
 )

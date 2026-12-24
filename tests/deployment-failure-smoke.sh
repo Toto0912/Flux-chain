@@ -17,9 +17,7 @@ for fail in mktemp cp mv; do
   if ( eval "$fail() { return 1; }"; prepare_local_files ); then exit 1; fi
   [[ $(cat docker-compose.yml) == old ]]
 done
-if (cat(){ return 1; }; docker(){ touch "$scratch/migrated"; }; migrate_database); then exit 1; fi
-[[ ! -e "$scratch/migrated" ]]
-# The update archive contains fixed paths. A later rename failure must also undo earlier publications.
+# The installation archive contains fixed paths. A later rename failure must also undo earlier publications.
 mkdir -p archive/springboot-backend/src/main/resources/db
 printf 'original-v6\n' > docker-compose-v6.yml
 for name in docker-compose-v4.yml docker-compose-v6.yml gost.sql springboot-backend/src/main/resources/db/upgrade_forward_chain.sql springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql; do
@@ -50,8 +48,9 @@ if (
   mkdir -p "$INSTALL_DIR"
   printf 'old-private-config' > "$INSTALL_DIR/config.json"
   chmod 600 "$INSTALL_DIR/config.json"
-  printf '#!/bin/sh\nexit 0\n' > "$scratch/bin-fixture"
+  printf '#!/bin/sh\necho FluxChain Node 1.9.9\n' > "$scratch/bin-fixture"
   chmod 755 "$scratch/bin-fixture"
+  cp "$scratch/bin-fixture" "$INSTALL_DIR/gost"
   BINARY_FILE="$scratch/bin-fixture" SERVER_ADDR=localhost SECRET=fixture
   systemctl(){ kill -HUP "$BASHPID"; }
   if install_gost; then exit 1; fi
@@ -139,6 +138,7 @@ done
   mkdir -p "$INSTALL_DIR"
   printf 'old\n' > "$INSTALL_DIR/config.json"
   chmod 644 "$INSTALL_DIR/config.json"
+  cp "$scratch/bin-fixture" "$INSTALL_DIR/gost"
   SERVER_ADDR=127.0.0.1:6365
   SECRET='test"quote\backslash'
   export SECRET
@@ -190,19 +190,8 @@ echo 'PASS resource preparation failures, trusted dump fallback, redacted diagno
   printf 'fixture\n' > .env
   file=.initial-admin-password
   umask 077
-  check_docker(){ DOCKER_CMD=fixture_compose; }
-  fixture_compose(){ printf '%s\n' "$*" >> actions; }
-  validate_panel_network(){ :; }
-  prepare_local_files(){ :; }
-  prepare_local_images(){ :; }
-  wait_for_database_initialization(){ echo 'db ready' >> actions; }
-  export_migration_sql(){ echo backup >> actions; }
-  migrate_database(){ echo migrate >> actions; }
-  wait_backend_healthy(){ echo healthy >> actions; }
-  export PANEL_CLEANUP_OLD_IMAGES=0
   docker() {
     case "${!#}" in
-      *'SELECT COUNT('* ) echo 0 ;;
       *'SELECT pwd FROM user'*)
         echo check >> actions
         [[ "$state" != db-error ]] || return 1
@@ -226,21 +215,11 @@ echo 'PASS resource preparation failures, trusted dump fallback, redacted diagno
     esac
     : > actions
     rc=0
-    update_panel >output 2>&1 || rc=$?
+    check_initial_admin_file >output 2>&1 || rc=$?
     case "$state" in
       match-lf|match-eof)
         [[ "$rc" == 0 ]]
-        diff -u - actions <<'STEPS'
-up -d --no-recreate --no-build --pull never mysql
-db ready
-check
-stop backend
-backup
-migrate
-check
-up -d --no-deps --no-build --pull never --force-recreate backend frontend
-healthy
-STEPS
+        [[ $(cat actions) == check ]]
         ;;
       *)
         [[ "$rc" != 0 ]]

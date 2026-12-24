@@ -1,6 +1,6 @@
 #!/bin/bash
 # 自动获取同版本的节点程序，也支持 -b 指定离线文件。
-RELEASE_VERSION="1.2.7"
+RELEASE_VERSION="1.9.9"
 RELEASE_URL="https://github.com/Toto0912/flux-chain/releases/download/v$RELEASE_VERSION"
 set -e
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,9 +9,9 @@ SERVICE_FILE="/etc/systemd/system/gost.service"
 NODE_DOWNLOAD_DIR=""
 
 usage() {
-  echo "FluxChain v1.2.7 节点安装脚本
+  echo "FluxChain v1.9.9 节点安装脚本
 用法: sudo bash install.sh [-a 面板地址 -s 节点密钥] [-b 本地节点文件] [-u]"
-  echo "-u 更新节点并保留现有配置；不提供参数时显示菜单。"
+  echo "-u 将本机 v1.2.7 节点更新到 v$RELEASE_VERSION，保留原配置。离线更新请同时指定 -b。"
 }
 
 cleanup_node_download() {
@@ -69,9 +69,11 @@ find_local_binary() {
     aarch64|arm64) arch=arm64 ;;
     *) echo "请用 -b 指定本机架构的 Linux 节点程序。" >&2; return 1 ;;
   esac
-  for candidate in "$SCRIPT_DIR/gost-linux-$arch" "$SCRIPT_DIR/artifacts/gost-linux-$arch" "$SCRIPT_DIR/gost"; do
-    if [[ -s "$candidate" ]]; then BINARY_FILE="$candidate"; echo "使用本地节点程序：$BINARY_FILE"; return 0; fi
-  done
+  if [[ ${1:-} != update ]]; then
+    for candidate in "$SCRIPT_DIR/gost-linux-$arch" "$SCRIPT_DIR/artifacts/gost-linux-$arch" "$SCRIPT_DIR/gost"; do
+      if [[ -s "$candidate" ]]; then BINARY_FILE="$candidate"; echo "使用本地节点程序：$BINARY_FILE"; return 0; fi
+    done
+  fi
   local download_dir expected
   download_dir=$(mktemp -d -t fluxchain-node.XXXXXX) || return 1
   NODE_DOWNLOAD_DIR="$download_dir"
@@ -95,25 +97,55 @@ find_local_binary() {
 }
 
 prepare_node_stage() {
-  install -d -m 0755 "$INSTALL_DIR" || return 1
+  [[ -d "$INSTALL_DIR" ]] || install -d -m 0755 "$INSTALL_DIR" || return 1
+  exec 9<"$INSTALL_DIR" || return 1
+  flock -n 9 || { echo "无法锁定节点目录，请确认已安装 flock 且没有其他安装任务。" >&2; return 1; }
   node_stage=$(mktemp -d "$INSTALL_DIR/.node-XXXXXXXX") || return 1
-  trap 'cleanup_node_download; rm -rf -- "$node_stage"' EXIT
+  trap 'cleanup_node_stage' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
 }
 
+cleanup_node_stage() {
+  local rc=$? message
+  trap - EXIT
+  trap '' HUP INT TERM PIPE
+  set +e
+  if [[ ${restore_node:-0} == 1 ]]; then
+    # SSH 断开后终端可能已经不可写。即使日志写满，也继续读完输出，避免中断恢复。
+    rollback_node </dev/null 2>&1 | { cat >&"$rollback_fd" || cat >/dev/null; } 2>/dev/null
+    if (( PIPESTATUS[0] == 0 )); then
+      message="已恢复 v1.2.7 节点，原配置和最新计量状态已保留。"
+    else
+      message="未能确认旧节点已恢复，请检查 systemctl status gost。"
+    fi
+    printf '%s\n' "$message" >&"$rollback_fd" 2>/dev/null
+    printf '%s 备份目录 %s\n' "$message" "$node_backup" >&2
+    (( rc != 0 )) || rc=1
+  fi
+  cleanup_node_download
+  rm -rf -- "$node_stage"
+  exit "$rc"
+}
+
+node_version() {
+  local info
+  info=$("$1" -V) || return 1
+  [[ $info =~ ^FluxChain\ Node\ ([0-9]+\.[0-9]+\.[0-9]+)(\ |$) ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
 stage_binary() {
   echo "准备节点程序；如果需要下载，将显示下载进度。"
-  find_local_binary || return 1
+  find_local_binary "$@" || return 1
   echo "[2/4] 校验节点程序是否可执行..."
-  install -d -m 0755 "$INSTALL_DIR" || return 1
   # 验证失败时不停止原服务。
   install -m 755 "$BINARY_FILE" "$node_stage/gost.new" || { cleanup_node_download; return 1; }
-  if ! "$node_stage/gost.new" -V; then
+  if [[ $(node_version "$node_stage/gost.new") != "$RELEASE_VERSION" ]]; then
     rm -f -- "$node_stage/gost.new"
     cleanup_node_download
-    echo "节点程序校验失败，请确认 CPU 架构及文件是否完整；原有服务未停止。" >&2
+    echo "需要可执行的 FluxChain v$RELEASE_VERSION 节点，请检查版本和 CPU 架构。原有服务未停止。" >&2
     return 1
   fi
   if [[ -n "${NODE_DOWNLOAD_DIR:-}" ]]; then
@@ -152,8 +184,14 @@ install_gost() (
   if [[ "$SERVER_ADDR$SECRET" =~ [[:cntrl:]] ]]; then
     echo "面板地址或密钥包含不支持的字符" >&2; return 1
   fi
-  local node_stage
+  local node_stage restore_node=0
   prepare_node_stage || return 1
+  if [[ -e "$INSTALL_DIR/gost" || -e "$INSTALL_DIR/config.json" || -e "$INSTALL_DIR/gost.json" ]]; then
+    if [[ $(node_version "$INSTALL_DIR/gost" 2>/dev/null) != "$RELEASE_VERSION" ]]; then
+      echo "已有节点，升级 v1.2.7 请改用 bash install.sh -u，保留原配置。" >&2
+      return 1
+    fi
+  fi
   stage_binary || return 1
   echo "[3/4] 写入配置并注册 systemd 服务..."
   umask 077
@@ -199,66 +237,66 @@ EOF
   echo "安装完成，配置目录：$INSTALL_DIR；查看日志：journalctl -u gost -f"
 )
 
+# systemd 的 active 状态不保证运行的就是刚替换的二进制。
+node_process_matches() {
+  local pid
+  pid=$(systemctl show -p MainPID --value gost) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ && "/proc/$pid/exe" -ef "$INSTALL_DIR/gost" ]]
+}
+
+rollback_node() {
+  # 不回放可能已经上报过的流量或过期租约。两个版本读取同一份运行状态。
+  if ! cmp -s "$node_backup/gost" "$INSTALL_DIR/gost"; then
+    systemctl stop gost || return 1
+    ln "$node_backup/gost" "$node_stage/gost.previous" || return 1
+    mv -f "$node_stage/gost.previous" "$INSTALL_DIR/gost" || return 1
+  fi
+  systemctl reset-failed gost 2>/dev/null || true
+  systemctl start gost && wait_gost_healthy && node_process_matches || return 1
+}
+
 update_gost() (
-  [[ -s "$INSTALL_DIR/config.json" ]] || { echo "节点尚未安装" >&2; return 1; }
-  local node_stage
+  local node_stage node_backup version file rollback_fd restore_node=0
+  [[ -s "$INSTALL_DIR/config.json" && -s "$INSTALL_DIR/gost.json" && -x "$INSTALL_DIR/gost" ]] ||
+    { echo "找不到完整的本机节点程序与配置，请检查 $INSTALL_DIR。" >&2; return 1; }
   prepare_node_stage || return 1
-  stage_binary || return 1
-  echo "[3/4] 备份旧程序并替换节点程序，保留现有配置..."
-  local has_backup=0
-  rm -f "$INSTALL_DIR/gost.bak"
-  if [[ -f "$INSTALL_DIR/gost" ]]; then
-    if ! cp -p "$INSTALL_DIR/gost" "$INSTALL_DIR/gost.bak"; then
-      rm -f "$INSTALL_DIR/gost.bak"
-      echo "备份旧节点程序失败；原有服务未停止。" >&2
-      return 1
-    fi
-    has_backup=1
-  fi
-  systemctl stop gost || { rm -f "$INSTALL_DIR/gost.bak"; return 1; }
-  local replaced=0
-  if mv "$node_stage/gost.new" "$INSTALL_DIR/gost"; then
-    replaced=1
-    echo "[4/4] 重新启动节点服务并验证健康状态..."
-    if systemctl start gost && wait_gost_healthy; then
-      rm -f "$INSTALL_DIR/gost.bak"
-      echo "FluxChain 节点已更新，原配置已保留。"
-      return 0
-    fi
-    echo "新版本节点启动失败或健康状态无法确认，正在查看日志并自动回滚到旧版本..." >&2
-    if command -v journalctl >/dev/null 2>&1; then
-      journalctl -u gost -n 40 --no-pager >&2 || true
-    fi
-  else
-    echo "替换节点程序失败，正在自动回滚并恢复旧版本..." >&2
-  fi
-  if ((has_backup == 1)) && [[ -s "$INSTALL_DIR/gost.bak" ]]; then
-    systemctl stop gost 2>/dev/null || true
-    if ((replaced == 0)) && [[ -s "$INSTALL_DIR/gost" ]] && cmp -s "$INSTALL_DIR/gost" "$INSTALL_DIR/gost.bak"; then
-      if systemctl start gost && wait_gost_healthy; then
-        echo "替换未覆盖原程序，已重新启动旧版本节点运行（备份保留于 $INSTALL_DIR/gost.bak）。" >&2
-      else
-        echo "旧版本节点未能重新启动，请执行：journalctl -u gost -n 80 --no-pager" >&2
+  version=$(node_version "$INSTALL_DIR/gost") || version=''
+  case "$version" in
+    "$RELEASE_VERSION")
+      if ! systemctl is-active --quiet gost; then
+        systemctl start gost && wait_gost_healthy || return 1
       fi
-    elif mv -f "$INSTALL_DIR/gost.bak" "$INSTALL_DIR/gost"; then
-      if systemctl start gost && wait_gost_healthy; then
-        echo "已自动回滚并恢复旧版本节点运行。请根据上方日志排查新版本更新失败原因。" >&2
-      else
-        echo "自动回滚后节点仍未能启动，请执行：journalctl -u gost -n 80 --no-pager" >&2
-      fi
-    elif [[ -s "$INSTALL_DIR/gost" ]] && cmp -s "$INSTALL_DIR/gost" "$INSTALL_DIR/gost.bak"; then
-      if systemctl start gost && wait_gost_healthy; then
-        echo "恢复旧程序移动失败，但原程序文件仍完整，已重新启动旧版本节点运行（备份保留于 $INSTALL_DIR/gost.bak）。" >&2
-      else
-        echo "旧版本节点未能重新启动，请执行：journalctl -u gost -n 80 --no-pager" >&2
-      fi
-    else
-      echo "自动回滚替换文件失败，请检查 $INSTALL_DIR/gost.bak 与节点权限" >&2
-    fi
-  else
-    echo "未找到可回滚的旧版本程序，请执行：journalctl -u gost -n 80 --no-pager" >&2
+      node_process_matches || { echo "运行进程与本机程序不一致，请检查 gost.service。" >&2; return 1; }
+      echo "本机节点已是 v$RELEASE_VERSION。"
+      return 0 ;;
+    1.2.7) ;;
+    *) echo "仅支持当前 v1.2.7 节点升级，原有服务未停止。" >&2; return 1 ;;
+  esac
+  stage_binary update || return 1
+  echo "[3/4] 备份本机节点程序和配置..."
+  umask 077
+  node_backup=$(mktemp -d "$INSTALL_DIR/.backup-1.2.7-XXXXXXXX") || return 1
+  cp -p "$INSTALL_DIR/gost" "$INSTALL_DIR/config.json" "$node_backup/" ||
+    { echo "备份失败，原有服务未停止。" >&2; return 1; }
+  echo "节点备份目录 $node_backup"
+  if ! { exec {rollback_fd}>>"$node_backup/rollback.log"; } 2>/dev/null; then
+    exec {rollback_fd}>/dev/null || return 1
   fi
-  return 1
+  restore_node=1
+  systemctl stop gost || return 1
+  # 等待服务退出后再复制可能变化的文件。
+  for file in gost.json device.id nft-state.json nft-state.json.bak nft-state.json.wal .nft-state.key; do
+    [[ -e "$INSTALL_DIR/$file" ]] || continue
+    cp -p "$INSTALL_DIR/$file" "$node_backup/" || return 1
+  done
+  mv "$node_stage/gost.new" "$INSTALL_DIR/gost" || return 1
+  echo "[4/4] 重新启动节点服务并验证健康状态..."
+  if ! systemctl start gost || ! wait_gost_healthy || ! node_process_matches; then
+    echo "新版本启动失败或运行的程序不符，详见 journalctl -u gost -n 40 --no-pager。" >&2
+    return 1
+  fi
+  restore_node=0
+  echo "节点已更新至 v$RELEASE_VERSION，原配置已保留。"
 )
 
 uninstall_gost() {
@@ -285,7 +323,10 @@ main() {
   done
   [[ $EUID -eq 0 ]] || { echo "请使用 sudo 或 root 运行" >&2; return 1; }
   command -v systemctl >/dev/null || { echo "需要使用 systemd 的 Linux 服务器" >&2; return 1; }
-  if [[ $update_only == 1 ]]; then update_gost; return; fi
+  if [[ $update_only == 1 ]]; then
+    [[ -z "${SERVER_ADDR:-}${SECRET:-}" ]] || { echo "更新使用原有配置，无需提供 -a 或 -s。" >&2; return 1; }
+    update_gost; return
+  fi
   if [[ -n "${SERVER_ADDR:-}${SECRET:-}" ]]; then install_gost; return; fi
   echo "FluxChain v$RELEASE_VERSION 节点管理"
   echo "1. 安装节点  2. 更新节点  3. 卸载  4. 退出"
