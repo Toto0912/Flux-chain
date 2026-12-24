@@ -500,14 +500,17 @@ check_panel_ports() (
       if (split($0,b,"[|]")!=4) { issue[live]="无法读取容器绑定"; next }
       if (b[2]!=target[live] "/" proto[live]) issue[live]="容器端口或协议不一致"
       if (b[4]!=port[live]) issue[live]="宿主机端口不一致"
+      # 显式传入字符串，避免 GNU awk 5.2.1 在比较数组元素时异常退出。
+      bound_ip=ip(b[3] "")
+      expected_ip=ip(host[live] "")
       if (b[1]=="configured") {
         configured[live]++
-        if (ip(b[3])!=ip(host[live])) issue[live]="发布地址设置不一致"
+        if (bound_ip!=expected_ip) issue[live]="发布地址设置不一致"
       } else if (b[1]=="active") {
         active[live]++
         if (host[live]=="") {
-          if (b[3]!="0.0.0.0" && ip(b[3])!=ip("::")) issue[live]="默认绑定地址不一致"
-        } else if (ip(b[3])!=ip(host[live])) issue[live]="实际绑定地址不一致"
+          if (bound_ip!="0.0.0.0" && bound_ip!=ip("::")) issue[live]="默认绑定地址不一致"
+        } else if (bound_ip!=expected_ip) issue[live]="实际绑定地址不一致"
       } else issue[live]="无法识别的容器绑定"
       next
     }
