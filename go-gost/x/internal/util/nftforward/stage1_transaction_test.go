@@ -11,18 +11,18 @@ import (
 
 func stage1Item(id string) PlanItem {
 	return PlanItem{
-		ResourceID: id,
-		OwnerKind:  "forward",
-		OwnerID:    1,
-		Role:       "forward",
-		Engine:     EngineNftables,
-		Transport:  "udp",
-		Family:     4,
-		Listen:     EndpointAddr{IP: "127.0.0.1", Port: 32100},
-		Targets:    []TargetSpec{{TargetID: "T1", IP: "198.51.100.1", Port: 31000}},
-		Billing:    "account",
-		Generation: 1,
-		MeterEpoch: 1,
+		ResourceID:   id,
+		OwnerKind:    "forward",
+		OwnerID:      1,
+		Role:         "forward",
+		Engine:       EngineNftables,
+		Transport:    "udp",
+		Family:       4,
+		Listen:       EndpointAddr{IP: "127.0.0.1", Port: 32100},
+		Targets:      []TargetSpec{{TargetID: "T1", IP: "198.51.100.1", Port: 31000}},
+		Billing:      "account",
+		Generation:   1,
+		MeterEpoch:   1,
 		LeaseSeconds: 30,
 	}
 }

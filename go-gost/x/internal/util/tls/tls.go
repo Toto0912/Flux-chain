@@ -42,9 +42,9 @@ func getDeviceID() string {
 			deviceID = string(data)
 			return
 		}
-		
+
 		deviceID = generateDeviceID()
-		
+
 		if err := os.WriteFile(idFile, []byte(deviceID), 0644); err != nil {
 			if log := logger.Default(); log != nil {
 				log.Warnf("Failed to save device ID: %v", err)
@@ -59,53 +59,17 @@ func generateDeviceID() string {
 	if hostname == "" {
 		hostname = "unknown"
 	}
-	
+
 	randomBytes := make([]byte, 16)
 	if _, err := rand.Read(randomBytes); err != nil {
 		randomBytes = []byte(fmt.Sprintf("%d", time.Now().UnixNano()))
 	}
-	
+
 	uniqueStr := fmt.Sprintf("%s-%d-%s", hostname, time.Now().UnixNano(), hex.EncodeToString(randomBytes))
-	
+
 	hash := sha256.New()
 	hash.Write([]byte(uniqueStr))
 	return hex.EncodeToString(hash.Sum(nil))[:16]
-}
-
-func generateDisguisedDomain(deviceID string) string {
-	domains := []string{
-		"com", "net", "org", "top", "cc", "info", "biz", "co", "me", "io",
-		"us", "cn", "uk", "de", "fr", "jp", "ru", "br", "au", "ca",
-	}
-	
-	prefixes := []string{
-		"api", "app", "web", "www", "cdn", "static", "assets", "media", "img", "imgcdn",
-		"secure", "ssl", "tls", "https", "gateway", "proxy", "service", "portal", "hub",
-		"cloud", "server", "node", "host", "site", "page", "view", "load", "cache",
-	}
-	
-	seed := deviceID[:8]
-	
-	seedInt := int64(0)
-	for _, char := range seed {
-		var val int64
-		if char >= '0' && char <= '9' {
-			val = int64(char - '0')
-		} else if char >= 'a' && char <= 'f' {
-			val = int64(char - 'a' + 10)
-		}
-		seedInt = seedInt*16 + val
-	}
-	
-	domainIndex := seedInt % int64(len(domains))
-	domain := domains[domainIndex]
-	
-	prefixIndex := (seedInt / int64(len(domains))) % int64(len(prefixes))
-	prefix := prefixes[prefixIndex]
-	
-	randomSuffix := fmt.Sprintf("%d", seedInt%9999+1000)
-	
-	return fmt.Sprintf("%s.%s.%s", prefix, randomSuffix, domain)
 }
 
 func generateDisguisedOrganization(deviceID string) string {
@@ -114,15 +78,15 @@ func generateDisguisedOrganization(deviceID string) string {
 		"Tech", "Data", "Network", "System", "Service", "Solution", "Platform",
 		"Smart", "Fast", "Reliable", "Modern", "Innovative", "Dynamic",
 	}
-	
+
 	companySuffixes := []string{
 		"Technologies", "Systems", "Solutions", "Services", "Corporation", "Corp",
 		"Inc", "Ltd", "LLC", "Group", "International", "Global", "Enterprises",
 		"Software", "Networks", "Security", "Communications", "Infrastructure",
 	}
-	
+
 	seed := deviceID[:8]
-	
+
 	seedInt := int64(0)
 	for _, char := range seed {
 		var val int64
@@ -133,15 +97,15 @@ func generateDisguisedOrganization(deviceID string) string {
 		}
 		seedInt = seedInt*16 + val
 	}
-	
+
 	prefixIndex := seedInt % int64(len(companyPrefixes))
 	suffixIndex := (seedInt / int64(len(companyPrefixes))) % int64(len(companySuffixes))
-	
+
 	prefix := companyPrefixes[prefixIndex]
 	suffix := companySuffixes[suffixIndex]
-	
+
 	randomSuffix := fmt.Sprintf("%d", seedInt%999+100)
-	
+
 	return fmt.Sprintf("%s %s %s", prefix, randomSuffix, suffix)
 }
 
@@ -430,77 +394,6 @@ func loadCA(caFile string) (cp *x509.CertPool, err error) {
 		return nil, fmt.Errorf("loadCA %s: AppendCertsFromPEM failed", caFile)
 	}
 	return
-}
-
-// Wrap a net.Conn into a client tls connection, performing any
-// additional verification as needed.
-//
-// As of go 1.3, crypto/tls only supports either doing no certificate
-// verification, or doing full verification including of the peer's
-// DNS name. For consul, we want to validate that the certificate is
-// signed by a known CA, but because consul doesn't use DNS names for
-// node names, we don't verify the certificate DNS names. Since go 1.3
-// no longer supports this mode of operation, we have to do it
-// manually.
-//
-// This code is taken from consul:
-// https://github.com/hashicorp/consul/blob/master/tlsutil/config.go
-func WrapTLSClient(conn net.Conn, tlsConfig *tls.Config, timeout time.Duration) (net.Conn, error) {
-	var err error
-	var tlsConn *tls.Conn
-
-	if timeout > 0 {
-		conn.SetDeadline(time.Now().Add(timeout))
-		defer conn.SetDeadline(time.Time{})
-	}
-
-	tlsConn = tls.Client(conn, tlsConfig)
-
-	// Otherwise perform handshake, but don't verify the domain
-	//
-	// The following is lightly-modified from the doFullHandshake
-	// method in https://golang.org/src/crypto/tls/handshake_client.go
-	if err = tlsConn.Handshake(); err != nil {
-		tlsConn.Close()
-		return nil, err
-	}
-
-	// We can do this in `tls.Config.VerifyConnection`, which effective for
-	// other TLS protocols such as WebSocket. See `route.go:parseChainNode`
-	/*
-		// If crypto/tls is doing verification, there's no need to do our own.
-		if tlsConfig.InsecureSkipVerify == false {
-			return tlsConn, nil
-		}
-
-		// Similarly if we use host's CA, we can do full handshake
-		if tlsConfig.RootCAs == nil {
-			return tlsConn, nil
-		}
-
-		opts := x509.VerifyOptions{
-			Roots:         tlsConfig.RootCAs,
-			CurrentTime:   time.Now(),
-			DNSName:       "",
-			Intermediates: x509.NewCertPool(),
-		}
-
-		certs := tlsConn.ConnectionState().PeerCertificates
-		for i, cert := range certs {
-			if i == 0 {
-				continue
-			}
-			opts.Intermediates.AddCert(cert)
-		}
-
-		_, err = certs[0].Verify(opts)
-		if err != nil {
-			tlsConn.Close()
-			return nil, err
-		}
-	*/
-
-	return tlsConn, err
 }
 
 var (

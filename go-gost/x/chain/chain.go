@@ -3,6 +3,7 @@ package chain
 import (
 	"context"
 
+	"github.com/Toto0912/Flux-chain/shared/protocol/gost"
 	"github.com/go-gost/core/chain"
 	"github.com/go-gost/core/hop"
 	"github.com/go-gost/core/logger"
@@ -97,6 +98,9 @@ func (c *Chain) Route(ctx context.Context, network, address string, opts ...chai
 			hop.HostSelectOption(options.Host),
 		)
 		if node == nil {
+			if gost.IsManagedRoute(c.name) {
+				return nil
+			}
 			return rt
 		}
 		if node.Options().Transport.Multiplex() {

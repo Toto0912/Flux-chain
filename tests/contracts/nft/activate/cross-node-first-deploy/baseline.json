@@ -1,0 +1,9 @@
+{
+  "source": "9bb2cbc243b755a81cd83373992c185bcfa4854a",
+  "kind": "expected business effects from v1.2.7 contract, synthetic fixture",
+  "destinationHasNoOwner": true,
+  "expectedRevision": 0,
+  "previousRevision": 5,
+  "generation": 6,
+  "afterMissingReceipt": "inspect before releasing source"
+}

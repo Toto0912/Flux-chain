@@ -7,11 +7,6 @@ import (
 	mdutil "github.com/go-gost/x/metadata/util"
 )
 
-const (
-	defaultPort     = "COM1"
-	defaultBaudRate = 9600
-)
-
 type metadata struct {
 	timeout time.Duration
 }

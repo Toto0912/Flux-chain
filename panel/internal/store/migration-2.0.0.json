@@ -1,0 +1,126 @@
+{
+  "source": "1.9.9",
+  "target": "2.0.0",
+  "schema": {
+    "schema-1.9.9.tsv": "0f1f57dbbd8fef920cbb70f781b5d1fd10eac559f7a19c57b6085b911df66521",
+    "schema.tsv": "39678c1bd6092dbdd637cf3e51fbc0835c4536edbe97f4356b2f63aab1317343",
+    "2.0.0.sql": "1de8ce0ebc354321b35c3052524a56cdc7034bf1b0eb4471e8d3a059abbcdf93"
+  },
+  "steps": [
+    {
+      "order": 1,
+      "statement": "ALTER TABLE engine_usage_binding",
+      "sha256": "98268d399e25089c0a890fe1cb4f8262cba78a22af4c4864ba9051c5d6717364"
+    },
+    {
+      "order": 2,
+      "statement": "CREATE TABLE v2_origin",
+      "sha256": "3687bd4595b813c04dd0aa447d4459abd4423e1059bb6787e0a7722326e6fee9"
+    },
+    {
+      "order": 3,
+      "statement": "CREATE TABLE rule_intent",
+      "sha256": "2fb1d38845f743caae12cede2aec55bbd196e25995c1691299ebcfc2d4948538"
+    },
+    {
+      "order": 4,
+      "statement": "CREATE TABLE node_authority_sync",
+      "sha256": "f3a47c34855914390491894b35ce1cd5a976dd9105c9bb64d35ba43707da6815"
+    },
+    {
+      "order": 5,
+      "statement": "CREATE TABLE resource_authority",
+      "sha256": "5c99b2e515d50554e7cdca524b0320b96d6836290fecd5580030a32ce078d3e3"
+    },
+    {
+      "order": 6,
+      "statement": "CREATE TABLE resource_preparation",
+      "sha256": "b54aac665c89187572642181f34dc8993a630df9f164139307096f73db8c9ca4"
+    },
+    {
+      "order": 7,
+      "statement": "CREATE TABLE authority_counter",
+      "sha256": "b17f7be5b38cca0f5aadd15ab55f8e41c9ced8a4f2a6c2c66b8c9ac273f7e2dc"
+    },
+    {
+      "order": 8,
+      "statement": "CREATE TABLE authority_operation",
+      "sha256": "74475b97f4cbe754c1f019d67ca00e1a59f34d92fa9bced49bbd225656609610"
+    },
+    {
+      "order": 9,
+      "statement": "CREATE TABLE authority_reclaim",
+      "sha256": "ae1a38e8c3f256cb086954b09410606e4f8e52d59fcd9e144fa9d4f7a5aabbd4"
+    },
+    {
+      "order": 10,
+      "statement": "CREATE TABLE authority_member",
+      "sha256": "06670bded38027d091a84f961b8168b9e170ec9a7269f022e75bd020eb942e43"
+    },
+    {
+      "order": 11,
+      "statement": "CREATE TABLE resource_step",
+      "sha256": "b2dee3c4f2529ab7e4a46811b474e38d95a7b39b0861b5a380b6e7a8f60534d0"
+    },
+    {
+      "order": 12,
+      "statement": "CREATE TABLE limiter_sync",
+      "sha256": "43a092c4c28805f6d1f104a4675d0f970d743b102e8aea19e207ce7ea84c8bb0"
+    },
+    {
+      "order": 13,
+      "statement": "CREATE TABLE operation_request",
+      "sha256": "f9d76dc587dd619a2e7bcba496b61ecc3fbba7a119f94dbc3b7b51043dc6871d"
+    },
+    {
+      "order": 14,
+      "statement": "CREATE TABLE meter_stream",
+      "sha256": "f441155654142a6d8056e0a2d42b9a83ca5d3d7634d8ab1cb5ae0c153abc53f0"
+    },
+    {
+      "order": 15,
+      "statement": "CREATE TABLE meter_price",
+      "sha256": "62fd0b863b0035349e515785f7ec4e0f72a1fe9047ddb4e31d9186b6a3781317"
+    },
+    {
+      "order": 16,
+      "statement": "CREATE TABLE meter_receipt",
+      "sha256": "c5c756a307a63f7e03d7dac7f15d56d9362d3593c5e0bb79bc98c6a2d8baab63"
+    },
+    {
+      "order": 17,
+      "statement": "CREATE TABLE billing_balance_state",
+      "sha256": "54883a0eebfef74d46f7d7dd6f04e8e0363aef92e7f84fa1919f66da0e13d947"
+    },
+    {
+      "order": 18,
+      "statement": "CREATE INDEX idx_balance_reset",
+      "sha256": "dc080ef95d1992409c6fe12a0c6c5e4ed9feb2d97008dc94096c0e5b7133d4c6"
+    },
+    {
+      "order": 19,
+      "statement": "CREATE TABLE billing_period",
+      "sha256": "9191f5a403b7d8504ed471dd910d2ccc26f52b5b35ba7a49cc7e826171fe58b9"
+    },
+    {
+      "order": 20,
+      "statement": "CREATE TABLE billing_boundary",
+      "sha256": "d62be1b4b4eb1bb1bba5d492cd13aa6adf4ba8097e522322ea6976cdaecab391"
+    },
+    {
+      "order": 21,
+      "statement": "CREATE TABLE billing_adjustment",
+      "sha256": "3fea82f5d2831d08e11722a31ee98bcf1955bac2cf5859e24cfa8ee07db1b3e1"
+    },
+    {
+      "order": 22,
+      "statement": "CREATE TABLE takeover_commit",
+      "sha256": "ab8b3ba9dc02eeee7541282832e60eb5664f8f2eacb968597d335c9089d660c6"
+    },
+    {
+      "order": 23,
+      "statement": "ALTER TABLE statistics_flow",
+      "sha256": "bcfec3235b9e5be6f08518c12e327f76ebb29c154e93cc881e90a18bf3d1ca53"
+    }
+  ]
+}

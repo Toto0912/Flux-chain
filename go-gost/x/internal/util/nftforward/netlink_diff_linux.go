@@ -122,6 +122,17 @@ func (d *FamilyDiff) IsEmpty() bool {
 		len(d.DeleteTargetChains) == 0 && len(d.DeleteMarkChains) == 0 && len(d.DeleteCounters) == 0
 }
 
+// usableSeconds is calculated twice: once to decide whether a token
+// needs replacing, then again at the actual netlink commit. A monotonic
+// grant intentionally has no fixed Seconds value.
+func (g LeaseGrant) usableSeconds(now time.Time, slack time.Duration) int {
+	remaining := int((g.MonoDeadline.Sub(now) - slack) / time.Second)
+	if g.MaxSec > 0 {
+		return min(g.MaxSec, remaining)
+	}
+	return remaining
+}
+
 func diffFamily(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
 	d := &FamilyDiff{
 		Family:        cf.Family,
@@ -380,7 +391,7 @@ func diffFamily(live *LiveFamilyState, cf *CompiledFamily) *FamilyDiff {
 		if has && !mustReplace {
 			if !grant.MonoDeadline.IsZero() {
 				wantRem := grant.MonoDeadline.Sub(nowDiff)
-				if liveExp > wantRem {
+				if liveExp > wantRem || grant.usableSeconds(nowDiff, defaultCommitSlack) > liveSec+1 {
 					mustReplace = true
 				}
 			} else if sec < liveSec-1 || liveExp > time.Duration(sec+1)*time.Second+250*time.Millisecond {

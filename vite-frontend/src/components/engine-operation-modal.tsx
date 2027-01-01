@@ -1,3 +1,4 @@
+import { RuntimeDetail, type RuleState } from "@/components/rule-status";
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Modal, ModalBody, ModalContent, ModalFooter, ModalHeader } from '@heroui/modal';
@@ -15,6 +16,7 @@ import { SwitchProgress, type SwitchTask } from './engine-switch-progress';
 import { writeClipboard } from '@/utils/clipboard';
 
 interface EngineOperationModalProps {
+  runtime?: RuleState;
   domainOwner?: { kind: "forward" | "chain"; id: number };
   isOpen: boolean;
   operationId?: string;
@@ -35,6 +37,7 @@ const OPERATION_KIND_DESC: Record<string, string> = {
   migrate_to_nft: '从 GOST 切换并迁移至 nftables 内核转发',
   resume: '恢复已暂停的规则并重新下发',
   auto_recover: '租约过期后自动恢复下发',
+  lease_recover: '校验租约并恢复转发',
   chain_recover: '整链自动恢复',
   retry: '重新提交上次未确认或失败的下发操作',
   rollback: '回滚本次操作并恢复为 GOST 转发',
@@ -53,9 +56,25 @@ export function leaseWarning(issue?: string, context: 'forward' | 'chain' | 'pen
     case "DNS_GUARD_PENDING":
       return { label: "入口保护待同步", hint: "节点重连后正在核对公开入口地址。确认前只保留原租约，保护清单同步后自动重试续租。" };
     case "USAGE_PENDING":
-      return { label: "计量上报受阻", hint: "节点 /flow/usage-v2 计量上报积压导致续约受阻。请检查反向代理是否转发 /flow/usage-v2、后端日志及数据库是否完成升级迁移。" };
+      return { label: "计量上报受阻", hint: "节点 /node/v2/flow/settle 计量上报积压导致续约受阻。请检查反向代理是否转发 /node/v2/flow/settle、后端日志及数据库是否完成升级迁移。" };
     case "CLOCK_ANOMALY":
       return { label: "节点时钟异常", hint: "节点检测到系统时钟回拨并已本地围栏。请先校准节点 NTP 时钟，再暂停并重新启用转发。" };
+    case "CIRCUIT_OPEN":
+      return { label: "自动恢复暂缓", hint: "10 分钟内已连续多次部署失败，面板将在 10 分钟后重新核实。请检查引擎进度与节点状态。" };
+    case "IDENTITY_UNVERIFIED":
+      return { label: "节点状态不可核实", hint: "节点状态、密钥或日志缺失或损坏。请先检查原节点工作目录与备份，避免覆盖原文件。" };
+    case "INSTANCE_CHANGED":
+      return { label: "节点身份待核实", hint: "当前节点的持久身份与已确认部署不一致。请检查原节点和状态目录，确认旧资源及计量归属后再接管。" };
+    case "BINDING_CHANGED":
+      return { label: "地址绑定待核实", hint: "当前监听、出口地址或转发配置与已确认的部署不一致。请恢复节点网卡地址或核对变更。" };
+    case "CLOCK_UNCONFIRMED":
+      return { label: "等待时钟核实", hint: "节点时钟样本尚未通过校验。请检查节点连接和系统时钟，条件满足后面板会重试。" };
+    case "FENCED":
+      return { label: "停转原因待核实", hint: "节点处于保护状态，不能自动放行。请核对原操作、停用原因和计量状态。" };
+    case "AUTH_REQUIRED":
+      return { label: "授权待核实", hint: "账号、隧道或额度暂不满足恢复条件。请先检查授权和到期时间。" };
+    case "STANDBY_PENDING":
+      return { label: "备用节点待恢复", hint: "当前路径保持不变，面板会重试恢复备用节点。" };
     case "RESTART_UNVERIFIED": {
       const hint = context === 'pending'
         ? "节点重启后原租约已失效。请先在引擎进度中核实当前操作结果。"
@@ -69,7 +88,7 @@ export function leaseWarning(issue?: string, context: 'forward' | 'chain' | 'pen
     case "EXPIRED":
       return { label: "租约已过期", hint: context === "chain"
         ? "请检查各节点连接及计量上报。当前路径中断且满足恢复条件时，面板会尝试重建整链。"
-        : "部分或全部转发已中断。检查节点和计量上报，恢复后暂停再启用。" };
+        : "转发已中断。面板会在核实节点身份、计量和授权后尝试自动恢复。" };
     default:
       return { label: "租约待核实", hint: "未确认全部转发资源。请检查节点连接和引擎进度。" };
   }
@@ -100,6 +119,7 @@ const PHASE_COLOR: Record<string, 'success' | 'warning' | 'danger' | 'primary' |
 };
 
 export function EngineOperationModal({
+  runtime,
   domainOwner,
   isOpen,
   operationId: initialId,
@@ -288,10 +308,11 @@ export function EngineOperationModal({
     <Modal isOpen={isOpen} onClose={onClose} size="lg" scrollBehavior="inside">
       <ModalContent>
         <ModalHeader className="flex flex-col gap-1">
-          <span>{task ? '引擎切换详情' : '引擎部署操作详情'}</span>
+          <span>{task?.historical ? '引擎进度' : task ? '引擎切换详情' : '引擎部署操作详情'}</span>
           {ruleName && <span className="break-all text-sm font-normal text-default-500">{ruleName}</span>}
         </ModalHeader>
         <ModalBody className="space-y-4">
+            <RuntimeDetail value={runtime} full />
           <SwitchProgress task={task} nodeNames={nodeNames} detail />
           {task?.pending ? (
             <div className="text-xs text-default-600">切换正在进行，入口可能短暂中断。面板将自动更新结果。</div>
@@ -308,7 +329,7 @@ export function EngineOperationModal({
             <div className="text-sm text-danger">{error}</div>
           ) : opData ? (
             <>
-              {task && <p className="text-xs text-default-500">关联的 nftables 部署记录</p>}
+              {task && <p className="text-xs text-default-500">{task.historical ? '最近的 nftables 部署记录' : '关联的 nftables 部署记录'}</p>}
               <div className="grid grid-cols-2 gap-3 rounded-lg border border-divider bg-default-50 dark:bg-default-100/40 p-3 text-xs">
                 <div>
                   <span className="text-default-500">{task ? '部署记录' : '当前阶段'}</span>
@@ -352,6 +373,10 @@ export function EngineOperationModal({
                 </div>
               </div>
 
+              {opData.retryHint && (
+                <p role="status" className="text-sm text-warning-700 dark:text-warning-300">{opData.retryHint}</p>
+              )}
+
               {opData.phase === 'APPLY_UNCONFIRMED' && (
                 <div className="rounded-lg border border-warning-200 bg-warning-50 dark:bg-warning-900/20 p-3 text-xs text-warning-700 dark:text-warning-300">
                   内核可能已应用，面板尚未收到确认回执。系统正在自动核对，无需重复保存。
@@ -371,9 +396,9 @@ export function EngineOperationModal({
 
               <div className="space-y-2">
                 <div className="text-xs font-medium text-default-600">节点执行回执（{nodes.length}）</div>
-                {nodes.map((n) => (
+                {nodes.map((n, index) => (
                   <div
-                    key={n.nodeId}
+                    key={n.nodeId ?? index}
                     className="flex flex-col gap-1 rounded-lg border border-divider px-3 py-2 text-xs"
                   >
                     <div className="flex items-center justify-between">

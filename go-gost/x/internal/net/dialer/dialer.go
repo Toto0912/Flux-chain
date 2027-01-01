@@ -24,11 +24,13 @@ var (
 )
 
 type Dialer struct {
-	Interface string
-	Netns     string
-	Mark      int
-	DialFunc  func(ctx context.Context, network, addr string) (net.Conn, error)
-	Logger    logger.Logger
+	// CheckAddress validates each resolved candidate before connecting.
+	CheckAddress func(string) error
+	Interface    string
+	Netns        string
+	Mark         int
+	DialFunc     func(ctx context.Context, network, addr string) (net.Conn, error)
+	Logger       logger.Logger
 }
 
 func (d *Dialer) Dial(ctx context.Context, network, addr string) (conn net.Conn, err error) {
@@ -157,6 +159,11 @@ func (d *Dialer) dialOnce(ctx context.Context, network, addr, ifceName string, i
 	netd := net.Dialer{
 		LocalAddr: ifAddr,
 		Control: func(network, address string, c syscall.RawConn) error {
+			if d.CheckAddress != nil {
+				if err := d.CheckAddress(address); err != nil {
+					return err
+				}
+			}
 			return c.Control(func(fd uintptr) {
 				if ifceName != "" {
 					if err := bindDevice(fd, ifceName); err != nil {

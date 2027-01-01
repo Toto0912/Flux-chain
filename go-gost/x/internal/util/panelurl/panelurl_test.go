@@ -127,7 +127,7 @@ func TestNewReportRequestHeaderAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reqNoFallback, err := epHTTP.NewReportRequest(context.Background(), "/flow/upload", []byte("{}"), "sec-1", "ua", false)
+	reqNoFallback, err := epHTTP.NewReportRequest(context.Background(), "/flow/upload", []byte("{}"), "sec-1", "ua")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,19 +138,11 @@ func TestNewReportRequestHeaderAndFallback(t *testing.T) {
 		t.Fatalf("unexpected query secret when fallback disabled: %s", reqNoFallback.URL.String())
 	}
 
-	reqFallback, err := epHTTP.NewReportRequest(context.Background(), "/flow/upload", []byte("{}"), "sec-1", "ua", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reqFallback.URL.Query().Get("secret") != "sec-1" {
-		t.Fatalf("expected legacy query secret on non-TLS when enabled: %s", reqFallback.URL.String())
-	}
-
 	epHTTPS, err := Parse("https://panel.example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
-	reqHTTPS, err := epHTTPS.NewReportRequest(context.Background(), "/flow/upload", []byte("{}"), "sec-1", "ua", true)
+	reqHTTPS, err := epHTTPS.NewReportRequest(context.Background(), "/flow/upload", []byte("{}"), "sec-1", "ua")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +189,7 @@ func TestNewHTTPClientBlocksCrossOriginRedirectWithoutLeakingSecret(t *testing.T
 	}
 	client := NewHTTPClient(5 * time.Second)
 
-	req, err := ep.NewReportRequest(context.Background(), "/flow/upload", []byte("{}"), "top-secret-node", "ua", false)
+	req, err := ep.NewReportRequest(context.Background(), "/flow/upload", []byte("{}"), "top-secret-node", "ua")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +201,7 @@ func TestNewHTTPClientBlocksCrossOriginRedirectWithoutLeakingSecret(t *testing.T
 		t.Fatalf("cross-origin server was contacted (%d hits, secret=%q)", foreignHits, leakedSecret)
 	}
 
-	sameReq, err := ep.NewReportRequest(context.Background(), "/flow/same", []byte("{}"), "top-secret-node", "ua", false)
+	sameReq, err := ep.NewReportRequest(context.Background(), "/flow/same", []byte("{}"), "top-secret-node", "ua")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +225,7 @@ func TestSanitizeErrorRedactsSecretInLegacyQueryMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := "synth-secret+abc/123="
-	req, err := ep.NewReportRequest(context.Background(), "/flow/upload", []byte("{}"), secret, "ua", true)
+	req, err := ep.NewReportRequest(context.Background(), "/flow/upload", []byte("{}"), secret, "ua")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,15 +233,15 @@ func TestSanitizeErrorRedactsSecretInLegacyQueryMode(t *testing.T) {
 	if doErr == nil {
 		t.Fatal("expected request to closed test server to fail")
 	}
-	if !strings.Contains(doErr.Error(), url.QueryEscape(secret)) {
-		t.Fatalf("expected raw *url.Error to contain query secret before sanitization, got: %v", doErr)
+	if strings.Contains(doErr.Error(), url.QueryEscape(secret)) {
+		t.Fatalf("unexpected query secret before sanitization, got: %v", doErr)
 	}
 	sanitized := SanitizeError(doErr, secret)
 	if strings.Contains(sanitized, secret) || strings.Contains(sanitized, url.QueryEscape(secret)) {
 		t.Fatalf("SanitizeError leaked secret: %s", sanitized)
 	}
-	if !strings.Contains(sanitized, "secret=%2A%2A%2A") && !strings.Contains(sanitized, "secret=***") {
-		t.Fatalf("expected redacted secret parameter in sanitized error, got: %s", sanitized)
+	if strings.Contains(sanitized, "secret=") || req.URL.RawQuery != "" {
+		t.Fatalf("unexpected query parameter in sanitized error, got: %s", sanitized)
 	}
 }
 
@@ -297,7 +289,7 @@ func TestNewHTTPClientAllowsOnly307And308SameOriginRedirects(t *testing.T) {
 	payload := `{"n":"svc","u":1}`
 
 	for _, path := range []string{"/r301", "/r302"} {
-		req, err := ep.NewReportRequest(context.Background(), path, []byte(payload), "sec-1", "ua", false)
+		req, err := ep.NewReportRequest(context.Background(), path, []byte(payload), "sec-1", "ua")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -310,7 +302,7 @@ func TestNewHTTPClientAllowsOnly307And308SameOriginRedirects(t *testing.T) {
 		t.Fatalf("expected 301/302 target not to be reached, got %d hits", hit301Target)
 	}
 
-	req307, err := ep.NewReportRequest(context.Background(), "/r307", []byte(payload), "sec-307", "ua", false)
+	req307, err := ep.NewReportRequest(context.Background(), "/r307", []byte(payload), "sec-307", "ua")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +315,7 @@ func TestNewHTTPClientAllowsOnly307And308SameOriginRedirects(t *testing.T) {
 		t.Fatalf("unexpected 307 forwarded request: method=%s body=%q secret=%q", got307Method, got307Body, got307Secret)
 	}
 
-	req308, err := ep.NewReportRequest(context.Background(), "/r308", []byte(payload), "sec-308", "ua", false)
+	req308, err := ep.NewReportRequest(context.Background(), "/r308", []byte(payload), "sec-308", "ua")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,102 +376,20 @@ func TestValidateReportResponseRejectsTruncatedOk(t *testing.T) {
 	}
 }
 
-func TestNewHTTPClientRejectsLegacyQuerySecretLossOnRedirect(t *testing.T) {
-	const legacySecret = "legacy-secret+123="
-	var noQueryHits, wrongQueryHits int
-	var withQueryMethod, withQueryBody, withQueryHeader, withQueryParam string
-
+func TestV2RejectsRedirectToLegacyEndpoint(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/drop":
-			http.Redirect(w, r, "/target-no-query", http.StatusTemporaryRedirect)
-		case "/target-no-query":
-			noQueryHits++
-			_, _ = w.Write([]byte("ok"))
-		case "/wrong":
-			http.Redirect(w, r, "/target-wrong-query?secret=other", http.StatusTemporaryRedirect)
-		case "/target-wrong-query":
-			wrongQueryHits++
-			_, _ = w.Write([]byte("ok"))
-		case "/keep":
-			http.Redirect(w, r, "/target-with-query?secret="+url.QueryEscape(legacySecret), http.StatusTemporaryRedirect)
-		case "/target-with-query":
-			raw, _ := io.ReadAll(r.Body)
-			withQueryMethod = r.Method
-			withQueryBody = string(raw)
-			withQueryHeader = r.Header.Get(SecretHeader)
-			withQueryParam = r.URL.Query().Get("secret")
-			_, _ = w.Write([]byte("ok"))
-		default:
-			w.WriteHeader(http.StatusNotFound)
+		if r.URL.Path != "/site/node/v2/flow/upload" || r.URL.RawQuery != "" {
+			t.Error("unexpected redirected report")
 		}
+		http.Redirect(w, r, "/flow/upload", 307)
 	}))
 	defer srv.Close()
-
-	ep, err := Parse(srv.URL)
+	ep, _ := Parse(srv.URL + "/site")
+	req, err := ep.NewReportRequest(context.Background(), "/node/v2/flow/upload", []byte("{}"), "test", "ua")
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := NewHTTPClient(5 * time.Second)
-	payload := `{"n":"svc","u":42}`
-
-	dropReq, err := ep.NewReportRequest(context.Background(), "/drop", []byte(payload), legacySecret, "ua", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp, err := client.Do(dropReq); err == nil {
-		resp.Body.Close()
-		t.Fatal("expected legacy query redirect losing secret parameter to be rejected")
-	} else {
-		if !strings.Contains(err.Error(), "Query") || !strings.Contains(err.Error(), "最终面板地址") {
-			t.Fatalf("expected query redirect guidance error, got: %v", err)
-		}
-		sanitized := SanitizeError(err, legacySecret)
-		if strings.Contains(sanitized, legacySecret) || strings.Contains(sanitized, url.QueryEscape(legacySecret)) {
-			t.Fatalf("SanitizeError leaked legacy secret: %s", sanitized)
-		}
-	}
-	if noQueryHits != 0 {
-		t.Fatalf("expected /target-no-query not to be contacted on rejected legacy redirect, got %d hits", noQueryHits)
-	}
-
-	wrongReq, err := ep.NewReportRequest(context.Background(), "/wrong", []byte(payload), legacySecret, "ua", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp, err := client.Do(wrongReq); err == nil {
-		resp.Body.Close()
-		t.Fatal("expected legacy query redirect with mismatched secret parameter to be rejected")
-	}
-	if wrongQueryHits != 0 {
-		t.Fatalf("expected /target-wrong-query not to be contacted on mismatched legacy redirect, got %d hits", wrongQueryHits)
-	}
-
-	keepReq, err := ep.NewReportRequest(context.Background(), "/keep", []byte(payload), legacySecret, "ua", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keepResp, err := client.Do(keepReq)
-	if err != nil {
-		t.Fatalf("expected legacy query redirect preserving matching secret to succeed, got: %v", err)
-	}
-	keepResp.Body.Close()
-	if withQueryMethod != http.MethodPost || withQueryBody != payload ||
-		withQueryHeader != legacySecret || withQueryParam != legacySecret {
-		t.Fatalf("unexpected legacy preserved redirect request: method=%s body=%q header=%q query=%q",
-			withQueryMethod, withQueryBody, withQueryHeader, withQueryParam)
-	}
-
-	headerReq, err := ep.NewReportRequest(context.Background(), "/drop", []byte(payload), legacySecret, "ua", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	headerResp, err := client.Do(headerReq)
-	if err != nil {
-		t.Fatalf("expected header-only 307 redirect without query secret to succeed, got: %v", err)
-	}
-	headerResp.Body.Close()
-	if noQueryHits != 1 {
-		t.Fatalf("expected /target-no-query to be hit once in header-only mode, got %d", noQueryHits)
+	if _, err := NewHTTPClient(time.Second).Do(req); err == nil {
+		t.Fatal("unexpected redirect")
 	}
 }

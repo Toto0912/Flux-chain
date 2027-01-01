@@ -11,11 +11,6 @@ import (
 	xrouter "github.com/go-gost/x/router"
 )
 
-type httpPluginGetRouteRequest struct {
-	Dst string `json:"dst"`
-	ID  string `json:"id"`
-}
-
 type httpPluginGetRouteResponse struct {
 	Net     string `json:"net"`
 	Dst     string `json:"dst"`

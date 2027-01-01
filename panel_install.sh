@@ -5,11 +5,18 @@ set -e
 export LANG=en_US.UTF-8
 export LC_ALL=C
 
+
+
 # 安装和更新仅使用 Toto0912/flux-chain 的匹配版本资源。
-RELEASE_VERSION="1.9.9"
-RELEASE_URL="https://github.com/Toto0912/flux-chain/releases/download/v$RELEASE_VERSION"
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+RELEASE_VERSION="2.0.0"
+# Checked against the canonical gost.sql by scripts/check_release.py.
+FRESH_SQL_SHA256="169428ee1dd4f7db72a7954748ec8a9d3d3e56c18d1dc608f7a67176d44a78a6"
+RELEASE_URL="${FLUXCHAIN_RELEASE_URL:-https://github.com/Toto0912/flux-chain/releases/download/v$RELEASE_VERSION}"
+INVOCATION_DIR="$PWD"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
+INSTALLER_PATH="$SCRIPT_DIR/${BASH_SOURCE[0]##*/}"
+release_manifest=""
 
 get_docker_compose_file() {
   case "${PANEL_IPV6:-0}" in
@@ -63,7 +70,7 @@ validate_panel_network() {
     esac
     if [[ "$existing" != "$wanted" ]]; then
       echo "现有 gost-network 的容器 IPv6=$existing，与本次选择 $wanted 不同，已停止，避免隐式重建网络。" >&2
-      echo "已有 IPv6 部署可用 sudo env PANEL_IPV6=1 bash panel_install.sh update 保留原模式；改用 IPv4 内网请按 README 规划迁移并保留 .env 和数据卷。" >&2
+      echo "已有 IPv6 部署请在原命令中使用 sudo env PANEL_IPV6=1 保留原模式。若需改用 IPv4 内网，请按 README 规划迁移并保留 .env 和数据卷。" >&2
       return 1
     fi
   fi
@@ -80,18 +87,38 @@ download_file() {
   fi
 }
 
+# One download transaction must stay on the same revision even if a tag is reissued.
+pin_release() {
+  [[ "${PANEL_IMAGE_MODE:-pull}" == pull ]] || return 0
+  [[ -z "$release_manifest" ]] || return 0
+  local file listing expected actual
+  file=$(mktemp) || return 1
+  if ! download_file "$RELEASE_URL/SHA256SUMS" "$file" || ! listing=$(cat "$file"); then
+    rm -f -- "$file"
+    return 1
+  fi
+  rm -f -- "$file" || return 1
+  expected=$(awk '$2 == "panel_install.sh" { print $1 }' <<<"$listing")
+  actual=$(sha256sum "$INSTALLER_PATH") || return 1
+  [[ "$expected" =~ ^[0-9a-f]{64}$ && "$expected" == "${actual%% *}" ]] || {
+    echo "安装脚本与发布清单不符。请核实同一批次的脚本和附件。" >&2
+    return 1
+  }
+  release_manifest="$listing"
+}
+
 verify_release_file() {
   local release_dir="$1" filename="$2" expected
-  expected=$(awk -v file="$filename" '$2 == file { print $1 }' "$release_dir/SHA256SUMS")
+  expected=$(awk -v file="$filename" '$2 == file { print $1 }' <<<"$release_manifest")
   [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "发布校验清单中缺少 $filename" >&2; return 1; }
   (cd "$release_dir" && printf '%s  %s\n' "$expected" "$filename" | sha256sum -c -)
 }
 
 fetch_release_file() {
   local filename="$1" destination="$2" release_tmp
+  pin_release || return 1
   release_tmp=$(mktemp -d) || return 1
-  if download_file "$RELEASE_URL/SHA256SUMS" "$release_tmp/SHA256SUMS" &&
-     download_file "$RELEASE_URL/$filename" "$release_tmp/$filename" &&
+  if download_file "$RELEASE_URL/$filename" "$release_tmp/$filename" &&
      verify_release_file "$release_tmp" "$filename"; then
     mv -- "$release_tmp/$filename" "$destination" || { rm -rf -- "$release_tmp"; return 1; }
     rm -rf -- "$release_tmp"
@@ -103,10 +130,11 @@ fetch_release_file() {
 }
 
 prepare_local_files() (
+  local mode="${1:-install}"
   local compose_file resource staged backup name
   local -a resources=() published=()
   compose_file=$(get_docker_compose_file) || return 1
-  if [[ -e "$SCRIPT_DIR/gost.sql" || -L "$SCRIPT_DIR/gost.sql" ]]; then
+  if [[ "$mode" == install && ( -e "$SCRIPT_DIR/gost.sql" || -L "$SCRIPT_DIR/gost.sql" ) ]]; then
     [[ -f "$SCRIPT_DIR/gost.sql" && -r "$SCRIPT_DIR/gost.sql" && -s "$SCRIPT_DIR/gost.sql" ]] || {
       echo "已有 gost.sql 为空、不可读或不是普通文件，安装停止。" >&2
       return 1
@@ -137,9 +165,11 @@ prepare_local_files() (
   case "${PANEL_IMAGE_MODE:-pull}" in
     pull)
       fetch_release_file "fluxchain-panel-v$RELEASE_VERSION.tar.gz" "$staged/panel.tar.gz" || return 1
-      for resource in docker-compose-v4.yml docker-compose-v6.yml gost.sql springboot-backend/src/main/resources/db/upgrade_forward_chain.sql springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql; do
-        if [[ "$resource" == gost.sql && -s "$SCRIPT_DIR/gost.sql" ]]; then
-          echo "保留并使用安装目录已有的 gost.sql。"
+      for resource in docker-compose-v4.yml docker-compose-v6.yml gost.sql "database/$RELEASE_VERSION.sql" VERSION; do
+        if [[ "$resource" == gost.sql && ( "$mode" != install || -s "$SCRIPT_DIR/gost.sql" ) ]]; then
+          if [[ "$mode" == install ]]; then
+            echo "已保留安装目录中的 gost.sql，新装前将核对发布版本。"
+          fi
           continue
         fi
         mkdir -p "$staged/new/$(dirname "$resource")" || return 1
@@ -147,15 +177,22 @@ prepare_local_files() (
         [[ -s "$staged/new/$resource" ]] || return 1
         resources+=("$resource")
       done
+      [[ "$(cat "$staged/new/VERSION")" == "$RELEASE_VERSION" ]] || { echo "部署资源版本与脚本不匹配" >&2; return 1; }
       compose_file="$staged/new/${compose_file##*/}"
       ;;
     build|load)
-      for resource in "$compose_file" "$SCRIPT_DIR/gost.sql" "$SCRIPT_DIR/springboot-backend/src/main/resources/db/upgrade_forward_chain.sql" "$SCRIPT_DIR/springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql"; do
+      [[ "$(cat "$SCRIPT_DIR/VERSION")" == "$RELEASE_VERSION" ]] || { echo "部署资源版本与脚本不匹配" >&2; return 1; }
+      local patch="$SCRIPT_DIR/database/$RELEASE_VERSION.sql"
+      if [[ "${PANEL_IMAGE_MODE:-pull}" == build ]]; then patch="$SCRIPT_DIR/panel/internal/store/$RELEASE_VERSION.sql"; fi
+      if [[ "$mode" == install && ! -s "$SCRIPT_DIR/gost.sql" ]]; then echo "缺少新装资源 gost.sql" >&2; return 1; fi
+      for resource in "$compose_file" "$patch"; do
         [[ -s "$resource" ]] || { echo "缺少部署资源：$resource" >&2; return 1; }
       done
       ;;
     *) echo "PANEL_IMAGE_MODE 只能为 pull、build 或 load" >&2; return 1 ;;
   esac
+  # Same-generation updates keep the installed Compose file, including overrides.
+  if [[ "$mode" == update ]]; then return 0; fi
   mkdir -p "$staged/new" || return 1
   cp "$compose_file" "$staged/new/docker-compose.yml" || return 1
   resources+=(docker-compose.yml)
@@ -175,15 +212,9 @@ prepare_local_files() (
 )
 
 prepare_local_images() {
-  local resource image
-  local -a services=(backend frontend) images=()
-  if [[ ${1:-} != update ]]; then
-    services=(mysql backend frontend)
-    images=(mysql:5.7)
-  fi
   case "${PANEL_IMAGE_MODE:-pull}" in
     build)
-      for resource in springboot-backend/Dockerfile vite-frontend/Dockerfile; do
+      for resource in panel/Dockerfile vite-frontend/Dockerfile; do
         [[ -s "$SCRIPT_DIR/$resource" ]] || { echo "源码构建缺少 $resource" >&2; return 1; }
       done
       export BACKEND_IMAGE="fluxchain-backend:local" FRONTEND_IMAGE="fluxchain-frontend:local"
@@ -195,10 +226,9 @@ prepare_local_images() {
       export BACKEND_IMAGE="ghcr.io/toto0912/flux-chain-backend:$RELEASE_VERSION"
       export FRONTEND_IMAGE="ghcr.io/toto0912/flux-chain-frontend:$RELEASE_VERSION"
       $DOCKER_CMD config -q || return 1
-      if [[ ${1:-} == update ]]; then check_compose_images "$RELEASE_VERSION" || return 1; fi
       if [[ "${PANEL_IMAGE_MODE:-pull}" == pull ]]; then
         echo "下载 FluxChain v$RELEASE_VERSION 面板镜像..."
-        if ! $DOCKER_CMD pull "${services[@]}"; then
+        if ! $DOCKER_CMD pull mysql backend frontend; then
           echo "镜像仓库暂不可用，改用同版本 Release 镜像包..."
           ( set -e
             workdir=$(mktemp -d) || exit 1
@@ -213,8 +243,9 @@ prepare_local_images() {
         docker load -i "$SCRIPT_DIR/images/panel-images.tar.gz" || return 1
       fi
       ;;
+    *) echo "PANEL_IMAGE_MODE 只能为 pull、build 或 load" >&2; return 1 ;;
   esac
-  for image in "${images[@]}" "$BACKEND_IMAGE" "$FRONTEND_IMAGE"; do
+  for image in mysql:5.7 "$BACKEND_IMAGE" "$FRONTEND_IMAGE"; do
     docker image inspect "$image" >/dev/null || return 1
   done
 }
@@ -239,13 +270,13 @@ check_docker() {
     return 1
   }
   docker info >/dev/null 2>&1 || { echo "Docker 服务未启动或当前用户无权访问" >&2; return 1; }
-  echo "检测到 Docker 命令：$DOCKER_CMD"
+  echo "检测到 Docker 命令：$DOCKER_CMD" >&2
 }
 
 # 显示菜单
 show_menu() {
   echo "==============================================="
-  echo "          FluxChain v1.9.9 面板管理脚本"
+  echo "          FluxChain v2.0.0 面板管理脚本"
   echo "==============================================="
   echo "请选择操作："
   echo "1. 安装面板"
@@ -266,14 +297,38 @@ generate_random() {
 }
 
 # 获取用户输入的配置参数
+valid_panel_port() {
+    local binding=$1 port=${1##*:} host=${1%:*} octet
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$port <= 65535)) || return 1
+    [[ "$binding" != *:* ]] && return 0
+  # Compose handles bracketed IPv6. Avoid shell expansion or host-name lookup.
+  if [[ "$host" =~ ^\[[0-9A-Fa-f:]+\]$ && "$host" == *:*:* ]]; then return 0; fi
+  [[ "$host" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local -a parts
+  IFS=. read -ra parts <<< "$host"
+  for octet in "${parts[@]}"; do
+    [[ "$octet" == 0 || "$octet" != 0* ]] && ((10#$octet <= 255)) || return 1
+  done
+}
+validate_panel_ports() {
+    valid_panel_port "$FRONTEND_PORT" && valid_panel_port "$BACKEND_PORT" &&
+        [[ "${FRONTEND_PORT##*:}" != "${BACKEND_PORT##*:}" ||
+           ( "$FRONTEND_PORT" == *:* && "$BACKEND_PORT" == *:* && "${FRONTEND_PORT%:*}" != "${BACKEND_PORT%:*}" &&
+       "$FRONTEND_PORT" != 0.0.0.0:* && "$BACKEND_PORT" != 0.0.0.0:* &&
+       "$FRONTEND_PORT" != '[::]:'* && "$BACKEND_PORT" != '[::]:'* ) ]] ||
+        { echo "请填写 1 到 65535 之间不冲突的面板端口。" >&2; return 1; }
+}
 get_config_params() {
   echo "🔧 请输入配置参数："
+
+
 
   read -p "前端端口（默认 6366）: " FRONTEND_PORT
   FRONTEND_PORT=${FRONTEND_PORT:-6366}
 
   read -p "后端端口（默认 6365）: " BACKEND_PORT
   BACKEND_PORT=${BACKEND_PORT:-6365}
+    validate_panel_ports || return 1
 
   DB_NAME=$(generate_random) || return 1
   DB_USER=$(generate_random) || return 1
@@ -283,17 +338,17 @@ get_config_params() {
 
 wait_for_database_initialization() {
   local attempt state diag auth_failures=0
-  echo "等待 MySQL 完成 gost.sql 初始化..."
+  echo "等待 MySQL 接受连接..."
   for ((attempt = 0; attempt < 600; attempt++)); do
-    # MySQL 初始化时临时服务禁用 TCP；TCP 成功意味着整个初始化文件已执行完毕。
-    if diag=$(docker exec gost-mysql sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql --protocol=TCP -h127.0.0.1 -u"$MYSQL_USER" "$MYSQL_DATABASE" -Nse "SELECT 1"' 2>&1 >/dev/null); then
+    # 临时实例禁用 TCP，待正式实例响应后才能向空库导入结构。
+    if diag=$(docker exec "$(service_id mysql)" sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql --protocol=TCP -h127.0.0.1 -u"$MYSQL_USER" "$MYSQL_DATABASE" -Nse "SELECT 1"' 2>&1 >/dev/null); then
       return 0
     fi
     if [[ "$diag" =~ ^ERROR[[:space:]]+(1044|1045)[[:space:]] ]]; then
       auth_failures=$((auth_failures+1))
       if ((auth_failures>=5)); then echo "数据库认证失败，请核对原安装凭据及数据库授权。" >&2; return 1; fi
     else auth_failures=0; fi
-    state=$(docker inspect -f '{{.State.Status}}' gost-mysql 2>/dev/null || true)
+    state=$(docker inspect -f '{{.State.Status}}' "$(service_id mysql)" 2>/dev/null || true)
     case "$state" in
       exited|dead|restarting)
         echo "MySQL 初始化失败，请检查 gost.sql 和数据库容器日志；原 SQL 文件已保留。" >&2
@@ -306,34 +361,9 @@ wait_for_database_initialization() {
   return 1
 }
 
-# 当前 v1.2.7 与 v1.9.9 共用业务表。只读检查关键字段，拒绝早期同名版本和跨代数据库。
-verify_forward_schema() {
-  local valid
-  if ! valid=$(docker exec gost-mysql sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -BN -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "$1"' sh \
-    "SELECT COUNT(*)=2
-       AND (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE'
-         AND table_name IN ('forward','node','speed_limit','statistics_flow','tunnel','user','user_tunnel','vite_config',
-          'forward_chain','forward_operation','tunnel_sync','chain_cleanup','limiter_cleanup','telegram_config',
-          'telegram_user_alert_log','telegram_reminder_state','telegram_reminder_event','engine_operation','engine_switch',
-          'engine_operation_command','engine_operation_node','engine_resource','node_port_reservation','engine_owner_floor',
-          'engine_usage_binding','engine_usage_cursor'))=26
-       AND NOT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='_fc2_installation')
-      FROM information_schema.columns WHERE table_schema=DATABASE() AND is_nullable='YES' AND column_default IS NULL AND (
-          (table_name='forward' AND column_name='nft_target_family' AND data_type='tinyint') OR
-          (table_name='node' AND column_name='nft_exit_ip' AND data_type='varchar' AND character_maximum_length=45))"); then
-    echo "无法核验 forward.nft_target_family 和 node.nft_exit_ip，已停止部署。请检查数据库连接与查询权限后重试。" >&2
-    return 1
-  fi
-  if [[ "$valid" != 1 ]]; then
-    echo "数据库不符合当前 v1.2.7 结构。请检查 26 张业务表、forward.nft_target_family、node.nft_exit_ip 及跨代标记。未执行迁移。" >&2
-    return 1
-  fi
-}
-
-# 只校验仍待首次改密的账户，不写入数据库或本地口令文件。
 check_initial_admin_file() {
   local expected supplied='' digest file="$SCRIPT_DIR/.initial-admin-password"
-  expected=$(docker exec gost-mysql sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -BN -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "$1"' sh \
+  expected=$(docker exec "$(service_id mysql)" sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -BN -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "$1"' sh \
     "SELECT pwd FROM user WHERE role_id=0 AND pwd LIKE 'init:%'") || return 1
   [[ -n "$expected" ]] || return 0
 
@@ -360,7 +390,7 @@ check_initial_admin_file() {
   printf '%s\n' "$pw" > "$tmp"
   mv -fT -- "$tmp" .initial-admin-password
 )
-保留原 .env 和数据库卷，恢复文件后执行 bash panel_install.sh update 继续。若原面板仍在线，也可用原临时口令登录并完成改密后重试。
+保留原 .env 和数据库卷，恢复文件后按原步骤继续。中断的新装用 bash panel_install.sh resume-install，旧版迁入用原迁入包和原批次执行 panel_install.sh migrate，已完成接管的同代更新用 bash panel_install.sh update。若原面板仍在线，也可用原临时口令登录并完成改密后重试。
 RECOVERY
   return 1
 }
@@ -373,7 +403,7 @@ initialize_admin() (
   local filter="pwd='!bootstrap'"
   if [[ "${1:-}" == legacy ]]; then filter="(pwd='!bootstrap' OR pwd=MD5('admin_user'))"; fi
   local pending
-  pending=$(docker exec gost-mysql sh -c "$query -e \"\$1\"" sh "SELECT COUNT(*) FROM user WHERE role_id=0 AND $filter") || return 1
+  pending=$(docker exec "$(service_id mysql)" sh -c "$query -e \"\$1\"" sh "SELECT COUNT(*) FROM user WHERE role_id=0 AND $filter") || return 1
   local file="$SCRIPT_DIR/.initial-admin-password"
   if [[ "$pending" != 1 ]]; then
     check_initial_admin_file
@@ -391,24 +421,39 @@ initialize_admin() (
   digest=$(printf %s "$password" | sha256sum) || return 1
   digest=${digest%% *}
   [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
-  printf "UPDATE user SET pwd='init:%s' WHERE role_id=0 AND $filter;\n" "$digest" | docker exec -i gost-mysql sh -c "$query" >/dev/null || return 1
+  printf "UPDATE user SET pwd='init:%s' WHERE role_id=0 AND $filter;\n" "$digest" | docker exec -i "$(service_id mysql)" sh -c "$query" >/dev/null || return 1
   echo "管理员临时口令保存在 $file，首次登录后请改密。"
 )
 
+# Only the fresh-install journal uses these checkpoints. A retry after
+# interruption must see either the previous or the complete next step.
+save_phase() {
+  local next
+  next=$(mktemp "$work/.step-XXXXXX") || return 1
+  printf '%s\n' "$1" > "$next" && mv -fT -- "$next" "$work/step" || {
+    rm -f -- "$next"; return 1; }
+  step="$1"
+}
+
 install_panel() {
+  lock_panel || return 1
   echo "🚀 开始安装面板..."
   check_docker || return 1
   [[ "$(uname -m)" == x86_64 ]] || { echo "首版面板依赖 MySQL 5.7，仅支持 x86_64；节点另支持 arm64。" >&2; return 1; }
-  if [[ -f .env ]] || docker volume inspect mysql_data >/dev/null 2>&1; then
-    echo "检测到已有配置或数据库卷，请保留原 .env 并选择更新，避免覆盖数据库凭据。" >&2
+  if [[ -f .env ]] || docker volume inspect mysql_data >/dev/null 2>&1 || docker volume inspect fluxchain_panel_state >/dev/null 2>&1; then
+    echo "检测到已有配置或数据库卷。新装中断可用 resume-install，从正式 v1.9.9 迁入请使用专用迁入包执行 panel_install.sh migrate，同代更新请用 update。请保留原 .env。" >&2
     return 1
   fi
   validate_panel_network || return 1
-  prepare_local_files || return 1
+  pin_release || return 1
+  prepare_local_files install && verify_fresh_sql || return 1
   get_config_params || return 1
   [[ -n "$DB_NAME" && -n "$DB_USER" && -n "$DB_PASSWORD" && -n "$JWT_SECRET" ]] || return 1
   umask 077
-  local env_stage
+  local env_stage work="$SCRIPT_DIR/.fluxchain/new" step=""
+  [[ ! -L "$SCRIPT_DIR/.fluxchain" && ! -L "$work" && ! -e "$work/step" ]] || {
+    echo "检测到原安装记录，禁止覆盖，请核对原部署目录。" >&2; return 1; }
+  mkdir -p "$work" || return 1
   env_stage=$(mktemp "$SCRIPT_DIR/.env-XXXXXX") || return 1
   cat > "$env_stage" <<EOF || { rm -f -- "$env_stage"; return 1; }
 DB_NAME=$DB_NAME
@@ -418,32 +463,79 @@ JWT_SECRET=$JWT_SECRET
 FRONTEND_PORT=$FRONTEND_PORT
 BACKEND_PORT=$BACKEND_PORT
 EOF
+  # Validate the generated deployment before committing the immutable .env.
+  if ! $DOCKER_CMD --project-directory "$SCRIPT_DIR" --env-file "$env_stage" config -q >/dev/null 2>&1; then
+    rm -f -- "$env_stage"
+    echo "无法解析面板端口映射或 Compose 配置，请核对后重新安装。" >&2
+    return 1
+  fi
   mv -- "$env_stage" .env || { rm -f -- "$env_stage"; return 1; }
 
-  prepare_local_images || return 1
-  echo "🚀 初始化数据库（优先使用已有 gost.sql）..."
+  printf '%s\n' "$release_manifest" > "$work/release-list" || return 1
+  sha256sum .env docker-compose.yml VERSION gost.sql "$INSTALLER_PATH" "$work/release-list" > "$work/SHA256SUMS" || return 1
+  save_phase empty || return 1
+  finish_install || { echo "请保留本目录和原卷，检查错误后用 resume-install 续装。" >&2; return 1; }
+}
+
+# Retry only a fresh deployment created by this installer. Never load a
+# replacement dump, rotate credentials or touch the legacy migration workflow.
+resume_install() (
+  lock_panel || return 1
+  umask 077
+  local work="$SCRIPT_DIR/.fluxchain/new" step="" FRONTEND_PORT
+  [[ ! -L "$SCRIPT_DIR/.fluxchain" && ! -L "$work" && -s "$work/step" ]] || {
+    echo "没有可续装的新装批次" >&2; return 1; }
+  read -r step < "$work/step" || return 1
+  case "$step" in empty|imported|initialized|ready) ;; *) echo "没有可续装的新装批次" >&2; return 1 ;; esac
+  sha256sum --status -c "$work/SHA256SUMS" && [[ "$(cat VERSION)" == "$RELEASE_VERSION" ]] || {
+    echo "新装资源或 .env 与中断时不一致，拒绝续装。" >&2; return 1; }
+  release_manifest=$(cat "$work/release-list") || return 1
+  FRONTEND_PORT=$(sed -n 's/^FRONTEND_PORT=//p' .env)
+  check_docker && validate_panel_network || return 1
+  finish_install
+)
+
+finish_install() {
+  verify_fresh_sql || return 1
+  local receipt
+  receipt=$(sha256sum "$work/SHA256SUMS") || return 1
+  receipt=${receipt%% *}
+  [[ "$receipt" =~ ^[a-f0-9]{64}$ ]] || return 1
+  prepare_local_images && require_panel_image || return 1
   $DOCKER_CMD up -d --no-build --pull never mysql || return 1
   wait_for_database_initialization || return 1
-  verify_forward_schema || return 1
-  initialize_admin || return 1
-  echo "🚀 数据库检查完成，启动面板并应用日志限制..."
+  if [[ "$step" == empty ]]; then
+    init_new_database "$receipt" || return 1
+    save_phase imported || return 1
+  fi
+  if [[ "$step" == imported ]]; then
+    # The filesystem checkpoint now proves completion. Remove only our receipt.
+    docker exec "$(service_id mysql)" sh -ec 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "$1"' sh \
+      "DELETE FROM vite_config WHERE id=-1 AND name='_fc2_import' AND value='$receipt'" || return 1
+    initialize_admin || return 1
+    save_phase initialized || return 1
+  fi
+  check_initial_admin_file || return 1
+  if [[ "$step" == initialized ]]; then
+    panel_cli setup || return 1
+    save_phase ready || return 1
+  fi
+  [[ "$step" == ready ]] || return 1
   $DOCKER_CMD up -d --no-deps --no-build --pull never --force-recreate backend frontend || return 1
-
   wait_backend_healthy || return 1
-  echo "🎉 部署完成"
-  echo "🌐 访问地址: http://服务器IP:$FRONTEND_PORT"
-  echo "📚 部署说明: https://github.com/Toto0912/flux-chain#readme"
-  echo "💡 若使用备份，请使用原账号和密码；新装管理员账号为 admin_user，临时口令仅存于安装目录的 .initial-admin-password。"
-  echo "⚠️  默认密码应在首次登录后修改。"
-
+  save_phase finished || return 1
+  echo "面板已启动，访问地址 http://服务器IP:$FRONTEND_PORT"
+  echo "管理员为 admin_user，临时口令保存在安装目录的 .initial-admin-password，首次登录后请改密。"
 }
 
 wait_backend_healthy() {
+  local id
+  id=$(service_id backend) || return 1
   local attempt health restarts initial="" unstable=0 limit="${PANEL_HEALTH_TIMEOUT:-180}"
   [[ "$limit" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "健康超时应为 1 至 9999 秒" >&2; return 1; }
   for ((attempt=0;attempt<limit;attempt++)); do
-    health=$(docker inspect -f '{{if eq .State.Status "running"}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' springboot-backend) || return 1
-    restarts=$(docker inspect -f '{{.RestartCount}}' springboot-backend) || return 1
+    health=$(docker inspect -f '{{if eq .State.Status "running"}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id") || return 1
+    restarts=$(docker inspect -f '{{.RestartCount}}' "$id") || return 1
     [[ "$initial" != "" ]] || initial=$restarts
     case "$health" in
       healthy) return 0 ;;
@@ -459,6 +551,54 @@ wait_backend_healthy() {
   echo "后端健康检查超时" >&2; return 1
 }
 
+# 更新功能
+# Resolve the actual Compose service, including installations with project-specific names.
+service_id() {
+  local id
+  id=$($DOCKER_CMD ps -q "$1") || return 1
+  [[ "$id" =~ ^[a-f0-9]{12,64}$ ]] || { echo "未找到唯一运行中的 $1 服务" >&2; return 1; }
+  printf '%s\n' "$id"
+}
+
+panel_cli() {
+  $DOCKER_CMD run --rm -T --no-deps --pull never backend "$@"
+}
+
+require_panel_image() {
+  local actual
+  actual=$(docker run --rm --pull never --network none "$BACKEND_IMAGE" version) || return 1
+  [[ "$actual" == "Flux-chain panel $RELEASE_VERSION" ]] || { echo "后端镜像与安装器版本不一致" >&2; return 1; }
+}
+
+verify_fresh_sql() {
+  [[ -f gost.sql && ! -L gost.sql ]] && printf '%s  gost.sql\n' "$FRESH_SQL_SHA256" | sha256sum --status -c - || {
+    echo "新装仅允许使用同版本原始 gost.sql。现有文件已保留，请用空目录新装或按现库迁移流程操作。" >&2
+    return 1
+  }
+}
+
+init_new_database() {
+  local receipt="${1:-}" mysql_id tables confirmed
+  [[ "$receipt" =~ ^[a-f0-9]{64}$ ]] || return 1
+  mysql_id=$(service_id mysql) || return 1
+  tables=$(docker exec "$mysql_id" sh -ec 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -BN -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "SHOW TABLES"') || return 1
+  if [[ -n "$tables" ]]; then
+    # docker exec can lose its reply after MySQL completed the whole import.
+    confirmed=$(docker exec "$mysql_id" sh -ec 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -BN -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "$1"' sh \
+      "SELECT COUNT(*) FROM vite_config WHERE id=-1 AND name='_fc2_import' AND value='$receipt' AND EXISTS (SELECT 1 FROM user WHERE id=1 AND role_id=0 AND pwd='!bootstrap')") || return 1
+    [[ "$confirmed" == 1 ]] || { echo "数据库非空，无法核实本次导入。请检查原卷和导入记录，禁止重复导入。" >&2; return 1; }
+    echo "已核实本次新装的导入记录，跳过重复导入。"
+    return 0
+  fi
+  # A negative ID leaves the regular AUTO_INCREMENT sequence untouched.
+  docker exec -i "$mysql_id" sh -ec '
+    export MYSQL_PWD="$MYSQL_PASSWORD"
+    mysql --default-character-set=utf8mb4 -u"$MYSQL_USER" "$MYSQL_DATABASE" &&
+      exec mysql -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "$1"
+  ' sh "INSERT INTO vite_config (id,name,value,time) VALUES (-1,'_fc2_import','$receipt',0)" < gost.sql || return 1
+}
+
+# Normal updates are for an already committed v2 installation.
 check_compose_images() {
   local target="$1" resolved app
   resolved=$($DOCKER_CMD --project-directory "$SCRIPT_DIR" config --images) || return 1
@@ -544,32 +684,41 @@ check_panel_ports() (
   ' >&2
 )
 
-# 同一套 Compose 配置仅更新两个应用镜像。先确认工作目录、实际运行镜像和原始凭据。
-check_panel_source() {
-  local name key ref actual tagged db_env line project=''
-  [[ -s .env && -s docker-compose.yml && ! -L docker-compose.yml ]] ||
-    { echo "请在原部署目录保留 .env 和 docker-compose.yml 后执行更新。" >&2; return 1; }
-  for name in gost-mysql springboot-backend vite-frontend; do
+match_panel_project() {
+  local name actual project="${COMPOSE_PROJECT_NAME:-}"
+  for name in "$@"; do
     actual=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$name") || return 1
     [[ $actual == "$SCRIPT_DIR" ]] || { echo "当前目录与 $name 的部署目录不同。" >&2; return 1; }
     actual=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$name") || return 1
-    [[ -n $actual && $actual != '<no value>' && ${project:-$actual} == "$actual" ]] || return 1
+    [[ $actual =~ ^[a-z0-9][a-z0-9_-]*$ && ${project:-$actual} == "$actual" ]] || {
+      echo "无法核实 $name 的 Compose 项目名，请检查容器标签及 COMPOSE_PROJECT_NAME。" >&2
+      return 1
+    }
     project=$actual
   done
   export COMPOSE_PROJECT_NAME="$project"
+}
+
+# 同一套 Compose 配置仅更新两个应用镜像。先确认工作目录、实际运行镜像和原始凭据。
+check_panel_source() {
+  local expected=$1 name key ref actual tagged db_env line installed=''
+  [[ -s .env && ! -L .env && -s docker-compose.yml && ! -L docker-compose.yml ]] ||
+    { echo "请在原部署目录保留 .env 和 docker-compose.yml 后执行更新。" >&2; return 1; }
+  match_panel_project gost-mysql springboot-backend vite-frontend || return 1
   for name in springboot-backend vite-frontend; do
     ref=$(docker inspect -f '{{.Config.Image}}' "$name") || return 1
-    if [[ $name == springboot-backend ]]; then
-      installed=${ref##*:}
-      [[ $installed == 1.2.7 || $installed == "$RELEASE_VERSION" ]] || return 1
+    installed=$expected
+    if [[ "$expected" == "$RELEASE_VERSION" && ${PANEL_IMAGE_MODE:-pull} == build ]]; then
+      [[ $ref == "fluxchain-${name##*-}:local" ]] || return 1
+    else
+      [[ $ref == "ghcr.io/toto0912/flux-chain-${name##*-}:$installed" ]] || return 1
     fi
-    [[ $ref == "ghcr.io/toto0912/flux-chain-${name##*-}:$installed" ]] || return 1
     actual=$(docker inspect -f '{{.Image}}' "$name") || return 1
     tagged=$(docker image inspect -f '{{.Id}}' "$ref") || return 1
     [[ -n $actual && $actual == "$tagged" ]] ||
-      { echo "$name 的镜像标签与运行实例不符，无法保证回滚。" >&2; return 1; }
+      { echo "$name 的镜像标签与运行实例不符，请核对实际版本。" >&2; return 1; }
   done
-  check_compose_images "$installed" || return 1
+  if [[ "$expected" == 1.9.9 || ${PANEL_IMAGE_MODE:-pull} != build ]]; then check_compose_images "$installed" || return 1; fi
   db_env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' springboot-backend) || return 1
   for key in DB_NAME DB_USER DB_PASSWORD JWT_SECRET; do
     line=$(grep "^$key=" .env) || return 1
@@ -578,7 +727,7 @@ check_panel_source() {
   done
   for key in FRONTEND_PORT BACKEND_PORT; do
     line=$(grep "^$key=" .env) || return 1
-    [[ $line =~ ^[A-Z_]+=([^[:space:]]+:)?[0-9]{1,5}$ ]] || { echo "请检查 .env 的 $key。" >&2; return 1; }
+    valid_panel_port "${line#*=}" || { echo "请检查 .env 的 $key。" >&2; return 1; }
   done
   if [[ ${PANEL_IPV6:-} == auto ]]; then unset PANEL_IPV6; fi
   case "$(docker network inspect gost-network --format '{{.EnableIPv6}}')" in
@@ -587,8 +736,7 @@ check_panel_source() {
     *) echo "无法确认现有面板网络。" >&2; return 1 ;;
   esac
   validate_panel_network || return 1
-  verify_forward_schema || return 1
-  check_initial_admin_file || return 1
+  check_panel_ports || return 1
 }
 
 check_panel_apps() {
@@ -596,8 +744,14 @@ check_panel_apps() {
   wait_backend_healthy || return 1
   for name in springboot-backend vite-frontend; do
     ref=$(docker inspect -f '{{.Config.Image}}' "$name") || return 1
-    [[ $ref == "ghcr.io/toto0912/flux-chain-${name##*-}:$target" ]] || return 1
+    if [[ ${PANEL_IMAGE_MODE:-pull} == build ]]; then
+      [[ "$ref" == "fluxchain-${name##*-}:local" ]] || return 1
+    else
+      [[ $ref == "ghcr.io/toto0912/flux-chain-${name##*-}:$target" ]] || return 1
+    fi
+    [[ $(docker inspect -f '{{.Image}}' "$name") == "$(docker image inspect -f '{{.Id}}' "$ref")" ]] || return 1
   done
+  [[ $(docker exec "$(service_id backend)" /panel version) == "Flux-chain panel $target" ]] || return 1
   check_panel_ports || return 1
   for ((attempt=0; attempt<10; attempt++)); do
     docker exec vite-frontend wget -q -T 5 -O /dev/null http://127.0.0.1/ && return 0
@@ -607,88 +761,184 @@ check_panel_apps() {
   return 1
 }
 
-start_panel_apps() {
-  $DOCKER_CMD up -d --no-deps --no-build --pull never --force-recreate backend frontend &&
-    check_panel_apps "$1"
-}
-
-rollback_panel() {
-  unset BACKEND_IMAGE FRONTEND_IMAGE
-  cp -p "$backup/docker-compose.yml" "$staged" && mv -f "$staged" docker-compose.yml || return 1
-  (( ! switching )) || start_panel_apps 1.2.7
-}
-
-finish_panel_update() {
-  local rc=$? message
-  trap - EXIT
-  trap '' HUP INT TERM PIPE
-  set +e
-  if (( published )); then
-    # 恢复子进程不使用原终端。日志失败时继续消费输出，以恢复命令的状态为准。
-    rollback_panel </dev/null 2>&1 | { cat >&"$rollback_fd" || cat >/dev/null; } 2>/dev/null
-    if (( PIPESTATUS[0] == 0 )); then
-      message="已恢复原面板配置。数据库保留最新数据。"
-    else
-      message="未能确认原面板恢复，请检查容器状态。"
-    fi
-    printf '%s\n' "$message" >&"$rollback_fd" 2>/dev/null
-    printf '%s 备份目录 %s\n' "$message" "$backup" >&2
-    (( rc != 0 )) || rc=1
-  fi
-  rm -f -- "$staged"
-  exit "$rc"
-}
-
-update_panel() (
-  local installed='' backup staged rollback_fd published=0 switching=0
-  check_docker || return 1
-  exec 9<"$SCRIPT_DIR" || return 1
-  flock -n 9 || { echo "无法锁定面板目录，请检查 flock 和其他升级任务。" >&2; return 1; }
+lock_panel() {
+  exec 9<"$SCRIPT_DIR" && flock -n 9 || { echo "无法锁定面板目录，请检查其他升级任务。" >&2; return 1; }
   unset BACKEND_IMAGE FRONTEND_IMAGE DB_NAME DB_USER DB_PASSWORD JWT_SECRET FRONTEND_PORT BACKEND_PORT
   export COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
-  check_panel_source || { echo "仅支持原部署目录中当前 v1.2.7 正式面板独立升级。未替换任何服务。" >&2; return 1; }
-  if [[ $installed == "$RELEASE_VERSION" ]]; then
-    check_panel_apps "$installed" || return 1
-    echo "本机面板已是 v$installed。"
-    return 0
-  fi
-  check_panel_ports || return 1
-  case "${PANEL_IMAGE_MODE:-pull}" in
-    pull|load) ;;
-    *) echo "升级使用官方镜像。在线使用 pull，离线使用 load。" >&2; return 1 ;;
-  esac
-  # 由原 Compose 的镜像变量预取新版。此时面板仍在运行，MySQL 不参与重建。
-  prepare_local_images update || return 1
+}
+
+
+# Report the actual filesystems, including a separate mount for staging.
+# This is advisory only. The sealed backup is still mandatory.
+show_backup_space() {
+  local root=$1 existing=$1
+  while [[ ! -d "$existing" && "$existing" != / ]]; do
+    existing=${existing%/*}
+    existing=${existing:-/}
+  done
+  echo "本次将在 $root/ 保存完整备份。请检查备份及临时 SQL所在分区的可用空间。"
+  df -hP "$existing" "$2" || echo '无法读取剩余空间，请在本机核实。' >&2
+}
+
+# Only hash regular files in this private directory. An interrupted set
+# never receives a completion marker.
+seal_backup_set() (
+  set -eo pipefail
   umask 077
-  backup=$(mktemp -d "$SCRIPT_DIR/.backup-1.2.7-XXXXXXXX") || return 1
-  cp -p .env docker-compose.yml "$backup/" || return 1
-  if [[ -f .initial-admin-password ]]; then cp -p .initial-admin-password "$backup/" || return 1; fi
-  export_migration_sql "$backup" || { echo "备份未完成，未停止任何服务。" >&2; return 1; }
-  staged="$backup/compose.new.yml"
-  trap finish_panel_update EXIT
+  cd -- "$1"
+  export LC_ALL=C
+  shopt -s dotglob globstar nullglob
+  for item in **/*; do
+    [[ ! -L "$item" ]] || { echo "备份发现符号链接 $item" >&2; exit 1; }
+    [[ -d "$item" ]] && continue
+    [[ -f "$item" ]] || { echo "无法备份 $item" >&2; exit 1; }
+    [[ "$item" == .sums ]] || sha256sum -- "$item" || exit 1
+  done >.sums
+  sha256sum -c .sums >/dev/null || exit 1
+  mv .sums SHA256SUMS || exit 1
+  sync -f . || exit 1
+  du -sh "$1" || echo '无法读取本次备份大小，请在本机核实。' >&2
+  echo '备份不会自动清理。请每月核查，仅按整套整理多余副本，保留恢复及待核账原件。'
+  echo "已核验备份 $1。请将整套文件和以下摘要分开保管。"
+  sha256sum SHA256SUMS
+)
+
+# The in-container writer has already validated the installation and
+# active decision. Capture its immutable activation record on both sides of
+# the SQL dump, along with the actual service definitions and image IDs.
+backup_v2_panel() (
+  umask 077
+  local tag=$1 root=/var/lib/fluxchain-backups/panel name id image ref status dest dbid bid
+  local -a pins=()
+  local state_owner
+  [[ $EUID == 0 && "$tag" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$ ]] || return 1
+  [[ ! -e /var/lib/fluxchain-migration/panel/in-progress ]] || { echo '请先完成原批交接。' >&2; return 1; }
+  dbid=$(service_id mysql) && bid=$(service_id backend) || return 1
+  status=$(docker exec "$bid" /panel cutover status) || return 1
+  grep -Eq '"phase":[[:space:]]*"active"' <<<"$status" || { echo "仅支持已接管的 v2 面板。" >&2; return 1; }
+  mkdir -p "$root" || return 1
+  dest=$(mktemp -d "$root/$tag.XXXXXXXX") || return 1
+  printf 'role=panel\nset=%s\ncreated=%s\n' "$tag" "$(date +%s)" >"$dest/maintenance" || return 1
+  for name in .env docker-compose.yml panel_install.sh VERSION .initial-admin-password; do
+    if [[ "$name" == .initial-admin-password && ! -e "$name" ]]; then
+      printf 'absent %s\n' "$name" >>"$dest/maintenance" || return 1
+      continue
+    fi
+    [[ -f "$name" && ! -L "$name" ]] && cp -p -- "$name" "$dest/" || return 1
+  done
+  # docker cp -a may still map files to the CLI user's UID on export.
+  # Reapply the actual image's numeric service identity before sealing.
+  state_owner=$(docker inspect -f '{{.Config.User}}' "$bid") || return 1
+  [[ "$state_owner" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || { echo '无法确认面板状态目录属主。' >&2; return 1; }
+  docker cp -a "$bid:/var/lib/fluxchain" "$dest/panel_state" || return 1
+  [[ -d "$dest/panel_state" && ! -L "$dest/panel_state" && -s "$dest/panel_state/activation.json" ]] || return 1
+  [[ ! -L "$dest/panel_state/backup.id" ]] || return 1
+  printf '%s' "$tag" >"$dest/panel_state/backup.id" || return 1
+  chown -hR "$state_owner" "$dest/panel_state" || return 1
+  printf 'state_owner=%s\n' "$state_owner" >>"$dest/maintenance" || return 1
+  docker cp "$dbid:/var/lib/mysql/auto.cnf" "$dest/mysql-auto.cnf" || return 1
+  for name in backend frontend mysql; do
+    id=$(service_id "$name") || return 1
+    image=$(docker inspect -f '{{.Image}}' "$id") || return 1
+    ref=$(docker inspect -f '{{.Config.Image}}' "$id") || return 1
+    [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+    pins+=("$image")
+    printf '%s %s %s %s\n' "$name" "$id" "$ref" "$image" >>"$dest/images" || return 1
+    docker inspect -f '{{.Name}} {{.HostConfig.RestartPolicy.Name}} {{json .HostConfig.PortBindings}} {{index .Config.Labels "com.docker.compose.project"}}' "$id" >>"$dest/maintenance" || return 1
+  done
+  docker image save -o "$dest/images.tar" "${pins[@]}" || return 1
+  export_migration_sql "$dest/snapshot.sql" || return 1
+  docker cp "$bid:/var/lib/fluxchain/activation.json" "$dest/after.json" || return 1
+  cmp -s "$dest/after.json" "$dest/panel_state/activation.json" &&
+    cmp -s "$dest/.env" .env && cmp -s "$dest/docker-compose.yml" docker-compose.yml &&
+    [[ $(service_id backend) == "$bid" && $(service_id mysql) == "$dbid" ]] || {
+      echo '备份期间部署发生变化，请核实原实例。' >&2; return 1; }
+  seal_backup_set "$dest" || return 1
+)
+export_panel_set() (
+  [[ $# == 1 ]] || { echo '请提供同一套备份编号。' >&2; return 1; }
+  lock_panel && check_docker && check_panel_source "$RELEASE_VERSION" && backup_v2_panel "$1"
+)
+
+# Only explicitly supported source builds can cross a version boundary.
+# The running binaries, Compose tags and target are verified separately.
+allowed_update_source() {
+    [[ "$1" =~ ^2\.[0-9]+\.[0-9]+$ ]] || return 1
+    [[ "$1" == "$RELEASE_VERSION" ]] && return 0
+    [[ "$1" == 2.0.0 && "$RELEASE_VERSION" =~ ^2\.0\.[1-9][0-9]*$ &&
+        "${PANEL_IMAGE_MODE:-pull}" != build ]] && is_older_version "$1" "$RELEASE_VERSION"
+}
+
+# Compose defaults remain those of the original installation. Persist the
+# verified target tags for a later compose up or another update.
+pin_installed_images() (
+    local tmp
+    umask 077
+    tmp=$(mktemp "$SCRIPT_DIR/.env-pin-XXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    awk '!/^(BACKEND_IMAGE|FRONTEND_IMAGE)=/' .env > "$tmp" &&
+       printf 'BACKEND_IMAGE=%s\nFRONTEND_IMAGE=%s\n' "$BACKEND_IMAGE" "$FRONTEND_IMAGE" >> "$tmp" &&
+       chown --reference=.env "$tmp" && chmod --reference=.env "$tmp" &&
+       mv -fT -- "$tmp" .env
+)
+update_panel() (
+    [[ $EUID == 0 ]] || { echo "请以 root 执行更新，完整备份需要保存原属主。" >&2; return 1; }
+  umask 077
+  lock_panel || return 1
+  [[ ! -e /var/lib/fluxchain-migration/panel/in-progress ]] || { echo '请用原迁入包续办，交接尚未完成。' >&2; return 1; }
+  check_docker || return 1
+  [[ -s .env && -s docker-compose.yml ]] || { echo "缺少原部署的 .env 或 Compose 清单" >&2; return 1; }
+  local id status version
+  match_panel_project gost-mysql springboot-backend vite-frontend || return 1
+  id=$(service_id backend) || return 1
+  version=$(docker exec "$id" /panel version 2>/dev/null) || version=""
+  [[ "$version" == "Flux-chain panel 2."* ]] || {
+    echo "旧版请先升级至正式 v1.9.9，使用专用 v2.0.0 迁入包执行 panel_install.sh migrate。原部署未停止。" >&2; return 1; }
+  status=$(docker exec "$id" /panel cutover status) || return 1
+  grep -q '"phase": "active"' <<<"$status" || { echo "接管尚未完成，请继续原批次。" >&2; return 1; }
+  local installed="${version#Flux-chain panel }"
+    allowed_update_source "$installed" && check_panel_source "$installed" || { echo "无法核对现有面板版本、配置或端口，未停止服务。" >&2; return 1; }
+  check_initial_admin_file || return 1
+  show_backup_space "/var/lib/fluxchain-backups/panel" "$SCRIPT_DIR"
+  pin_release || return 1
+  prepare_local_files update || return 1
+  prepare_local_images && require_panel_image || return 1
+  if [[ "$installed" != "$RELEASE_VERSION" ]]; then check_compose_images "$RELEASE_VERSION" || return 1; fi
+    panel_cli check-logs || echo "无法确认日志卷，请核对日志目录权限和面板状态备份大小。" >&2
+    backup_v2_panel "update-$(date +%s)" || { echo "成套备份未完成，未停止服务。" >&2; return 1; }
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  # 只改当前文件中的默认镜像，保留原有端口、网络、卷及本地定制。
-  sed -E "s@(ghcr.io/toto0912/flux-chain-(back|front)end:)1\.2\.7([}]|$)@\\1$RELEASE_VERSION\\3@g" \
-    "$backup/docker-compose.yml" > "$staged" || return 1
-  unset BACKEND_IMAGE FRONTEND_IMAGE
-  chmod --reference=docker-compose.yml "$staged" || return 1
-  COMPOSE_FILE="$staged" check_compose_images "$RELEASE_VERSION" || return 1
-  COMPOSE_FILE="$staged" check_panel_ports || return 1
-  cmp -s "$backup/.env" .env && cmp -s "$backup/docker-compose.yml" docker-compose.yml || return 1
-  if ! { exec {rollback_fd}>>"$backup/rollback.log"; } 2>/dev/null; then
-    exec {rollback_fd}>/dev/null || return 1
-  fi
-  published=1
-  mv -f "$staged" docker-compose.yml || return 1
-  switching=1
-  start_panel_apps "$RELEASE_VERSION" || return 1
-  published=0
-  echo "面板已更新到 v$RELEASE_VERSION，备份目录 $backup。请在各节点分别执行节点更新命令。"
-  case "${PANEL_CLEANUP_OLD_IMAGES:-0}" in
-    1|true|yes) cleanup_old_images || echo "旧镜像清理失败，面板已更新完成。" >&2 ;;
+  $DOCKER_CMD stop -t 45 backend || return 1
+  $DOCKER_CMD up -d --no-deps --no-build --pull never --force-recreate backend frontend || return 1
+  check_panel_apps "$RELEASE_VERSION" || { echo "新版本未通过健康检查。请按更新前的整套备份恢复，切勿混用版本。" >&2; return 1; }
+    if [[ "$installed" != "$RELEASE_VERSION" ]]; then
+        pin_installed_images || { echo "面板已更新，请核实 .env 的镜像版本后再操作 Compose。" >&2; return 1; }
+        [[ ! -L VERSION ]] && printf '%s\n' "$RELEASE_VERSION" > VERSION || return 1
+    fi
+  echo "同代更新完成，已核对镜像与端口，原配置与接管状态已保留。"
+  if [[ "${PANEL_CLEANUP_OLD_IMAGES:-0}" == 1 ]]; then cleanup_old_images; fi
+)
+
+# The dedicated release archive is verified before extraction. The
+# archive also carries a second manifest to detect mixed or edited files.
+migration() (
+  [[ $EUID == 0 && $RELEASE_VERSION == 2.0.0 ]] || { echo '请以 root 使用固定 v2.0.0 迁入包。' >&2; return 1; }
+  local arch sums="$SCRIPT_DIR/handoff.SHA256SUMS" digest
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo '迁入工具支持 Linux amd64 面板及 amd64、arm64 节点。' >&2; return 1 ;;
   esac
+  [[ -s "$sums" ]] && (cd "$SCRIPT_DIR" && sha256sum -c --quiet handoff.SHA256SUMS) || {
+    echo '请在单独目录解压并核实完整的 fluxchain-migrate-v2.0.0.tar.gz 或同版离线包。' >&2; return 1; }
+  digest=$(awk '$2 == "handoff-2.0.0.json" {print $1}' "$sums")
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+  cd "$INVOCATION_DIR" || return 1
+  if [[ -f "$SCRIPT_DIR/images/panel-images.tar.gz" ]]; then
+    set -- --offline "$SCRIPT_DIR/images/panel-images.tar.gz" "$@"
+  fi
+  exec "$SCRIPT_DIR/flux-migrate-linux-$arch" panel "$@" --bundle "$SCRIPT_DIR" --digest "$digest"
 )
 
 backup_failure_reason() {
@@ -700,7 +950,7 @@ backup_failure_reason() {
   elif [[ ! -s "$diag" ]]; then
     echo "备份未产生诊断信息，请检查可用空间、磁盘配额和数据库容器。" >&2
   else
-    state=$(docker inspect -f '{{.State.Status}}' gost-mysql 2>/dev/null) || state=unknown
+    state=$(docker inspect -f '{{.State.Status}}' "$(service_id mysql)" 2>/dev/null) || state=unknown
     case "$state" in exited|dead|paused) echo "数据库容器未运行。" >&2;;
       *) echo "Docker 执行备份命令失败，请检查容器状态。" >&2;;
     esac
@@ -710,20 +960,25 @@ backup_failure_reason() {
 # 导出数据库备份
 export_migration_sql() (
   umask 077
-  local tmp diag final directory="${1:-$SCRIPT_DIR}"
-  tmp=$(mktemp "$directory/.database_backup_$(date +%Y%m%d_%H%M%S)_XXXXXXXX") || return 1
+  local tmp diag final
+  tmp=$(mktemp "$SCRIPT_DIR/.database_backup_$(date +%Y%m%d_%H%M%S)_XXXXXXXX") || return 1
   diag=$(mktemp) || { rm -f -- "$tmp"; echo "无法建立备份诊断文件，请检查临时目录和空间。" >&2; return 1; }
   trap 'rm -f -- "$tmp" "$diag"' EXIT
   trap 'exit 1' INT TERM HUP
-  if ! docker exec gost-mysql sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysqldump --default-character-set=utf8mb4 --no-tablespaces --single-transaction --routines --triggers -u"$MYSQL_USER" "$MYSQL_DATABASE"' > "$tmp" 2>"$diag"; then
+  if ! docker exec "$(service_id mysql)" sh -c 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysqldump --default-character-set=utf8mb4 --no-tablespaces --single-transaction --routines --triggers -u"$MYSQL_USER" "$MYSQL_DATABASE"' > "$tmp" 2>"$diag"; then
     if ! grep -Eq '^mysqldump: (Got error: (1044|1045|1142|1227|1370):|Error (1044|1045|1142|1227|1370):|.*[(](1044|1045|1142|1227|1370)[)]([[:space:]]|$))' "$diag"; then
       backup_failure_reason "$diag"; return 1
     fi
-    docker exec gost-mysql sh -c 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysqldump --default-character-set=utf8mb4 --no-tablespaces --single-transaction --routines --triggers -uroot "$MYSQL_DATABASE"' > "$tmp" 2>"$diag" || { echo "数据库管理员备份失败。" >&2; backup_failure_reason "$diag"; return 1; }
+    docker exec "$(service_id mysql)" sh -c 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysqldump --default-character-set=utf8mb4 --no-tablespaces --single-transaction --routines --triggers -uroot "$MYSQL_DATABASE"' > "$tmp" 2>"$diag" || { echo "数据库管理员备份失败。" >&2; backup_failure_reason "$diag"; return 1; }
   fi
   [[ -s "$tmp" ]] && grep -q '^-- Dump completed' "$tmp" || { echo "导出文件不完整" >&2; return 1; }
-  final="$directory/${tmp##*/.}.sql"
-  ln -- "$tmp" "$final" || return 1
+  final="$SCRIPT_DIR/${tmp##*/.}.sql"
+  if [[ -n "${1:-}" ]]; then
+    final="$1"
+    mv -fT -- "$tmp" "$final" || return 1
+  else
+    ln -- "$tmp" "$final" || return 1
+  fi
   echo "数据库备份已保存于 $final"
 )
 
@@ -837,23 +1092,42 @@ cleanup_old_images() {
 }
 
 # 卸载功能
-uninstall_panel() {
+uninstall_panel() (
+  local confirm name all
+  local -a present=()
   echo "🗑️ 开始卸载面板..."
-  check_docker || return 1
-
-  read -p "确认卸载面板吗？此操作将停止并删除所有容器和数据 (y/N): " confirm
+  read -r -p "确认卸载面板吗？此操作将停止并删除所有容器和数据 (y/N): " confirm || return 1
   if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
     echo "❌ 取消卸载"
     return 0
   fi
 
+  lock_panel || return 1
+  [[ ! -e /var/lib/fluxchain-migration/panel/in-progress ]] || { echo '交接尚未完成，请用原迁入包续办，未卸载。' >&2; return 1; }
+  check_docker || return 1
+  [[ ! -L .env && ! -L docker-compose.yml ]] || { echo '请在原安装目录核对配置文件。' >&2; return 1; }
+  all=$(docker ps -a --format '{{.Names}}') || return 1
+  for name in gost-mysql springboot-backend vite-frontend; do
+    if grep -Fxq "$name" <<<"$all"; then present+=("$name"); fi
+  done
+  if (( ${#present[@]} )); then
+    match_panel_project "${present[@]}" || return 1
+  elif [[ ! -s .env || ! -s docker-compose.yml ]]; then
+    echo '未找到原部署容器且配置不完整，请先核对并恢复原 .env 和 docker-compose.yml。' >&2
+    return 1
+  else
+    unset COMPOSE_PROJECT_NAME
+  fi
   [[ -f docker-compose.yml ]] || prepare_local_files uninstall || return 1
   echo "🛑 停止并删除容器、镜像、卷..."
   $DOCKER_CMD down --rmi all --volumes --remove-orphans || return 1
   echo "🧹 删除配置文件..."
-  rm -f docker-compose.yml .env
+  rm -f -- docker-compose.yml .env .initial-admin-password || return 1
+  if [[ ! -L .fluxchain && ! -L .fluxchain/new ]]; then
+    rm -f -- .fluxchain/new/step .fluxchain/new/SHA256SUMS || return 1
+  fi
   echo "✅ 卸载完成"
-}
+)
 
 # 主逻辑
 main() {
@@ -877,7 +1151,7 @@ main() {
         exit 0
         ;;
       4)
-        check_docker && export_migration_sql
+        check_docker && match_panel_project gost-mysql && export_migration_sql
         exit $?
         ;;
       5)
@@ -900,13 +1174,16 @@ main() {
 # 支持交互菜单和显式操作；source 时不自动执行。
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   case "${1:-}" in
-    init-admin) check_docker && initialize_admin legacy ;;
+    init-admin) check_docker && match_panel_project gost-mysql && initialize_admin legacy ;;
     install) install_panel ;;
+    resume-install) resume_install ;;
+    migrate) shift; migration "$@" ;;
     update) update_panel ;;
-    backup) check_docker && export_migration_sql ;;
+    backup) check_docker && match_panel_project gost-mysql && export_migration_sql ;;
+    backup-set) shift; export_panel_set "$@" ;;
     cleanup|clean-images) check_docker; cleanup_old_images ;;
     uninstall) uninstall_panel ;;
     "") main ;;
-    *) echo "用法: bash panel_install.sh [install|update|init-admin|backup|cleanup|uninstall]" >&2; exit 1 ;;
+    *) echo "用法: bash panel_install.sh [install|resume-install|update|migrate|init-admin|backup|backup-set|cleanup|uninstall]" >&2; exit 1 ;;
   esac
 fi

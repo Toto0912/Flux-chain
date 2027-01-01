@@ -1,0 +1,7 @@
+{
+  "id": "C04",
+  "baseline": "9bb2cbc243b755a81cd83373992c185bcfa4854a",
+  "scenario": "synthetic panel -> B, previous confirmed revision 5 on A",
+  "fromNode": 11,
+  "toNode": 22
+}

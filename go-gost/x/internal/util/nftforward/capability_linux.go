@@ -447,7 +447,9 @@ func collectLocalUnicastAddrs() []string {
 	}
 	var out []string
 	for _, ifc := range ifaces {
-		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+		// Routed /32 and /128 addresses may be assigned to lo. Filter
+		// each address, not the interface that holds it.
+		if ifc.Flags&net.FlagUp == 0 {
 			continue
 		}
 		addrs, err := ifc.Addrs()
@@ -456,7 +458,7 @@ func collectLocalUnicastAddrs() []string {
 		}
 		for _, a := range addrs {
 			ipNet, ok := a.(*net.IPNet)
-			if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsMulticast() || ipNet.IP.IsLinkLocalUnicast() {
+			if !ok || !ipNet.IP.IsGlobalUnicast() {
 				continue
 			}
 			out = append(out, ipNet.IP.String())
@@ -464,3 +466,5 @@ func collectLocalUnicastAddrs() []string {
 	}
 	return out
 }
+
+func (*LinuxNetlinkBackend) bindingAddresses() []string { return collectLocalUnicastAddrs() }

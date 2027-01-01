@@ -325,3 +325,20 @@ func TestProtocolBatchBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestProtocolGuardFollowsLiveIngress(t *testing.T) {
+	wild := IngressAnyKey{Family: 4, Proto: 6, Port: 8080}
+	fixed := IngressKey{Family: 6, IP: "2001:db8::1", Proto: 6, Port: 8080}
+	s := InspectSnapshot{ManagedAny: map[IngressAnyKey]bool{wild: true}, ManagedIP: map[IngressKey]bool{fixed: true}}
+	if snapshotHasTCP(s, 4) || snapshotHasTCP(s, 6) {
+		t.Fatal("paused items must not require a guard")
+	}
+	s.IngressAny = map[IngressAnyKey]uint16{wild: 1}
+	if !snapshotHasTCP(s, 4) || snapshotHasTCP(s, 6) {
+		t.Fatal("wildcard family not isolated")
+	}
+	s.IngressIP = map[IngressKey]uint16{fixed: 2}
+	if !snapshotHasTCP(s, 6) {
+		t.Fatal("live address-bound TCP must require a guard")
+	}
+}

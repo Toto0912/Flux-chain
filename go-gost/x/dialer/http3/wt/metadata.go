@@ -8,10 +8,7 @@ import (
 	mdutil "github.com/go-gost/x/metadata/util"
 )
 
-const (
-	defaultPath            = "/wt"
-	defaultKeepalivePeriod = 15 * time.Second
-)
+const defaultPath = "/wt"
 
 type metadata struct {
 	host   string

@@ -21,18 +21,6 @@ type protocolBackend interface {
 	ConfigureProtocol(context.Context, string, int, []int) error
 }
 
-type ProtocolState struct {
-	Notice           string `json:"notice,omitempty"`
-	Mask             int    `json:"mask"`
-	VerifiedFamilies []int  `json:"verifiedFamilies"`
-	Status           string `json:"status"`
-	Revision         int64  `json:"revision"`
-}
-
-func (f FeatureSupport) protocolReady(family int) bool {
-	return !f.FlowtableRisk && !f.MarkConflict && (family == 4 && f.ProtocolBlockIPv4 || family == 6 && f.ProtocolBlockIPv6)
-}
-
 // Caller holds c.mu. Include paused, draining and unconfirmed generations.
 func (c *Coordinator) protocolFamilies() []int {
 	var v4, v6 bool
@@ -114,7 +102,7 @@ func (c *Coordinator) UpdateProtocol(ctx context.Context, session string, mask i
 	families := c.protocolFamilies()
 	if mask != 0 {
 		for _, f := range families {
-			if c.cap.State == CapUnavailable || !c.cap.ActiveVerified || !c.cap.Features.protocolReady(f) {
+			if c.cap.State == CapUnavailable || !c.cap.ActiveVerified || !c.cap.Features.ProtocolReady(f) {
 				return c.protocolState(), fmt.Errorf("IPv%d protocol blocking requires controlled verification", f)
 			}
 		}
@@ -210,7 +198,7 @@ func (c *Coordinator) ensureProtocols(ctx context.Context) map[int]bool {
 		}
 	}
 	for _, f := range families {
-		if c.protocolMask != 0 && c.cap.ActiveVerified && !c.cap.Features.protocolReady(f) {
+		if c.protocolMask != 0 && c.cap.ActiveVerified && !c.cap.Features.ProtocolReady(f) {
 			c.failProtocol(f)
 			continue
 		}

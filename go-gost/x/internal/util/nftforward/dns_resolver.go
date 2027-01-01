@@ -1,13 +1,16 @@
 package nftforward
 
+import "github.com/Toto0912/Flux-chain/shared/protocol/outbound"
+
 import (
+	nftwire "github.com/Toto0912/Flux-chain/shared/protocol/nft"
+
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -29,31 +32,7 @@ var domainResolver = &net.Resolver{PreferGo: true}
 
 // Hostnames never inherit a host search suffix. Keep v1.2.6 IP spellings,
 // including IPv4-mapped literals, out of the dynamic part of the digest.
-func domainName(raw string) string {
-	name := strings.ToLower(strings.TrimSuffix(raw, "."))
-	if name == "" || len(name) > 253 || name == "localhost" || strings.HasSuffix(name, ".localhost") {
-		return ""
-	}
-	alpha := false
-	for _, label := range strings.Split(name, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return ""
-		}
-		for _, r := range label {
-			switch {
-			case 'a' <= r && r <= 'z':
-				alpha = true
-			case '0' <= r && r <= '9', r == '-':
-			default:
-				return ""
-			}
-		}
-	}
-	if !alpha {
-		return ""
-	}
-	return name
-}
+func domainName(raw string) string { return nftwire.DomainName(raw) }
 
 func echoAddress(it PlanItem, i int) (string, int) {
 	h := it.TargetHealth
@@ -150,6 +129,7 @@ func resolveNames(ctx context.Context, resolver dnsLookup, groups []domainGroup)
 }
 
 type endpointFilter struct {
+	policy     *outbound.Policy
 	family     int
 	local      map[netip.Addr]bool
 	listenPort int
@@ -174,7 +154,7 @@ func localIPs() (map[netip.Addr]bool, error) {
 }
 
 func newFilter(pair [2]PersistedItem, guard LoopGuard, local map[netip.Addr]bool) endpointFilter {
-	f := endpointFilter{pair[0].Item.Family, local, pair[0].Item.Listen.Port, make(map[netip.AddrPort]bool)}
+	f := endpointFilter{policy: pair[0].Item.TargetPolicy, family: pair[0].Item.Family, local: local, listenPort: pair[0].Item.Listen.Port, blocked: make(map[netip.AddrPort]bool)}
 	for _, pi := range pair {
 		if ip, e := netip.ParseAddr(NormalizeAddr(pi.Item.Listen.IP)); e == nil {
 			f.blocked[netip.AddrPortFrom(ip.Unmap(), uint16(pi.Item.Listen.Port))] = true
@@ -193,6 +173,9 @@ func (f endpointFilter) allows(ip netip.Addr, port int) bool {
 		return false
 	}
 	ip = ip.Unmap()
+	if f.policy != nil && (!f.policy.Allows(ip) || f.local[ip]) {
+		return false
+	}
 	return ip.Is4() == (f.family == 4) && !isForbiddenEndpointAddr(ip) &&
 		!(ip.Is4() && (ip.As4()[0] == 0 || ip.As4()[0] == 255)) &&
 		!(port == f.listenPort && f.local[ip]) && !f.blocked[netip.AddrPortFrom(ip, uint16(port))]

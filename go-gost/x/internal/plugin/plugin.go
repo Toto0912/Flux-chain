@@ -38,12 +38,6 @@ func TLSConfigOption(cfg *tls.Config) Option {
 	}
 }
 
-func HeaderOption(header http.Header) Option {
-	return func(opts *Options) {
-		opts.Header = header
-	}
-}
-
 func TimeoutOption(timeout time.Duration) Option {
 	return func(opts *Options) {
 		opts.Timeout = timeout

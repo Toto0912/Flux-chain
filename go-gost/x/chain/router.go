@@ -7,6 +7,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/Toto0912/Flux-chain/shared/protocol/outbound"
 	"github.com/go-gost/core/chain"
 	"github.com/go-gost/core/logger"
 	"github.com/go-gost/core/recorder"
@@ -15,7 +16,8 @@ import (
 )
 
 type Router struct {
-	options chain.RouterOptions
+	TargetPolicy *outbound.Policy
+	options      chain.RouterOptions
 }
 
 func NewRouter(opts ...chain.RouterOption) *Router {
@@ -103,6 +105,14 @@ func (r *Router) dial(ctx context.Context, network, address string, log logger.L
 
 		var ipAddr string
 		ipAddr, err = xnet.Resolve(ctx, "ip", address, r.options.Resolver, r.options.HostMapper, log)
+		// For a direct TCP connection let net.Dialer try all answers within
+		// the same deadline. Its Control callback checks each actual IP.
+		directTCP := r.TargetPolicy != nil && r.options.Chain == nil && (network == "tcp" || network == "tcp4" || network == "tcp6")
+		if err == nil && directTCP {
+			err = r.TargetPolicy.CheckTarget(ipAddr)
+		} else if err == nil && r.TargetPolicy != nil {
+			ipAddr, err = r.TargetPolicy.Pin(ctx, ipAddr)
+		}
 		if err != nil {
 			log.Error(err)
 			break
@@ -113,8 +123,16 @@ func (r *Router) dial(ctx context.Context, network, address string, log logger.L
 		}
 
 		var route chain.Route
-		if r.options.Chain != nil {
+		if directTCP {
+			route = &defaultRoute{checkAddress: r.TargetPolicy.CheckDialAddress}
+		} else if r.options.Chain != nil {
 			route = r.options.Chain.Route(ctx, network, ipAddr, chain.WithHostRouteOption(address))
+			// An unavailable chain must never turn a relay dial into a direct dial.
+			// Explicit GOST bypasses return a non-nil route with a shorter path.
+			if route == nil {
+				err = ErrEmptyRoute
+				continue
+			}
 		}
 
 		if buf == nil {

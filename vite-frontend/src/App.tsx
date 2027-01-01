@@ -10,6 +10,7 @@ const DashboardPage = lazy(() => import("@/pages/dashboard"));
 const ForwardPage = lazy(() => import("@/pages/forward"));
 const ForwardChainPage = lazy(() => import("@/pages/forward-chain"));
 const TunnelPage = lazy(() => import("@/pages/tunnel"));
+const OperationsPage = lazy(() => import("@/pages/operations"));
 const NodePage = lazy(() => import("@/pages/node"));
 const UserPage = lazy(() => import("@/pages/user"));
 const ProfilePage = lazy(() => import("@/pages/profile"));
@@ -91,6 +92,11 @@ const ProtectedRoute = ({ children, useSimpleLayout = false, skipLayout = false,
   if (skipLayout) return <>{children}</>;
   return <RouteLayout useSimpleLayout={useSimpleLayout}>{children}</RouteLayout>;
 };
+
+// Keep the page and its dialogs mounted while only the navigation changes.
+function SimpleRouteLayout({ children }: { children: React.ReactNode }) {
+  return <RouteLayout useSimpleLayout>{children}</RouteLayout>;
+}
 
 function RouteLayout({ children, useSimpleLayout = false }: { children: React.ReactNode; useSimpleLayout?: boolean }) {
   const isH5 = useH5Mode();
@@ -195,10 +201,14 @@ function App() {
         } 
       />
       <Route 
+        path="/node/operations"
+        element={<ProtectedRoute adminOnly><OperationsPage /></ProtectedRoute>}
+      />
+      <Route
         path="/node" 
         element={
-          <ProtectedRoute adminOnly>
-            <NodePage />
+          <ProtectedRoute adminOnly skipLayout>
+            <NodePage Layout={RouteLayout} />
           </ProtectedRoute>
         } 
       />
@@ -229,8 +239,8 @@ function App() {
       <Route 
         path="/limit" 
         element={
-          <ProtectedRoute adminOnly useSimpleLayout={true}>
-            <LimitPage />
+          <ProtectedRoute adminOnly skipLayout>
+            <LimitPage Layout={SimpleRouteLayout} />
           </ProtectedRoute>
         } 
       />

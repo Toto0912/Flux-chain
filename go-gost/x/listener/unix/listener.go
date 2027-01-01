@@ -22,7 +22,6 @@ func init() {
 type unixListener struct {
 	ln      net.Listener
 	logger  logger.Logger
-	md      metadata
 	options listener.Options
 }
 
@@ -37,14 +36,10 @@ func NewListener(opts ...listener.Option) listener.Listener {
 	}
 }
 
-func (l *unixListener) Init(md md.Metadata) (err error) {
-	if err = l.parseMetadata(md); err != nil {
-		return
-	}
-
+func (l *unixListener) Init(md.Metadata) error {
 	ln, err := net.Listen("unix", l.options.Addr)
 	if err != nil {
-		return
+		return err
 	}
 
 	ln = metrics.WrapListener(l.options.Service, ln)
@@ -54,7 +49,7 @@ func (l *unixListener) Init(md md.Metadata) (err error) {
 	ln = climiter.WrapListener(l.options.ConnLimiter, ln)
 	l.ln = ln
 
-	return
+	return nil
 }
 
 func (l *unixListener) Accept() (conn net.Conn, err error) {

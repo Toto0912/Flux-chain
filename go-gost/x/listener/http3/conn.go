@@ -3,7 +3,6 @@ package http3
 import (
 	"errors"
 	"net"
-	"net/http"
 	"time"
 
 	mdata "github.com/go-gost/core/metadata"
@@ -12,8 +11,6 @@ import (
 // a dummy HTTP3 server conn used by HTTP3 handler
 type conn struct {
 	md     mdata.Metadata
-	r      *http.Request
-	w      http.ResponseWriter
 	laddr  net.Addr
 	raddr  net.Addr
 	closed chan struct{}

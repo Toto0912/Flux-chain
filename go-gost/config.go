@@ -9,12 +9,11 @@ import (
 
 // Config 配置结构体
 type Config struct {
-	Addr              string `json:"addr"`
-	Secret            string `json:"secret"`
-	Http              int    `json:"http"`
-	Tls               int    `json:"tls"`
-	Socks             int    `json:"socks"`
-	LegacyQuerySecret bool   `json:"legacy_query_secret,omitempty"`
+	Addr   string `json:"addr"`
+	Secret string `json:"secret"`
+	Http   int    `json:"http"`
+	Tls    int    `json:"tls"`
+	Socks  int    `json:"socks"`
 }
 
 // LoadConfig 加载配置文件

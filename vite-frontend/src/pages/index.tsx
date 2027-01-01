@@ -1,3 +1,4 @@
+import { passwordLimitError } from '@/utils/account-password';
 import { ProductAttribution } from '@/components/product-attribution';
 import { Button } from "@heroui/button";
 import { Input } from "@heroui/input";
@@ -74,16 +75,13 @@ export default function IndexPage() {
   const validateForm = (): boolean => {
     const newErrors: Partial<LoginForm> = {};
 
-    if (!form.username.trim()) {
+    if (!form.username) {
       newErrors.username = '请输入用户名';
     }
 
-    if (!form.password.trim()) {
-      newErrors.password = '请输入密码';
-    } else if (form.password.length < 6) {
-      newErrors.password = '密码长度至少6位';
-    }
-
+    // Existing accounts may have short passwords or whitespace in their names.
+    const issue = form.password ? passwordLimitError(form.password) : '请输入密码';
+    if (issue) newErrors.password = issue;
 
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
@@ -158,13 +156,18 @@ export default function IndexPage() {
     }
   };
 
+  const loginError = (result: { code: number; msg?: string }, fallback: string) =>
+    result.code === 503 && result.msg === "面板维护中"
+      ? "面板维护中，维护结束后请重新登录。"
+      : result.msg || fallback;
+
   // 执行登录请求
   const performLogin = async (captchaId = form.captchaId) => {
 
 
     try {
       const loginData: LoginData = {
-        username: form.username.trim(),
+        username: form.username,
         password: form.password,
         captchaId,
       };
@@ -172,7 +175,7 @@ export default function IndexPage() {
       const response = await login(loginData);
       
       if (response.code !== 0) {
-        toast.error(response.msg || "登录失败");
+        toast.error(loginError(response, "登录失败"));
         return;
       }
 
@@ -215,7 +218,7 @@ export default function IndexPage() {
       const checkResponse = await checkCaptcha();
       
       if (checkResponse.code !== 0) {
-        toast.error("检查验证码状态失败，请重试" + checkResponse.msg);
+        toast.error(loginError(checkResponse, "检查验证码状态失败，请稍后重试"));
         setLoading(false);
         return;
       }

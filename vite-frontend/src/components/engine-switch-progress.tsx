@@ -1,11 +1,11 @@
-type NodeRef = { nodeId: number; nodeName?: string };
+type NodeRef = { nodeId?: number; nodeName?: string };
 
 type NodeResult = NodeRef & {
   retired: boolean;
   reconciled?: boolean;
   problem?: string;
   ackAt?: number;
-  resources: { resourceId: string; activeFlows: number; reason: string }[];
+  resources?: { resourceId?: string; activeFlows: number; reason: string }[];
 };
 
 export type SwitchTask = {
@@ -15,6 +15,8 @@ export type SwitchTask = {
   pending: boolean;
   nodes: NodeResult[];
   waiting?: NodeRef & { problem: string };
+  historical?: boolean;
+  startedAt?: number;
   updatedAt: number;
 };
 
@@ -35,7 +37,7 @@ const phases: Record<string, string> = {
 // A dropped HTTP response is ambiguous. Only a new task for this record
 // and the requested engine is evidence that a switch was accepted.
 export function checkedSwitch(before: SwitchTask | undefined, after: SwitchTask | undefined, target: string) {
-  if (!after || after.taskId === before?.taskId || after.target !== target) return;
+  if (!after || after.historical || after.taskId === before?.taskId || after.target !== target) return;
   return '未收到保存回执，已核实最新切换进度。' + (phases[after.phase] || '等待确认');
 }
 
@@ -46,20 +48,28 @@ const problems: Record<string, string> = {
   UNCONFIRMED: '回执不完整',
   ACTIVE_FLOWS_REMAINING: '正在排空旧连接',
   USAGE_PENDING: '等待计量确认',
+  CONNTRACK_DELETE_FAILED: '旧连接清理失败，正在重试',
+  CONNTRACK_LIST_FAILED: '暂时无法读取连接状态，正在重试',
+  READBACK_MISMATCH: '节点尚未确认停转，正在核实',
 };
+
+// Older panel responses can omit the entire resource list for members.
+function resources(row: NodeResult) {
+  return Array.isArray(row.resources) ? row.resources : [];
+}
 
 function reasons(row: NodeResult) {
   if (row.retired && row.reconciled) return '后台已核实回收';
   const result: string[] = [];
   if (row.problem) result.push(problems[row.problem] || '等待核实');
-  if (row.resources.some(item => item.reason === 'USAGE_PENDING')) result.push('等待最后一笔计量确认');
-  const flows = row.resources.reduce((n, item) => n + Math.max(0, item.activeFlows), 0);
+  if (resources(row).some(item => item.reason === 'USAGE_PENDING')) result.push('等待最后一笔计量确认');
+  const flows = resources(row).reduce((n, item) => n + Math.max(0, item.activeFlows), 0);
   if (flows > 0) result.push(`仍有 ${flows} 条活动连接`);
   return result.join('，') || (row.retired ? '已回收' : '等待回执');
 }
 
 function nodeLabel(ref: NodeRef, names?: Record<number, string>) {
-  const name = names?.[ref.nodeId]?.trim() || ref.nodeName?.trim();
+  const name = (ref.nodeId && names?.[ref.nodeId]?.trim()) || ref.nodeName?.trim();
   return name ? `节点「${name}」` : '节点名称未记录';
 }
 
@@ -69,23 +79,29 @@ export function SwitchProgress({ task, nodeNames, detail = false }: {
   if (!task || (!detail && !task.pending && !['RESTORED', 'FAILED'].includes(task.phase))) return null;
   const target = task.target === 'gost' ? 'GOST' : 'nftables';
   const source = task.target === 'gost' ? 'nftables' : 'GOST';
-  const visible = task.nodes.filter(row => task.pending ? detail || !row.retired : detail && row.retired);
+  const visible = (task.nodes ?? []).filter(row => task.pending ? detail || !row.retired : detail && row.retired);
   const titleClass = task.pending ? 'text-primary' : task.phase === 'SUCCEEDED' ? 'text-success-700' : 'text-warning-700';
 
   return (
     <section aria-label="引擎切换进度" className="mb-1 min-w-0 space-y-1 break-words rounded-lg bg-default-100/60 px-2.5 py-2 text-xs">
       <div className={titleClass} role="status">
+        {task.historical && <span className="mr-2 text-default-500">迁入前记录</span>}
         <span className="font-medium">{source} → {target}</span> · {phases[task.phase] || '等待确认'}
       </div>
+      {detail && !!task.startedAt && (
+        <div className="text-default-500">
+          开始时间 <time dateTime={new Date(task.startedAt).toISOString()}>{new Date(task.startedAt).toLocaleString()}</time>
+        </div>
+      )}
       {task.pending && task.waiting && (
         <div className="text-danger">{nodeLabel(task.waiting, nodeNames)} · {problems[task.waiting.problem] || '等待核实'}</div>
       )}
-      {visible.map(row => (
-        <div key={row.nodeId} className={task.pending && row.problem ? 'text-danger' : 'text-default-600'}>
+      {visible.map((row, nodeIndex) => (
+        <div key={row.nodeId ?? `node-${nodeIndex}`} className={task.pending && row.problem ? 'text-danger' : 'text-default-600'}>
           {nodeLabel(row, nodeNames)} · {reasons(row)}
           {detail && row.ackAt && <span> · 最近回执 {new Date(row.ackAt).toLocaleTimeString()}</span>}
-          {detail && row.resources.map((item, index) => (
-            <div key={item.resourceId} className="break-all pl-2 text-[11px]">
+          {detail && resources(row).map((item, index) => (
+            <div key={item.resourceId ?? index} className="break-all pl-2 text-[11px]">
               资源 {index + 1} · {problems[item.reason] || '等待确认'}{item.activeFlows >= 0 && ` · 活动连接 ${item.activeFlows}`}
             </div>
           ))}

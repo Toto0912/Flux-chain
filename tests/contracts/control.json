@@ -1,0 +1,157 @@
+{
+  "protocol": {
+    "user/login": {
+      "input": {
+        "username": "labadmin"
+      },
+      "code": 0,
+      "data": {
+        "role_id": 0,
+        "name": "labadmin"
+      }
+    },
+    "forward/create": {
+      "input": {
+        "name": "sample",
+        "inPort": 14541,
+        "remoteAddr": "10.17.0.7:443",
+        "tunnelId": 1,
+        "forwardEngine": "gost",
+        "nftTargetFamily": 4,
+        "strategy": "fifo",
+        "probeMode": "tcp"
+      },
+      "code": 0,
+      "data": {}
+    },
+    "forward/preflight": {
+      "input": {
+        "name": "sample",
+        "inPort": 14541,
+        "remoteAddr": "game.test:443",
+        "tunnelId": 1,
+        "forwardEngine": "nftables",
+        "nftTargetFamily": 4,
+        "strategy": "fifo",
+        "probeMode": "tcp",
+        "id": 1,
+        "userId": 1
+      },
+      "code": 0,
+      "data": {
+        "eligible": true,
+        "engine": "nftables",
+        "reasons": [],
+        "errorCodes": [],
+        "billingBasis": "入口 IP 报文字节（含协议头）",
+        "nftTargetFamily": 4,
+        "requiresDomain": true,
+        "domainTargets": true
+      }
+    },
+    "forward/update": {
+      "input": {
+        "name": "sample",
+        "inPort": 14541,
+        "remoteAddr": "game.test:443",
+        "tunnelId": 1,
+        "forwardEngine": "nftables",
+        "nftTargetFamily": 4,
+        "strategy": "fifo",
+        "probeMode": "tcp",
+        "id": 1,
+        "userId": 1
+      },
+      "code": 0,
+      "data": {}
+    },
+    "forward/pause": {
+      "input": {
+        "id": 1
+      },
+      "code": 0,
+      "data": {}
+    },
+    "forward/resume": {
+      "input": {
+        "id": 1
+      },
+      "code": 0,
+      "data": {}
+    },
+    "forward-chain/create": {
+      "input": {
+        "name": "lab15151",
+        "inNodeId": 1,
+        "inPort": 15151,
+        "remoteAddr": "game.test:443,alt.test:443",
+        "strategy": "fifo",
+        "protocol": "udp",
+        "chainEngine": "nftables",
+        "probeMode": "udp_echo",
+        "udpEchoPort": 19302,
+        "hops": [
+          {
+            "nodeIds": [
+              2,
+              3
+            ]
+          },
+          {
+            "nodeIds": [
+              4,
+              5
+            ]
+          }
+        ],
+        "probeIntervalMs": 300000,
+        "probeTimeoutMs": 2000,
+        "switchThresholdMs": 1000
+      },
+      "code": 0,
+      "data": {
+        "name": "lab15151",
+        "inNodeId": 1,
+        "inPort": 15151,
+        "remoteAddr": "game.test:443,alt.test:443",
+        "probeMode": "udp_echo",
+        "chainEngine": "nftables",
+        "effectiveEngine": "nftables",
+        "strategy": "fifo",
+        "protocol": "udp",
+        "status": 1
+      }
+    },
+    "forward-chain/topology": {
+      "input": {
+        "id": 1
+      },
+      "code": 0,
+      "data": {
+        "protocol": "udp",
+        "probeMode": "udp_echo",
+        "strategy": "fifo",
+        "effectiveEngine": "nftables",
+        "effectivePlan": "segmented"
+      }
+    }
+  },
+  "business": {
+    "seed": "2\t1\t61\t79\t1\n3\t1\t0\t0\t1\n4\t1\t0\t0\t1",
+    "created": "1\tgost\t10.17.0.7:443",
+    "after_switch": "1\tnftables\tgame.test:443",
+    "paused": "0\tnftables\tgame.test:443",
+    "resumed": "1\tnftables\tgame.test:443",
+    "chain": [
+      "1",
+      "1",
+      "nftables",
+      "nftables"
+    ],
+    "targetOrder": "game.test:443,alt.test:443",
+    "paths": 4,
+    "metered": true,
+    "cursor": "1",
+    "probe": true
+  }
+}

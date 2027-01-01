@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 
 	"github.com/go-gost/core/limiter"
 	"github.com/go-gost/core/limiter/traffic"
@@ -31,51 +32,82 @@ func WrapReadWriter(limiter traffic.TrafficLimiter, rw io.ReadWriter, key string
 	}
 }
 
-func (p *readWriter) Read(b []byte) (n int, err error) {
-	limiter := p.limiter.In(context.Background(), p.key, p.opts...)
-	if limiter == nil || limiter.Limit() <= 0 {
-		return p.ReadWriter.Read(b)
-	}
-
-	if p.rbuf.Len() > 0 {
-		burst := len(b)
-		if p.rbuf.Len() < burst {
-			burst = p.rbuf.Len()
-		}
-		lim := limiter.Wait(context.Background(), burst)
-		return p.rbuf.Read(b[:lim])
-	}
-
-	nn, err := p.ReadWriter.Read(b)
-	if err != nil {
-		return nn, err
-	}
-
-	n = limiter.Wait(context.Background(), nn)
-	if n < nn {
-		if _, err = p.rbuf.Write(b[n:nn]); err != nil {
-			return 0, err
-		}
-	}
-
-	return
+func (p *readWriter) Read(b []byte) (int, error) {
+	ctx := context.Background()
+	return readLimited(ctx, p.ReadWriter, &p.rbuf, b, p.limiter.In(ctx, p.key, p.opts...))
 }
 
-func (p *readWriter) Write(b []byte) (n int, err error) {
-	limiter := p.limiter.Out(context.Background(), p.key, p.opts...)
-	if limiter == nil || limiter.Limit() <= 0 {
-		return p.ReadWriter.Write(b)
-	}
+func (p *readWriter) Write(b []byte) (int, error) {
+	ctx := context.Background()
+	return writeLimited(ctx, p.ReadWriter, b, p.limiter.Out(ctx, p.key, p.opts...))
+}
 
-	nn := 0
-	for len(b) > 0 {
-		nn, err = p.ReadWriter.Write(b[:limiter.Wait(context.Background(), len(b))])
-		n += nn
-		if err != nil {
-			return
+func allowance(ctx context.Context, lim traffic.Limiter, size int) (int, error) {
+	n := lim.Wait(ctx, size)
+	if ctx.Err() != nil {
+		return 0, net.ErrClosed
+	}
+	if n <= 0 || n > size {
+		return 0, io.ErrNoProgress
+	}
+	return n, nil
+}
+
+func readLimited(ctx context.Context, r io.Reader, pending *bytes.Buffer, b []byte, lim traffic.Limiter) (int, error) {
+	if ctx.Err() != nil {
+		return 0, net.ErrClosed
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	active := lim != nil && lim.Limit() > 0
+	// A live limiter change must never bypass bytes already read from the wire.
+	if pending.Len() > 0 {
+		if !active {
+			return pending.Read(b)
 		}
-		b = b[nn:]
+		n, err := allowance(ctx, lim, min(len(b), pending.Len()))
+		if err != nil {
+			return 0, err
+		}
+		return pending.Read(b[:n])
 	}
+	n, err := r.Read(b)
+	if !active || n == 0 || err != nil {
+		return n, err
+	}
+	allowed, err := allowance(ctx, lim, n)
+	if err != nil {
+		return 0, err
+	}
+	if allowed < n {
+		pending.Write(b[allowed:n])
+	}
+	return allowed, nil
+}
 
-	return
+func writeLimited(ctx context.Context, w io.Writer, b []byte, lim traffic.Limiter) (int, error) {
+	if ctx.Err() != nil {
+		return 0, net.ErrClosed
+	}
+	if lim == nil || lim.Limit() <= 0 {
+		return w.Write(b)
+	}
+	total := 0
+	for len(b) > 0 {
+		burst, err := allowance(ctx, lim, len(b))
+		if err != nil {
+			return total, err
+		}
+		n, err := w.Write(b[:burst])
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return total, nil
 }

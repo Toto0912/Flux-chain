@@ -1,3 +1,6 @@
+import { CreateNotice, useCreateRequest } from "@/components/create-request";
+import { useEditImpact } from "@/components/edit-impact";
+import { observed, requested, RuntimeDetail, runLabel, runtimeText, type RuleState } from "@/components/rule-status";
 import { SwitchProgress, checkedSwitch, cleanupSummary, type SwitchTask } from "@/components/engine-switch-progress";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Accordion, AccordionItem } from "@heroui/accordion";
@@ -33,6 +36,7 @@ type ChainPath = { name: string; hops: PathHop[]; available: boolean; latencyMs?
 type ProbeMode = "tcp" | "udp_stun" | "udp_echo";
 type LoadStrategy = "fifo" | "round" | "rand" | "latency";
 type ChainItem = {
+  editVersion: string;
   pendingOperation?: string;
   pendingResources?: string;
   id: number;
@@ -65,6 +69,7 @@ type ChainItem = {
   switchTask?: SwitchTask;
   engineOperationId?: string;
   engineOperationPhase?: string;
+  runtime?: RuleState;
   nftLeaseIssue?: string;
 };
 type ChainForm = { id?: number; name: string; inNodeId: number | null; inPort: string; remoteAddr: string; strategy: LoadStrategy; protocol: string; chainEngine: ForwardEngine; probeMode: ProbeMode; udpEchoPort: string; probeIntervalSeconds: string; probeTimeoutSeconds: string; switchThresholdMs: string; hops: HopForm[] };
@@ -246,20 +251,22 @@ function ChainCard({ chain, entryNode, nodeNames, sortDisabled, requestingProbe,
       : benchmarkTarget
         ? `TCP 建连耗时至 ${benchmarkTarget}`
         : "TCP 建连耗时至业务目标";
-  const running = chain.status === 1;
+  const running = requested(chain);
+  const state = chain.runtime && runLabel(chain.runtime);
   const recoveryStep = chain.pendingOperation === "lease_fence" ? "正在阻断旧规则"
     : chain.pendingOperation === "lease_settle" ? "等待入口计量结清"
     : chain.pendingOperation === "lease_retire" ? "正在回收旧规则"
-    : chain.pendingOperation === "lease_deploy" ? "正在重新部署并核实各节点" : null;
+    : chain.pendingOperation === "lease_deploy" ? "正在重新部署并核实各节点"
+    : chain.nftLeaseIssue === "RECOVERING" ? "正在核实旧资源并恢复各节点" : null;
   const switching = chain.switchTask?.pending;
-  const warning = running && leaseWarning(chain.nftLeaseIssue, switching || chain.pendingOperation ? 'pending' : 'chain');
+  const warning = !chain.runtime && running && leaseWarning(chain.nftLeaseIssue, switching || chain.pendingOperation ? 'pending' : 'chain');
   const progress = switching ? "切换中" : engineProgress(chain.engineOperationPhase);
   const probeState = chain.manualProbe?.state;
   const probePending = probeState === "QUEUED" || probeState === "RUNNING";
   const flow = formatFlow((chain.inFlow || 0) + (chain.outFlow || 0));
   const dnsRefreshing = chain.topologySummary?.dnsRefreshing;
   const displayedLatency = dnsRefreshing ? null : pairMode ? selected?.activeTargetLatency : selected?.latencyMs;
-  const historical = selected?.probeWarning || !running || warning ||
+  const historical = selected?.probeWarning || !observed(chain) || warning ||
     ["WAITING", "RUNNING", "STALE", "PAUSED"].includes(chain.topologySummary?.state || "");
   const latency = selected?.available && displayedLatency != null ? latencyLabel(displayedLatency, udpProbe) : "—";
   const targetSummary = targets.length > 1 ? `${targets[0]} (+${targets.length - 1})` : (targets[0] || formatAddress(chain.targetHost, chain.targetPort));
@@ -285,11 +292,12 @@ function ChainCard({ chain, entryNode, nodeNames, sortDisabled, requestingProbe,
             <Chip size="sm" color={chain.effectiveEngine === "nftables" ? "secondary" : "default"} variant="flat">
               {switching ? (chain.switchTask?.target === "gost" ? "目标 GOST" : "目标 nftables") : pendingEngine(chain.engineOperationPhase) ? "引擎待确认" : chain.effectiveEngine === "nftables" ? "全链路 nftables" : "GOST"}
             </Chip>
-            <Chip size="sm" color={warning ? "danger" : switching ? "primary" : progress ? "warning" : running ? "success" : "danger"} variant="flat">{(warning && warning.label) || progress || (running ? "运行中" : "已暂停")}</Chip>
+            <Chip size="sm" title={chain.runtime && runtimeText(chain.runtime)} color={switching ? "primary" : state?.color ?? (warning ? "danger" : progress ? "warning" : running ? "success" : "danger")} variant="flat">{switching ? "切换中" : state?.text || (warning && warning.label) || progress || (running ? "运行中" : "已暂停")}</Chip>
           </div>
         </CardHeader>
         <CardBody className="min-w-0 gap-3 px-3 pb-3 pt-0 sm:px-4">
         <SwitchProgress task={chain.switchTask} nodeNames={nodeNames} />
+        <RuntimeDetail value={chain.runtime} />
         {chain.pendingOperation && <p role="status" className="break-words text-xs text-default-600">
           {recoveryStep ?? <>{!switching && "同步中 · "}{cleanupSummary(chain.pendingResources, nodeNames)}</>}
         </p>}
@@ -422,11 +430,14 @@ function ChainCard({ chain, entryNode, nodeNames, sortDisabled, requestingProbe,
 }
 
 export default function ForwardChainPage({ Layout }: { Layout: React.ComponentType<{ children: React.ReactNode }> }) {
+  const creation = useCreateRequest("chain", createForwardChain);
   const [loading, setLoading] = useState(true);
   const [chains, setChains] = useState<ChainItem[]>([]);
   const [nodes, setNodes] = useState<NodeItem[]>([]);
   const [open, setOpen] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const impact = useEditImpact(open);
+  const { editor } = impact;
+  const saving = editor.busy;
   const [form, setForm] = useState<ChainForm>(emptyForm());
   const [viewMode, setViewMode] = useState<ViewMode>(() => window.localStorage.getItem(viewModeKey) === "grouped" ? "grouped" : "direct");
   const [savingOrder, setSavingOrder] = useState(false);
@@ -550,7 +561,14 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
   };
 
   const edit = (chain?: ChainItem) => {
-    if (!chain) { setForm(emptyForm()); setOpen(true); return; }
+    if (editor.ref.current?.saving) return;
+    if (!chain) {
+      if (!creation.mayCreate()) return;
+      editor.open(null);
+      setForm(emptyForm());
+      setOpen(true);
+      return;
+    }
     const seen = new Set([chain.inNodeId]);
     let removedDuplicates = false;
     const savedHops = parseJson<HopForm[] | null>(chain.hopsJson, null);
@@ -563,7 +581,7 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
       return true;
     }) }));
     if (removedDuplicates) toast("已从表单中移除重复节点，请确认各跳候选服务器后保存");
-    setForm({
+    const initial: ChainForm = {
       id: chain.id,
       name: chain.name,
       inNodeId: chain.inNodeId,
@@ -578,7 +596,14 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
       probeTimeoutSeconds: String(chain.probeTimeoutMs / 1000),
       switchThresholdMs: String(chain.switchThresholdMs),
       hops: hops.length ? hops : [{ nodeIds: [] }, { nodeIds: [] }],
-    });
+    };
+    editor.open({ id: chain.id, expectedVersion: chain.editVersion, fields: {
+      name: chain.name, inNodeId: chain.inNodeId, inPort: chain.inPort, remoteAddr: chainTargets(chain).join(","),
+      strategy: initial.strategy, protocol: initial.protocol, chainEngine: initial.chainEngine, probeMode: initial.probeMode,
+      udpEchoPort: chain.udpEchoPort || UDP_ECHO_PORT, probeIntervalMs: chain.probeIntervalMs,
+      probeTimeoutMs: chain.probeTimeoutMs, switchThresholdMs: chain.switchThresholdMs, hops: savedHops,
+    } });
+    setForm(initial);
     setOpen(true);
   };
   const submit = async () => {
@@ -613,13 +638,18 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
     const strategy: LoadStrategy = normalizedTargets.length > 1
       ? (effectiveProbeMode === "udp_stun" && form.strategy === "latency" ? "fifo" : form.strategy)
       : "fifo";
-    setSaving(true);
+    const session = editor.ref.current;
+    if (!session || !editor.start(session)) return;
     const effectiveChainEngine: ForwardEngine = form.protocol === "udp" ? (form.chainEngine || "gost") : "gost";
-    const data = { id: form.id, name: form.name.trim(), inNodeId: form.inNodeId, inPort, targetHost, targetPort, remoteAddr: normalizedTargets.join(","), strategy, protocol: form.protocol, chainEngine: effectiveChainEngine, probeMode: effectiveProbeMode, udpEchoPort: parsedEchoPort.port, probeIntervalMs: intervalMs, probeTimeoutMs: timeoutMs, switchThresholdMs: threshold, hops: form.hops };
+    const data = { name: form.name.trim(), inNodeId: form.inNodeId, inPort, remoteAddr: normalizedTargets.join(","), strategy, protocol: form.protocol, chainEngine: effectiveChainEngine, probeMode: effectiveProbeMode, udpEchoPort: parsedEchoPort.port, probeIntervalMs: intervalMs, probeTimeoutMs: timeoutMs, switchThresholdMs: threshold, hops: form.hops };
     try {
-      const result = form.id ? await updateForwardChain(data) : await createForwardChain(data);
+      const result = form.id
+        ? await impact.save(updateForwardChain, { ...data, udpEchoPort: parsedEchoPort.effectivePort })
+        : await creation.send({ ...data, targetHost, targetPort });
+      if (!result || session !== editor.ref.current) return;
       if (result.code === 0 || result.code === 202) {
         if (result.code === 202) toast(result.msg || "等待节点确认");
+        else if (!form.id && result.data?.replayed) toast(result.msg || "原请求已处理，请查看原规则");
         else toast.success(form.id ? "转发链已更新" : "转发链已创建");
         setOpen(false);
         await reload();
@@ -631,11 +661,14 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
           setOpen(false);
           toast(message);
         } else toast.error("未收到保存回执，请先核对转发链列表，避免重复提交");
-      } else toast.error(result.msg || "保存失败");
+      } else {
+        toast.error(result.msg || "保存失败");
+        if (form.id && result.code === 409) await reload();
+      }
     } catch {
       toast.error("网络错误，请核实转发链状态");
     } finally {
-      setSaving(false);
+      editor.finish(session);
     }
   };
   const remove = async (chain: ChainItem) => {
@@ -644,8 +677,8 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
     if (result.code === 0) { toast.success("转发链已删除"); await reload(); } else if (result.code === 202) { toast.success(result.msg); await reload(); } else toast.error(result.msg || "删除失败");
   };
   const toggle = async (chain: ChainItem) => {
-    const result = await setForwardChainStatus(chain.id, chain.status === 1 ? 0 : 1);
-    if (result.code === 0) toast.success(chain.status === 1 ? "转发链已暂停" : "转发链已启用");
+    const result = await setForwardChainStatus(chain.id, requested(chain) ? 0 : 1);
+    if (result.code === 0) toast.success(requested(chain) ? "转发链已暂停" : "转发链已启用");
     else if (result.code === 202) toast(result.msg || "等待节点确认");
     else toast.error(result.msg || "操作失败");
     await reload();
@@ -661,6 +694,8 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
     return { ...f, hops: f.hops.map((hop, i) => i === index ? { nodeIds: uniqueIds } : hop) };
   });
   const entryOptions = nodes.filter(n => n.status === 1 || n.id === form.inNodeId);
+  const entryNode = entryOptions.find(n => n.id === form.inNodeId);
+  const portHint = form.id ? "留空时，同一入口优先保留原端口，更换入口后自动分配。" : "留空自动分配";
   const hopOptions = (index: number) => {
     const unavailable = new Set([form.inNodeId, ...form.hops.flatMap((hop, i) => i === index ? [] : hop.nodeIds)]);
     return nodes.filter(n => !unavailable.has(n.id) && (n.status === 1 || form.hops[index].nodeIds.includes(n.id)));
@@ -698,9 +733,10 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
             )}
           </svg>
         </Button>
-        <Button color="primary" className="flex-1 sm:flex-none" onPress={() => edit()}>创建转发链</Button>
+        <Button color="primary" className="flex-1 sm:flex-none" isDisabled={creation.sending} onPress={() => edit()}>创建转发链</Button>
       </div>
     </div>
+    <CreateNotice request={creation} reload={reload} onNew={() => edit()} />
     {loading ? (
       <div className="flex justify-center py-16"><Spinner label="正在读取转发链" /></div>
     ) : chains.length === 0 ? (
@@ -726,7 +762,7 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
                   <Accordion selectionMode="multiple" variant="splitted" className="px-0">
                     {Array.from(group.entries, ([nodeId, items]) => {
                       const name = entryName(nodesById.get(nodeId));
-                      const running = items.filter(chain => chain.status === 1 && !chain.nftLeaseIssue && !chain.switchTask?.pending).length;
+                      const running = items.filter(chain => observed(chain) && !chain.switchTask?.pending).length;
                       return <AccordionItem key={nodeId} aria-label={name} className="border border-divider shadow-none"
                         title={<div className="flex min-w-0 items-center justify-between gap-3 pr-2">
                           <div className="flex min-w-0 items-center gap-2.5">
@@ -751,8 +787,9 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
       </DndContext>
     )}
 
-    <Modal isOpen={open} onClose={() => setOpen(false)} size="3xl" placement="center" scrollBehavior="inside" classNames={{ base: "mx-2 my-2 max-h-[calc(100dvh-1rem)] sm:mx-6 sm:my-16 sm:max-h-[calc(100dvh-8rem)]", header: "px-4 sm:px-6", body: "px-4 sm:px-6", footer: "px-4 sm:px-6 pb-[max(1rem,env(safe-area-inset-bottom))]" }}>
-      <ModalContent><ModalHeader>{form.id ? "编辑转发链" : "创建转发链"}</ModalHeader><ModalBody className="pb-5 space-y-4">
+    {impact.dialog}
+        <Modal isOpen={open} {...editor.modal(() => { editor.reset(); setOpen(false); })} size="3xl" placement="center" scrollBehavior="inside" classNames={{ base: "mx-2 my-2 max-h-[calc(100dvh-1rem)] sm:mx-6 sm:my-16 sm:max-h-[calc(100dvh-8rem)]", header: "px-4 sm:px-6", body: "px-4 sm:px-6", footer: "px-4 sm:px-6 pb-[max(1rem,env(safe-area-inset-bottom))]" }}>
+      <ModalContent><ModalHeader>{form.id ? "编辑转发链" : "创建转发链"}</ModalHeader><ModalBody {...editor.fieldProps} className="pb-5 space-y-4">
         <div className="grid md:grid-cols-2 gap-3"><Input label="转发链名称" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} isRequired />
           <Select
             label="入口服务器"
@@ -765,7 +802,12 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
           >
             {entryOptions.map(n => <SelectItem key={String(n.id)} textValue={nodeLabel(n)}>{nodeLabel(n)}</SelectItem>)}
           </Select>
-          <Input type="number" label="入口监听端口" placeholder="留空自动分配" description={form.inNodeId ? `允许范围：${nodes.find(n => n.id === form.inNodeId)?.portSta}–${nodes.find(n => n.id === form.inNodeId)?.portEnd}；留空自动分配，编辑时保留原入口端口` : "留空自动分配"} min={1} max={65535} value={form.inPort} onChange={e => setForm(f => ({ ...f, inPort: e.target.value }))} />
+          <Input
+            type="number" label="入口监听端口" placeholder={form.id ? "可留空" : "留空自动分配"}
+            description={entryNode ? `允许范围 ${entryNode.portSta}–${entryNode.portEnd}。${portHint}` : portHint}
+            min={1} max={65535} value={form.inPort}
+            onChange={e => setForm(f => ({ ...f, inPort: e.target.value }))}
+          />
           <Select label="节点间链路协议" disallowEmptySelection selectedKeys={[form.protocol]} onSelectionChange={keys => {
             const protocol = String(Array.from(keys)[0] || "");
                     if (!protocol) return;
@@ -885,7 +927,7 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
           <Input type="number" label="单次探测超时（秒）" min={1} max={5} step={0.1} value={form.probeTimeoutSeconds} onChange={e => setForm(f => ({ ...f, probeTimeoutSeconds: e.target.value }))} />
           <Input type="number" label="切换阈值（毫秒）" min={1} max={Math.round(Number(form.probeTimeoutSeconds) * 1000)} value={form.switchThresholdMs} onChange={e => setForm(f => ({ ...f, switchThresholdMs: e.target.value }))} />
         </div>
-      </ModalBody><ModalFooter><Button variant="light" onPress={() => setOpen(false)}>取消</Button><Button color="primary" onPress={() => void submit()} isLoading={saving}>{form.id ? "保存修改" : "创建转发链"}</Button></ModalFooter></ModalContent>
+      </ModalBody><ModalFooter><Button variant="light" isDisabled={saving} onPress={() => { if (!editor.ref.current?.saving) { editor.reset(); setOpen(false); } }}>取消</Button><Button color="primary" onPress={() => void submit()} isLoading={saving}>{form.id ? "保存修改" : creation.pending ? "按原请求重试" : "创建转发链"}</Button></ModalFooter></ModalContent>
     </Modal>
     <Modal isOpen={!!targetModal} onClose={() => setTargetModal(null)} size="lg" scrollBehavior="inside" placement="center">
       <ModalContent>
@@ -917,11 +959,14 @@ export default function ForwardChainPage({ Layout }: { Layout: React.ComponentTy
   // 只让列表随桌面和手机布局切换，保留拓扑弹窗和选中节点。
   return <>
     <Layout>{content}</Layout>
-    {topologyChain && <ChainTopology key={topologyChain.id} chain={topologyChain} leaseAlert={leaseWarning(topologyChain.nftLeaseIssue, 'chain')?.label} close={() => showTopology(null)} />}
+    {topologyChain && <ChainTopology key={topologyChain.id} chain={topologyChain} leaseAlert={topologyChain.runtime
+      ? !observed(topologyChain) ? runtimeText(topologyChain.runtime) : undefined
+      : leaseWarning(topologyChain.nftLeaseIssue, 'chain')?.label} close={() => showTopology(null)} />}
     <EngineOperationModal
       isOpen={!!engineChain}
       domainOwner={engineChain && engineChain.status === 1 && nftTargetOptions(chainTargets(engineChain).join(",")).domain
         ? { kind: "chain", id: engineChain.id } : undefined}
+      runtime={engineChain?.runtime}
       ruleName={engineChain?.name}
       switchTask={engineChain?.switchTask}
       operationId={engineChain?.engineOperationId}

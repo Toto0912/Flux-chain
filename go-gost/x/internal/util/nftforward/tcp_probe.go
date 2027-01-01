@@ -28,18 +28,6 @@ const (
 )
 
 // TcpProbeScope binds a one-time probe ticket to exact chain/round/endpoint metadata.
-type TcpProbeScope struct {
-	ChainID      int64  `json:"chainId"`
-	DeploymentID string `json:"deploymentId"`
-	Revision     int64  `json:"revision"`
-	RoundID      string `json:"roundId"`
-	SessionID    string `json:"session"`
-	SourceNodeID int64  `json:"source"`
-	DestNodeID   int64  `json:"destination"`
-	SuffixKey    string `json:"suffix"`
-	TargetRef    string `json:"targetRef,omitempty"`
-	Nonce        string `json:"nonce"`
-}
 
 // TcpProbeGrant registers an approved next-hop or exit target for a suffix probe listener.
 type TcpProbeGrant struct {

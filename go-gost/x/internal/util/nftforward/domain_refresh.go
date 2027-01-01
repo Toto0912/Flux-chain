@@ -91,7 +91,7 @@ func (c *Coordinator) refreshDomainPass(ctx context.Context, lookup bool, budget
 		c.reviewAddressesLocked()
 		c.dns.reviewAt = now.Add(3 * time.Second)
 	}
-	if c.sessionID == "" {
+	if c.sessionID == "" && !c.unified {
 		c.mu.Unlock()
 		return
 	}
@@ -104,7 +104,7 @@ func (c *Coordinator) refreshDomainPass(ctx context.Context, lookup bool, budget
 	old := map[string]domainGroup{}
 	byKey := map[string][]PersistedItem{}
 	for _, p := range c.state.Items {
-		if p.DNS == nil || !c.activeDomainLocked(p) {
+		if p.DNS == nil || !c.activeDomainLocked(p) || !c.authorizedDNSLocked(p) {
 			continue
 		}
 		k := groupName(p.Item)

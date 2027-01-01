@@ -179,13 +179,15 @@ func (b *LinuxNetlinkBackend) applyInternal(
 	return appliedLeases, nil
 }
 
+// Paused bindings remain managed but have no ingress to protect. Existing
+// hooks are always inspected, including when the last TCP item is paused.
 func snapshotHasTCP(s InspectSnapshot, family int) bool {
-	for k := range s.ManagedAny {
+	for k := range s.IngressAny {
 		if k.Family == family && k.Proto == 6 {
 			return true
 		}
 	}
-	for k := range s.ManagedIP {
+	for k := range s.IngressIP {
 		if k.Family == family && k.Proto == 6 {
 			return true
 		}

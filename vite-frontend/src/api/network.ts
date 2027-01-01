@@ -108,7 +108,7 @@ const Network = {
 
       axios.post(path, data, {
         signal,
-        timeout: 30000,
+        timeout: /^\/?(forward\/(create|update|resume)|forward-chain\/(create|update|set-status)|node\/update|engine-operation\/(retry|rollback))$/.test(path.split('?', 1)[0]) ? 66000 : 30000,
         headers: {
           "Authorization": window.localStorage.getItem('token'),
           "Content-Type": "application/json"

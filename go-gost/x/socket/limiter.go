@@ -2,6 +2,7 @@ package socket
 
 import (
 	"errors"
+	"github.com/Toto0912/Flux-chain/shared/protocol/gost"
 	"github.com/go-gost/x/config"
 	parser "github.com/go-gost/x/config/parsing/limiter"
 	"github.com/go-gost/x/registry"
@@ -45,10 +46,8 @@ func updateLimiter(req updateLimiterRequest) error {
 
 	v := parser.ParseTrafficLimiter(&req.Data)
 
-	registry.TrafficLimiterRegistry().Unregister(name)
-
-	if err := registry.TrafficLimiterRegistry().Register(name, v); err != nil {
-		return errors.New("limiter " + name + " already exists")
+	if !registry.ReplaceTraffic(name, v) {
+		return errors.New("limiter " + name + " update pending")
 	}
 
 	config.OnUpdate(func(c *config.Config) error {
@@ -92,11 +91,6 @@ type createLimiterRequest struct {
 	Data config.LimiterConfig `json:"data"`
 }
 
-type updateLimiterRequest struct {
-	Limiter string               `json:"limiter"`
-	Data    config.LimiterConfig `json:"data"`
-}
+type updateLimiterRequest = gost.UpdateLimiterRequest
 
-type deleteLimiterRequest struct {
-	Limiter string `json:"limiter"`
-}
+type deleteLimiterRequest = gost.DeleteLimiterRequest

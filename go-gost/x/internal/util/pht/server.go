@@ -71,18 +71,6 @@ func EnableTLSServerOption(enable bool) ServerOption {
 	}
 }
 
-func ReadBufferSizeServerOption(n int) ServerOption {
-	return func(opts *serverOptions) {
-		opts.readBufferSize = n
-	}
-}
-
-func ReadTimeoutServerOption(timeout time.Duration) ServerOption {
-	return func(opts *serverOptions) {
-		opts.readTimeout = timeout
-	}
-}
-
 func MPTCPServerOption(mptcp bool) ServerOption {
 	return func(opts *serverOptions) {
 		opts.mptcp = mptcp

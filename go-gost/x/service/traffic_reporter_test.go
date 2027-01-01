@@ -27,23 +27,32 @@ func TestReportConfirmationAndRejectedOrUncertainReceipts(t *testing.T) {
 		{"ownership", 403, "forbidden", false, false},
 		{"bad request", 400, "invalid service", false, false},
 		{"rolled back", 409, "rolled-back", false, false},
+		{"incomplete rollback", 409, "rolled-bac", false, true},
 		{"untrusted conflict", 409, "error", false, true},
 		{"ambiguous body", 200, "unexpected", false, true},
 		{"ambiguous status", 500, "error", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/flow/upload" || r.Header.Get("X-Node-Secret") != "test-only" {
+				if r.URL.Path != "/node/v2/flow/upload" || r.Header.Get("X-Node-Secret") != "test-only" {
 					t.Error("unexpected report routing")
 				}
-				if tc.name == "rolled back" {
+				if tc.name == "rolled back" || tc.name == "incomplete rollback" {
 					w.Header().Set("X-FluxChain-Accounting", "rolled-back")
+				}
+				for _, header := range []string{"X-FluxChain-Protocol", "X-FluxChain-Request-Id", "X-FluxChain-Session-Id"} {
+					if r.Header.Get(header) == "" {
+						t.Errorf("missing %s", header)
+					}
+					w.Header().Set(header, r.Header.Get(header))
 				}
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer server.Close()
 			SetHTTPReportURL(server.URL, "test-only")
+			SetReportSession("test-session")
+			defer ClearReportSession("test-session")
 			ok, err := sendTrafficReport(context.Background(), TrafficReportItem{N: "1_2_3_tcp", D: 1, U: 2})
 			if ok != tc.confirmed || (err == nil) != ok || errors.Is(err, errReportUnconfirmed) != tc.uncertain {
 				t.Fatalf("confirmed=%v error=%v", ok, err)
@@ -80,7 +89,7 @@ func TestReportAttemptsAndCompleteReceipts(t *testing.T) {
 		uncertain bool
 	}{
 		{"first dial", false, 0, 0, 0, false}, {"reuse zero write", true, 1, 0, 0, true}, {"partial write", true, 2, 0, 0, true},
-		{"302 refused", false, 0, 302, 1, true}, {"307 redial", false, 0, 307, 1, true}, {"308 redial", false, 0, 308, 1, true},
+		{"302 refused", false, 0, 302, 1, true}, {"307 refused", false, 0, 307, 1, true}, {"308 refused", false, 0, 308, 1, true},
 		{"receipt lost", false, 0, 200, 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,7 +104,7 @@ func TestReportAttemptsAndCompleteReceipts(t *testing.T) {
 					return
 				}
 				bodies.Add(1)
-				if r.URL.Path != "/flow/upload" {
+				if r.URL.Path != "/node/v2/flow/upload" {
 					t.Errorf("unexpected delivery to next hop")
 					return
 				}
@@ -106,6 +115,12 @@ func TestReportAttemptsAndCompleteReceipts(t *testing.T) {
 				}
 				w.Header().Set("Connection", "close")
 				w.Header().Set("Location", "/next")
+				for _, header := range []string{"X-FluxChain-Protocol", "X-FluxChain-Request-Id", "X-FluxChain-Session-Id"} {
+					if r.Header.Get(header) == "" {
+						t.Errorf("missing %s", header)
+					}
+					w.Header().Set(header, r.Header.Get(header))
+				}
 				w.WriteHeader(tc.status)
 			}))
 			defer srv.Close()
@@ -133,11 +148,16 @@ func TestReportAttemptsAndCompleteReceipts(t *testing.T) {
 				chosen.fault.Store(tc.fault)
 			}
 			SetHTTPReportURL(srv.URL, "fixture-only")
+			SetReportSession("test-session")
+			defer ClearReportSession("test-session")
 			confirmed, err := sendTrafficReportWithClient(context.Background(), TrafficReportItem{N: "1_2_3_tcp", D: 2}, client)
 			if confirmed || err == nil || errors.Is(err, errReportUnconfirmed) != tc.uncertain || bodies.Load() != tc.complete {
 				t.Fatalf("dials=%d complete=%d confirmed=%v err=%v", dials.Load(), bodies.Load(), confirmed, err)
 			}
-			if (tc.fault == 1 || tc.status == 307 || tc.status == 308) && dials.Load() < 2 {
+			if (tc.status == 307 || tc.status == 308) && dials.Load() != 1 {
+				t.Fatal("credential-bearing request redirected")
+			}
+			if tc.fault == 1 && dials.Load() < 2 {
 				t.Fatal("missing second dial")
 			}
 			if tc.uncertain {

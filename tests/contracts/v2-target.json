@@ -1,0 +1,228 @@
+{
+ "acceptance": [
+  "B01",
+  "B02",
+  "B03",
+  "B04",
+  "B05",
+  "B06",
+  "B07",
+  "B08",
+  "B09",
+  "B10",
+  "B11",
+  "C01",
+  "C02",
+  "C03",
+  "C04",
+  "C05",
+  "C06",
+  "D01",
+  "D02",
+  "D03",
+  "D04",
+  "D05",
+  "D06",
+  "G01",
+  "G02",
+  "G03",
+  "G04",
+  "I01",
+  "M01",
+  "M02",
+  "M03",
+  "M04",
+  "M05",
+  "M06",
+  "M07",
+  "M08",
+  "M09",
+  "M10",
+  "M11",
+  "N11",
+  "N12",
+  "N13",
+  "N14",
+  "N15",
+  "N16",
+  "N17",
+  "P01",
+  "P02",
+  "P03",
+  "R11",
+  "R12",
+  "R13",
+  "R14",
+  "R15",
+  "R16",
+  "R17",
+  "R18",
+  "R19",
+  "REG-A01",
+  "REG-B01",
+  "REG-B02",
+  "REG-C01",
+  "REG-C02",
+  "REG-F01",
+  "REG-F02",
+  "REG-F03",
+  "REG-M01",
+  "REG-N01",
+  "REG-R01",
+  "REG-R02",
+  "REG-T01",
+  "REG-T02",
+  "REG-T03",
+  "U01",
+  "U02",
+  "U03",
+  "V01",
+  "V02",
+  "V03"
+ ],
+ "authorityV1": {
+  "deadline": "UTC Unix milliseconds",
+  "restrict": {
+   "items": [
+    {
+     "at": 1798100000000,
+     "denyRev": 6,
+     "modeEpoch": 1,
+     "reason": "manual"
+    }
+   ],
+   "site": {
+    "installationId": "station",
+    "instanceId": "instance",
+    "nodeId": 1
+   }
+  },
+  "retired": [
+   "/node/v2/flow/upload",
+   "/node/v2/flow/usage"
+  ],
+  "settleLimit": 65536,
+  "sync": {
+   "gate": {
+    "modeEpoch": 1,
+    "revision": 1,
+    "state": "RECONCILING"
+   },
+   "items": [],
+   "page": {
+    "batchId": "batch",
+    "complete": true,
+    "full": true,
+    "part": 1,
+    "parts": 1,
+    "syncRev": 5
+   },
+   "site": {
+    "installationId": "station",
+    "instanceId": "instance",
+    "nodeId": 1
+   }
+  }
+ },
+ "baseline": "779166411292d41b05adc1629b16f15ed623dede4a37afe5b4dbf1302f442095",
+ "differences": {
+  "cutover": [
+   "official199",
+   "keepBooked",
+   "noLegacyTailRequirement",
+   "isolatedTrial",
+   "finish",
+   "commit",
+   "active"
+  ],
+  "http": [
+   "explicitRoleFields",
+   "targetHealth",
+   "optionalUdpEchoPort",
+   "operationPreview",
+   "temporaryProtection",
+   "reviewOneBoundary"
+  ],
+  "resource": [
+   "goal",
+   "observation",
+   "authority",
+   "meter",
+   "receipt"
+  ],
+  "storage": [
+   "activationTime",
+   "runIntent",
+   "rateVersion",
+   "retirement",
+   "legacyArchive",
+   "durableSync"
+  ]
+ },
+ "newCapabilities": [
+  "authorityHistoryV1",
+  "scopeReconcileV1",
+  "usageSettlementV1",
+  "nodeAutonomyV1"
+ ],
+ "newCommands": [
+  "ReclaimAuthority",
+  "SyncAuthority",
+  "RestrictAuthority"
+ ],
+ "preserve": [
+  "http",
+  "transport",
+  "legacyTests",
+  "cases",
+  "reports",
+  "commands"
+ ],
+ "retiredWrites": [
+  "/node/v2/flow/upload",
+  "/node/v2/flow/usage"
+ ],
+ "roles": {
+  "chain": {
+   "charge": false,
+   "source": "entry",
+   "statistics": true
+  },
+  "entry": {
+   "charge": true,
+   "limiter": true,
+   "services": [
+    "_tcp",
+    "_udp"
+   ]
+  },
+  "exit": {
+   "charge": false,
+   "limiter": false,
+   "services": [
+    "_tls"
+   ]
+  },
+  "legacy": {
+   "authorizeByName": false,
+   "identity": "verified historical binding",
+   "replayOldUsage": false
+  }
+ },
+ "routes": [
+  "/node/v2/ws",
+  "/node/v2/flow/config",
+  "/node/v2/flow/settle"
+ ],
+ "source": "1.9.9",
+ "transitionFrom": "1.2.7",
+ "tunnelProtocols": [
+  "tls",
+  "wss",
+  "tcp",
+  "mtls",
+  "mwss",
+  "mtcp"
+ ],
+ "version": "2.0.0"
+}

@@ -138,7 +138,7 @@ export default function H5Layout({
       {/* 底部Tabbar */}
       <nav aria-label="主导航" className="bg-content1 border-t border-divider h-[calc(4rem+var(--safe-area-bottom))] safe-bottom flex-shrink-0 flex items-center justify-around px-1 fixed bottom-0 left-0 right-0 z-30">
         {filteredTabItems.map((item) => {
-          const isActive = location.pathname === item.path;
+          const isActive = location.pathname === item.path || (item.path === "/node" && location.pathname === "/node/operations");
           return (
             <button
               key={item.path}

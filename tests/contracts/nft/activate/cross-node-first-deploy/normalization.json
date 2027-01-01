@@ -1,0 +1,13 @@
+{
+  "dynamic": [
+    "issuedAt",
+    "observedAt"
+  ],
+  "fixed": [
+    "owner",
+    "revision",
+    "requestDigest",
+    "actualDigest",
+    "resourceResults"
+  ]
+}

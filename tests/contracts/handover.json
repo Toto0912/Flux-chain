@@ -1,0 +1,19 @@
+{
+  "facts": {
+    "nftExitIp": "10.17.0.22",
+    "targets": ["game.test:443", "alt.test:443"],
+    "role": 1, "rawD": 61, "withheld": 13,
+    "consumer": ["meter", "inventory", "guard"]
+  },
+  "items": [
+    {"name":"entry","serverIp":"192.0.2.1","localAddresses":["172.29.17.2"],"result":"verify mapped listener"},
+    {"name":"exit","serverIp":"10.17.0.2","localAddresses":["10.17.0.2","10.17.0.22"],"result":"pin business SNAT only"},
+    {"name":"offline","result":"quarantine until positively isolated"},
+    {"forward":9,"result":"keep paused"},
+    {"forward":10,"result":"verify both tunnel endpoints before activation"},
+    {"forward":11,"result":"inspect fixture-op and retire udp-previous only after settlement"},
+    {"meterEpoch":5,"lastSeq":9,"rawD":"61","rawU":"79","result":"preserve cursor"},
+    {"meterEpoch":5,"pendingSeq":10,"rawD":"68","rawU":"85","result":"charge delta once after verification"},
+    {"service":"fixture-gost","withheldInput":13,"result":"manual reconciliation, no replay"}
+  ]
+}

@@ -18,7 +18,6 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - mysql_data:/var/lib/mysql
-      - ./gost.sql:/docker-entrypoint-initdb.d/init.sql:ro
     command: >
       --default-authentication-plugin=mysql_native_password
       --character-set-server=utf8mb4
@@ -34,9 +33,12 @@ services:
 
   backend:
     logging: *default-logging
-    image: ${BACKEND_IMAGE:-ghcr.io/toto0912/flux-chain-backend:1.9.9}
-    build: ./springboot-backend
+    image: ${BACKEND_IMAGE:-ghcr.io/toto0912/flux-chain-backend:2.0.0}
+    build:
+      context: .
+      dockerfile: panel/Dockerfile
     container_name: springboot-backend
+    stop_grace_period: 45s
     restart: unless-stopped
     environment:
       DB_HOST: mysql
@@ -44,27 +46,28 @@ services:
       DB_USER: ${DB_USER}
       DB_PASSWORD: ${DB_PASSWORD}
       JWT_SECRET: ${JWT_SECRET}
-      LOG_DIR: /app/logs
-      JAVA_OPTS: "-Xms256m -Xmx512m -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Shanghai"
+      PANEL_STATE: /var/lib/fluxchain
+      TZ: Asia/Shanghai
     ports:
       - "${BACKEND_PORT}:6365"
     volumes:
       - backend_logs:/app/logs
+      - panel_state:/var/lib/fluxchain
     depends_on:
       mysql:
         condition: service_healthy
     networks:
       - gost-network
     healthcheck:
-      test: ["CMD", "sh", "-c", "wget --no-verbose --tries=1 --spider http://localhost:6365/flow/test || exit 1"]
-      interval: 30s
+      test: ["CMD", "/panel", "health"]
+      interval: 10s
       timeout: 10s
       retries: 5
       start_period: 90s
 
   frontend:
     logging: *default-logging
-    image: ${FRONTEND_IMAGE:-ghcr.io/toto0912/flux-chain-frontend:1.9.9}
+    image: ${FRONTEND_IMAGE:-ghcr.io/toto0912/flux-chain-frontend:2.0.0}
     build: ./vite-frontend
     container_name: vite-frontend
     restart: unless-stopped
@@ -81,6 +84,9 @@ volumes:
   mysql_data:
     name: mysql_data
     driver: local
+  panel_state:
+    name: fluxchain_panel_state
+    driver: local
   backend_logs:
     name: backend_logs
     driver: local
@@ -92,4 +98,4 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.20.0.0/16 
+        - subnet: 172.20.0.0/16

@@ -16,6 +16,7 @@ export interface User {
   expTime?: number; // 过期时间戳
   flowResetTime?: number; // 流量重置日期(1-31号)
   createdTime?: number; // 创建时间戳
+  updatedTime?: number | null;
   inFlow?: number; // 下载流量(字节)
   outFlow?: number; // 上传流量(字节)
 }
@@ -77,10 +78,4 @@ export interface SpeedLimit {
   tunnelId: number;
   uploadSpeed: number;
   downloadSpeed: number;
-}
-
-export interface Pagination {
-  current: number;
-  size: number;
-  total: number;
 }

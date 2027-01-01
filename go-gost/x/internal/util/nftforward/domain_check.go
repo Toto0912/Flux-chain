@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"net/netip"
 	"reflect"
 	"slices"
 	"time"
@@ -13,40 +14,12 @@ import (
 
 // The panel supplies only static configuration. References never confer a
 // lease, and are valid on one authenticated connection on one node only.
-type DomainCheck struct {
-	Schema             int        `json:"schema"`
-	NodeID             int64      `json:"nodeId"`
-	SessionID          string     `json:"sessionId"`
-	AttemptID          string     `json:"attemptId"`
-	Owner              OwnerRef   `json:"owner"`
-	Revision           int64      `json:"revision"`
-	PolicyEpoch        int64      `json:"policyEpoch"`
-	RecoveryGeneration int64      `json:"recoveryGeneration,omitempty"`
-	Guard              LoopGuard  `json:"loopGuard"`
-	Items              []PlanItem `json:"items"`
-	BudgetMs           int        `json:"budgetMs"`
-}
-
-type DomainCheckReceipt struct {
-	Success     bool              `json:"success"`
-	NodeID      int64             `json:"nodeId"`
-	SessionID   string            `json:"sessionId"`
-	AttemptID   string            `json:"attemptId"`
-	InstanceID  string            `json:"instanceId"`
-	GuardSeq    int64             `json:"guardSeq"`
-	Ref         string            `json:"resolutionRef,omitempty"`
-	RemainingMs int64             `json:"remainingMs,omitempty"`
-	TargetID    string            `json:"targetId,omitempty"`
-	Reason      string            `json:"reason,omitempty"`
-	FailureCode string            `json:"failureCode,omitempty"`
-	Targets     map[string]string `json:"targets,omitempty"`
-}
 
 type checkedDomains struct {
 	expires                      time.Time
 	instance, attempt, operation string
 	owner                        OwnerRef
-	revision, policy             int64
+	revision, policy, recovery   int64
 	guard                        LoopGuard
 	bound                        GuardScope
 	groups                       map[int]domainGroup
@@ -156,7 +129,7 @@ func groupItems(items []PersistedItem) (map[string]domainGroup, bool) {
 
 func domainShape(it PlanItem) string {
 	return ComputePlanDigest([]PlanItem{{Role: it.Role, DomainEchoPort: it.DomainEchoPort, Transport: it.Transport, Family: it.Family, Listen: it.Listen,
-		Targets: it.Targets, TargetHealth: it.TargetHealth, Strategy: it.Strategy, AllowedPeers: it.AllowedPeers, SNAT: it.SNAT}})
+		Targets: it.Targets, TargetPolicy: it.TargetPolicy, TargetHealth: it.TargetHealth, Strategy: it.Strategy, AllowedPeers: it.AllowedPeers, SNAT: it.SNAT}})
 }
 
 func sameDNSShape(a, b [2]PersistedItem) bool {
@@ -194,7 +167,7 @@ func (c *Coordinator) validCheckLocked(req DomainCheck) bool {
 		guard.OwnerID = 1 // new, no database id assigned yet
 	}
 	key := ownerKeyOf(req.Owner)
-	if !guard.valid() || req.Revision < c.state.OwnerFloors[key] || req.PolicyEpoch < c.state.OwnerPolicyEpochs[key] {
+	if !guard.Valid() || req.Revision < c.state.OwnerFloors[key] || req.PolicyEpoch < c.state.OwnerPolicyEpochs[key] {
 		return false
 	}
 	if req.Owner.ID != 0 {
@@ -388,7 +361,7 @@ func (c *Coordinator) CheckDomainTargets(ctx context.Context, req DomainCheck) (
 		out.Reason = "NODE_NOT_READY"
 		return
 	}
-	ref := &checkedDomains{owner: req.Owner, attempt: req.AttemptID, instance: out.InstanceID, revision: req.Revision, policy: req.PolicyEpoch, guard: req.Guard, groups: map[int]domainGroup{}}
+	ref := &checkedDomains{owner: req.Owner, attempt: req.AttemptID, instance: out.InstanceID, revision: req.Revision, policy: req.PolicyEpoch, recovery: req.RecoveryGeneration, guard: req.Guard, groups: map[int]domainGroup{}}
 	out.Targets = map[string]string{}
 	for _, g := range batch {
 		if ctx.Err() != nil {
@@ -421,6 +394,10 @@ func (c *Coordinator) CheckDomainTargets(ctx context.Context, req DomainCheck) (
 			}
 		}
 		ref.groups[it.Listen.Port] = candidate
+	}
+	if !c.boundHere(req.Items) {
+		out.Reason = "BINDING_CHANGED"
+		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -477,13 +454,51 @@ func (g domainGroup) safe(local mapAddrSet, guard LoopGuard) bool {
 	return true
 }
 
-func (c *Coordinator) resolvePlanLocked(req *PlanRequest, activate bool, r *PlanReceipt) bool {
+// A literal may have both Host and IP. Check the actual destination even
+// when a display name is present. Unresolved names go through the DNS filter.
+func permittedTargets(items []PlanItem) error {
+	var local mapAddrSet
+	for _, it := range items {
+		if it.TargetPolicy == nil || it.Draining {
+			continue
+		}
+		if local == nil {
+			var e error
+			local, e = localIPs()
+			if e != nil {
+				return fmt.Errorf("node addresses unavailable")
+			}
+		}
+		if !permittedItem(it, local) {
+			return fmt.Errorf("target outside permitted network")
+		}
+	}
+	return nil
+}
+
+func permittedItem(it PlanItem, local mapAddrSet) bool {
+	for _, target := range it.Targets {
+		if target.IP == "" && domainName(target.Host) != "" {
+			continue
+		}
+		ip, err := netip.ParseAddr(target.IP)
+		if err != nil || !it.TargetPolicy.Allows(ip) || local[ip.Unmap()] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Coordinator) resolvePlanLocked(req *PlanRequest, activate bool, r *PlanReceipt, resolved map[string]*DNSData) bool {
 	var need []PersistedItem
+	if err := permittedTargets(req.Items); err != nil {
+		return r.Reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, err.Error())
+	}
 	for _, it := range req.Items {
 		if domainItem(it) && !it.Paused {
 			if it.Generation != req.Revision || req.Owner.ID <= 0 || it.OwnerID != req.Owner.ID || it.OwnerKind != req.Owner.Kind ||
 				it.Draining || req.LeaseVersion != 2 || req.NodeID <= 0 || req.SessionID == "" || req.Schema != 2 {
-				return r.reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "invalid domain deployment")
+				return r.Reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "invalid domain deployment")
 			}
 			need = append(need, PersistedItem{Item: it})
 		}
@@ -492,37 +507,37 @@ func (c *Coordinator) resolvePlanLocked(req *PlanRequest, activate bool, r *Plan
 		return true
 	}
 	req.Items = slices.Clone(req.Items)
-	req.resolved = map[string]*DNSData{}
+
 	groups, ok := groupItems(need)
 	if !ok {
-		return r.reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "incomplete TCP/UDP domain pair")
+		return r.Reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "incomplete TCP/UDP domain pair")
 	}
 	local, err := localIPs()
 	if err != nil {
-		return r.reject(ErrCodePolicyConflict, ErrCatConflict, "interface addresses unavailable")
+		return r.Reject(ErrCodePolicyConflict, ErrCatConflict, "interface addresses unavailable")
 	}
 	if pending, exists := c.state.PendingIntents[r.CommandID]; exists {
 		// No re-resolution of an operation whose effect is unknown.
 		prev, ok := groupItems(pending.NewItems)
 		if !ok || len(prev) != len(groups) {
-			return r.reject(ErrCodePolicyConflict, ErrCatUnconfirmed, "pending group changed")
+			return r.Reject(ErrCodePolicyConflict, ErrCatUnconfirmed, "pending group changed")
 		}
 		for key, g := range groups {
 			old := prev[key]
 			guard := c.dns.guards[scopeFor(g.pair[0].Item)]
 			if !guard.Complete || !sameDNSShape(g.pair, old.pair) || !old.safe(local, guard) {
-				return r.reject(ErrCodePolicyConflict, ErrCatUnconfirmed, "pending domain deployment requires inspection")
+				return r.Reject(ErrCodePolicyConflict, ErrCatUnconfirmed, "pending domain deployment requires inspection")
 			}
 		}
-		copyDomainResults(req, prev)
+		copyDomainResults(req, prev, resolved)
 		return true
 	}
 	deny := func() bool {
-		return r.reject("DNS_CHECK_REQUIRED", ErrCatDefiniteNotApplied, "DNS check expired or deployment changed")
+		return r.Reject("DNS_CHECK_REQUIRED", ErrCatDefiniteNotApplied, "DNS check expired or deployment changed")
 	}
 	ref := c.dns.refs[req.ResolutionRef]
 	if ref == nil || ref.instance != c.state.InstanceID || ref.attempt != req.AttemptID || ref.owner.Kind != req.Owner.Kind ||
-		ref.owner.ID != 0 && ref.owner.ID != req.Owner.ID || ref.revision != req.Revision || ref.policy != req.PolicyEpoch ||
+		ref.owner.ID != 0 && ref.owner.ID != req.Owner.ID || ref.revision != req.Revision || ref.policy != req.PolicyEpoch || ref.recovery != req.RecoveryGeneration ||
 		ref.operation != "" && ref.operation != req.OperationID || !ref.expires.After(c.monoNow().Add(defaultCommitSlack)) {
 		return deny()
 	}
@@ -539,8 +554,7 @@ func (c *Coordinator) resolvePlanLocked(req *PlanRequest, activate bool, r *Plan
 		for j, p := range g.pair {
 			if p.Item.Role == "exit" && activate {
 				prepared, ok := c.state.Items[p.Item.ResourceID]
-				if !ok || prepared.State != "prepared" || prepared.Item.Generation != req.Revision || prepared.DNS == nil ||
-					domainShape(prepared.Item) != domainShape(p.Item) || !reflect.DeepEqual(prepared.Item.Targets, checked.pair[j].Item.Targets) {
+				if !ok || !validExitActivation(*req, prepared, p.Item, checked.pair[j].Item) {
 					return deny()
 				}
 			}
@@ -556,11 +570,29 @@ func (c *Coordinator) resolvePlanLocked(req *PlanRequest, activate bool, r *Plan
 		c.dns.guards = map[GuardScope]LoopGuard{}
 	}
 	c.dns.guards[scope] = guard
-	copyDomainResults(req, groups)
+	copyDomainResults(req, groups, resolved)
 	return true
 }
 
-func copyDomainResults(req *PlanRequest, groups map[string]domainGroup) {
+// A standby is still the same confirmed deployment. Replacing an inactive
+// exit cannot consume an ordinary (non-recovery) check or lift an admin fence.
+func validExitActivation(req PlanRequest, old PersistedItem, next, checked PlanItem) bool {
+	if old.DNS == nil || old.Item.Generation != req.Revision || domainShape(old.Item) != domainShape(next) {
+		return false
+	}
+	if old.State == "prepared" {
+		return reflect.DeepEqual(old.Item.Targets, checked.Targets)
+	}
+	if req.Owner.Kind != "chain" || req.ExpectedRevision != req.Revision || req.RecoveryGeneration != req.Revision || old.State != "paused" ||
+		!old.Item.Paused || old.Item.Draining || old.ProtocolFenced || (old.PauseReason != PauseReasonRestartUnverified && old.PauseReason != PauseReasonLeaseExpired) {
+		return false
+	}
+	previous := old.Item
+	previous.Paused = false
+	return ComputePlanDigest([]PlanItem{previous}) == ComputePlanDigest([]PlanItem{next})
+}
+
+func copyDomainResults(req *PlanRequest, groups map[string]domainGroup, resolved map[string]*DNSData) {
 	for i, it := range req.Items {
 		if g, ok := groups[groupName(it)]; ok && domainItem(it) {
 			j := 0
@@ -569,7 +601,7 @@ func copyDomainResults(req *PlanRequest, groups map[string]domainGroup) {
 			}
 			p := clonePersisted(g.pair[j])
 			req.Items[i].Targets = p.Item.Targets
-			req.resolved[it.ResourceID] = p.DNS
+			resolved[it.ResourceID] = p.DNS
 		}
 	}
 }

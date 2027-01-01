@@ -1,7 +1,10 @@
 package main
 
 import (
+	wire "github.com/Toto0912/Flux-chain/shared/protocol"
+
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -85,11 +88,12 @@ func worker(id int, args []string, ctx *context.Context, ret *int) {
 }
 
 func parseFlags() {
-	var printVersion bool
+	var printVersion, auditBackup bool
 
 	flag.Var(&services, "L", "service list")
 	flag.Var(&nodes, "F", "chain node list")
 	flag.StringVar(&cfgFile, "C", "", "configuration file")
+	flag.BoolVar(&auditBackup, "check-backup", false, "verify a stopped node backup in the working directory")
 	flag.BoolVar(&printVersion, "V", false, "print version")
 	flag.StringVar(&outputFormat, "O", "", "output format, one of yaml|json format")
 	flag.BoolVar(&debug, "D", false, "debug mode")
@@ -98,6 +102,17 @@ func parseFlags() {
 	flag.StringVar(&metricsAddr, "metrics", "", "metrics service address")
 	flag.Parse()
 
+	if auditBackup {
+		proof, err := socket.AuditBackup()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err = json.NewEncoder(os.Stdout).Encode(proof); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if printVersion {
 		fmt.Fprintf(os.Stdout, "FluxChain Node %s (GOST %s; %s %s/%s)\n",
 			nodeAgentVersion, version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
@@ -120,15 +135,21 @@ func main() {
 	log := xlogger.NewLogger()
 	logger.SetDefault(log)
 
-	service.SetUseQuerySecret(config.LegacyQuerySecret || os.Getenv("FLUXCHAIN_LEGACY_QUERY_SECRET") == "1")
 	service.SetHTTPReportURL(config.Addr, config.Secret)
 	service.SetProtocolBlock(config.Http, config.Tls, config.Socks)
-	p := &program{startReporter: func() func() {
-		reporter := socket.StartWebSocketReporterWithConfig(config.Addr, config.Secret, config.Http, config.Tls, config.Socks, nodeAgentVersion)
-		return func() { reporter.Stop() }
+	p := &program{startReporter: func(services []string, activate func(wire.Admission) error) func() {
+		reporter := socket.StartWebSocketReporterWithConfig(config.Addr, config.Secret, nodeAgentVersion, services, activate)
+		return reporter.Stop
 	}}
-	if err := svc.Run(p); err != nil {
+	exitOnServiceError(svc.Run(p))
+}
+
+func exitOnServiceError(err error) {
+	if err != nil {
 		logger.Default().Fatal(err)
+		// A disabled logger intentionally ignores Fatal. Service failure
+		// must still be visible to the supervisor.
+		os.Exit(1)
 	}
 }
 

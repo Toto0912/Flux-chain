@@ -2,7 +2,6 @@ package nftforward
 
 import (
 	"errors"
-	"net/netip"
 	"slices"
 	"strconv"
 	"time"
@@ -10,53 +9,10 @@ import (
 
 const defaultDNSSeconds = 300
 
-type RuntimeConfig struct {
-	Schema            int         `json:"schema"`
-	NodeID            int64       `json:"nodeId"`
-	SessionID         string      `json:"sessionId"`
-	ConfigSeq         int64       `json:"configSeq,omitempty"`
-	DNSRefreshSeconds *int        `json:"dnsRefreshSeconds,omitempty"`
-	Guard             *LoopGuard  `json:"loopGuard,omitempty"`
-	Guards            []LoopGuard `json:"loopGuards,omitempty"`
-}
-
-type GuardEndpoint struct {
-	IngressNodeID int64  `json:"ingressNodeId"`
-	Family        int    `json:"family"`
-	IP            string `json:"ip"`
-	Port          int    `json:"port"`
-	Protocol      string `json:"protocol"`
-}
-
-type GuardScope struct {
-	OwnerKind     string `json:"ownerKind"`
-	OwnerID       int64  `json:"ownerId"`
-	DeploymentRef string `json:"deploymentRef"`
-}
-
-type GuardAck struct {
-	GuardScope
-	GuardSeq int64 `json:"guardSeq"`
-}
-
-type LoopGuard struct {
-	GuardAck
-	Complete  bool            `json:"complete"`
-	Endpoints []GuardEndpoint `json:"endpoints"`
-}
-
-type RuntimeAck struct {
-	NodeID            int64      `json:"nodeId"`
-	SessionID         string     `json:"sessionId"`
-	ConfigSeq         int64      `json:"configSeq"`
-	DNSRefreshSeconds int        `json:"dnsRefreshSeconds"`
-	Success           bool       `json:"success"`
-	Persisted         bool       `json:"persisted"`
-	Guards            []GuardAck `json:"guards,omitempty"`
-}
-
-// Accessed under Coordinator.mu. Only the interval survives a control session.
+// Accessed under Coordinator.mu. Guard versions and resolver references are session-specific.
 type domainRuntime struct {
+	permits      func(string, string, string, uint16) bool
+	keys         map[string]string
 	resolver     dnsLookup
 	refs         map[string]*checkedDomains
 	live         map[string]*domainObservation
@@ -122,21 +78,6 @@ func scopeFor(it PlanItem) GuardScope {
 	return GuardScope{it.OwnerKind, it.OwnerID, strconv.FormatInt(it.Generation, 10)}
 }
 
-func (g LoopGuard) valid() bool {
-	if !g.Complete || g.GuardSeq <= 0 || g.OwnerID <= 0 || (g.OwnerKind != "chain" && g.OwnerKind != "forward") ||
-		g.DeploymentRef == "" || len(g.DeploymentRef) > 128 || g.Endpoints == nil || len(g.Endpoints) > 4096 {
-		return false
-	}
-	for _, ep := range g.Endpoints {
-		ip, err := netip.ParseAddr(ep.IP)
-		if err != nil || ip.Zone() != "" || (ep.Family != 4 && ep.Family != 6) || ip.Unmap().Is4() != (ep.Family == 4) ||
-			ep.IngressNodeID <= 0 || ep.Port < 1 || ep.Port > 65535 || (ep.Protocol != "tcp" && ep.Protocol != "udp") {
-			return false
-		}
-	}
-	return true
-}
-
 func (c *Coordinator) UpdateRuntimeConfig(req RuntimeConfig) (RuntimeAck, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -153,7 +94,7 @@ func (c *Coordinator) UpdateRuntimeConfig(req RuntimeConfig) (RuntimeAck, error)
 	seen := make(map[GuardScope]bool, len(req.Guards))
 	for _, g := range req.Guards {
 		prev := c.dns.guards[g.GuardScope]
-		if !g.valid() || seen[g.GuardScope] || g.GuardSeq < prev.GuardSeq || (g.GuardSeq == prev.GuardSeq && !slices.Equal(g.Endpoints, prev.Endpoints)) {
+		if !g.Valid() || seen[g.GuardScope] || g.GuardSeq < prev.GuardSeq || (g.GuardSeq == prev.GuardSeq && !slices.Equal(g.Endpoints, prev.Endpoints)) {
 			return ack, errors.New("invalid or stale loop guard")
 		}
 		seen[g.GuardScope] = true
@@ -196,6 +137,31 @@ func (c *Coordinator) UpdateRuntimeConfig(req RuntimeConfig) (RuntimeAck, error)
 		ack.Guards = append(ack.Guards, g.GuardAck)
 	}
 	if len(req.Guards) > 0 {
+		if c.unified {
+			next := cloneLocalState(c.state)
+			changed := false
+			for id, pi := range next.Items {
+				if pi.DNS == nil || !seen[scopeFor(pi.Item)] {
+					continue
+				}
+				guard := c.dns.guards[scopeFor(pi.Item)]
+				if pi.Loop != nil && pi.Loop.Complete == guard.Complete && slices.Equal(pi.Loop.Endpoints, guard.Endpoints) {
+					continue
+				}
+				pi.Loop = &guard
+				next.Items[id] = pi
+				changed = true
+			}
+			if changed {
+				next.SnapshotGen++
+				c.state = next
+				if e := c.saveDNSLocked(next); e != nil {
+					c.checkpointDirty = true
+					_ = c.reviewAddressesLocked()
+					return ack, e
+				}
+			}
+		}
 		if err := c.reviewAddressesLocked(); err != nil {
 			return ack, err
 		}
@@ -213,4 +179,49 @@ func (c *Coordinator) UpdateRuntimeConfig(req RuntimeConfig) (RuntimeAck, error)
 	ack.Success, ack.Persisted = true, true
 	c.dns.notify()
 	return ack, nil
+}
+
+func (c *Coordinator) BindDomainPermit(permit func(string, string, string, uint16) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dns.permits = permit
+}
+func (c *Coordinator) savedGuardsLocked() {
+	if !c.unified {
+		return
+	}
+	for _, p := range c.state.Items {
+		if p.DNS == nil || p.Loop == nil || !p.Loop.Complete || p.Loop.GuardScope != scopeFor(p.Item) {
+			continue
+		}
+		if c.dns.guards == nil {
+			c.dns.guards = map[GuardScope]LoopGuard{}
+		}
+		g := *p.Loop
+		// A new authenticated connection starts its own guard sequence.
+		g.GuardSeq = 0
+		if _, ok := c.dns.guards[g.GuardScope]; !ok {
+			c.dns.guards[g.GuardScope] = g
+		}
+	}
+}
+func (c *Coordinator) rememberPairLocked(key, step string, pair [2]PersistedItem) {
+	c.liveSteps[key] = step
+	if pair[0].DNS == nil {
+		return
+	}
+	if c.dns.keys == nil {
+		c.dns.keys = map[string]string{}
+	}
+	for _, p := range pair {
+		c.dns.keys[p.Item.ResourceID] = key
+	}
+	c.dns.notify()
+}
+func (c *Coordinator) authorizedDNSLocked(p PersistedItem) bool {
+	if !c.unified {
+		return c.sessionID != ""
+	}
+	key := c.dns.keys[p.Item.ResourceID]
+	return key != "" && c.dns.permits != nil && c.dns.permits(key, c.liveSteps[key], p.Item.ResourceID, p.Token)
 }

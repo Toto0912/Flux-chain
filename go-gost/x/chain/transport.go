@@ -100,7 +100,8 @@ func (tr *Transport) Options() *chain.TransportOptions {
 }
 
 func (tr *Transport) Copy() chain.Transporter {
-	tr2 := &Transport{}
-	*tr2 = *tr
-	return tr
+	// Multiplexed routes set a different predecessor on each dial.
+	// Share the dialer and connector, never the per-route options.
+	cp := *tr
+	return &cp
 }

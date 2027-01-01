@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"sync"
+	"syscall"
 
 	"github.com/go-gost/core/common/bufpool"
 	mdata "github.com/go-gost/core/metadata"
@@ -117,6 +118,25 @@ func (c *udpConn) Write(b []byte) (n int, err error) {
 	return c.Conn.Write(b)
 }
 
+// Preserve the relay diagnostic text for users, but let probes tell
+// explicit data-plane failures apart from authentication and I/O errors.
+type statusError struct {
+	status uint8
+}
+
+func (e statusError) Error() string {
+	return fmt.Sprintf("%d %s", e.status, xrelay.StatusText(e.status))
+}
+func (e statusError) Unwrap() error {
+	switch e.status {
+	case relay.StatusNetworkUnreachable:
+		return syscall.ENETUNREACH
+	case relay.StatusHostUnreachable:
+		return syscall.EHOSTUNREACH
+	}
+	return nil
+}
+
 func readResponse(r io.Reader) (err error) {
 	resp := relay.Response{}
 	_, err = resp.ReadFrom(r)
@@ -130,7 +150,7 @@ func readResponse(r io.Reader) (err error) {
 	}
 
 	if resp.Status != relay.StatusOK {
-		err = fmt.Errorf("%d %s", resp.Status, xrelay.StatusText(resp.Status))
+		err = statusError{resp.Status}
 		return
 	}
 	return nil

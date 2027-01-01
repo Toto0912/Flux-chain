@@ -2,19 +2,16 @@ package recorder
 
 import (
 	"crypto/tls"
-	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/go-gost/core/logger"
 	"github.com/go-gost/core/recorder"
 	"github.com/go-gost/x/config"
+	"github.com/go-gost/x/config/parsing"
 	"github.com/go-gost/x/internal/plugin"
 	xrecorder "github.com/go-gost/x/recorder"
 	recorder_plugin "github.com/go-gost/x/recorder/plugin"
-	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 type discardCloser struct{}
@@ -22,7 +19,28 @@ type discardCloser struct{}
 func (discardCloser) Write(p []byte) (n int, err error) { return len(p), nil }
 func (discardCloser) Close() error                      { return nil }
 
-func ParseRecorder(cfg *config.RecorderConfig) (r recorder.Recorder) {
+func ParseRecorder(cfg *config.RecorderConfig) recorder.Recorder {
+	r, err := Prepare(cfg)
+	if err != nil && logger.Default() != nil {
+		logger.Default().Warn(err)
+	}
+	return r
+}
+
+// Preserve the discard fallback at startup, but expose open errors so a
+// failed hot reload can keep the previous recorder.
+func Prepare(cfg *config.RecorderConfig) (recorder.Recorder, error) {
+	if cfg != nil && cfg.Plugin == nil && cfg.File != nil && cfg.File.Path != "" {
+		f, err := parsing.AcquireLogFile(cfg.File.Path, cfg.File.Rotation)
+		if err != nil {
+			f = discardCloser{}
+		}
+		return xrecorder.FileRecorder(f, xrecorder.SepRecorderOption(cfg.File.Sep)), err
+	}
+	return parseRemote(cfg), nil
+}
+
+func parseRemote(cfg *config.RecorderConfig) (r recorder.Recorder) {
 	if cfg == nil {
 		return nil
 	}
@@ -49,31 +67,6 @@ func ParseRecorder(cfg *config.RecorderConfig) (r recorder.Recorder) {
 				plugin.TLSConfigOption(tlsCfg),
 			)
 		}
-	}
-
-	if cfg.File != nil && cfg.File.Path != "" {
-		var out io.WriteCloser = discardCloser{}
-
-		if cfg.File.Rotation != nil {
-			out = &lumberjack.Logger{
-				Filename:   cfg.File.Path,
-				MaxSize:    cfg.File.Rotation.MaxSize,
-				MaxAge:     cfg.File.Rotation.MaxAge,
-				MaxBackups: cfg.File.Rotation.MaxBackups,
-				LocalTime:  cfg.File.Rotation.LocalTime,
-				Compress:   cfg.File.Rotation.Compress,
-			}
-		} else {
-			os.MkdirAll(filepath.Dir(cfg.File.Path), 0755)
-			f, err := os.OpenFile(cfg.File.Path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
-			if err != nil {
-				logger.Default().Warn(err)
-			} else {
-				out = f
-			}
-		}
-
-		return xrecorder.FileRecorder(out, xrecorder.SepRecorderOption(cfg.File.Sep))
 	}
 
 	if cfg.TCP != nil && cfg.TCP.Addr != "" {

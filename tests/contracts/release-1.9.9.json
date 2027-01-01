@@ -1,0 +1,15 @@
+{
+  "assets": {
+    "fluxchain-images-amd64-v1.9.9.tar.gz": "67f5ac3950e0d4232532bfb2af0c01f7dc1ab5f71c581a8fb114527228997126",
+    "fluxchain-offline-amd64-v1.9.9.tar.gz": "f8b707aa6ee0995e45c89bf125bc45176bc0611c64368b2d1c959eb6cf51761f",
+    "fluxchain-panel-v1.9.9.tar.gz": "32c9b077470aff72315b3aad3c29607cb225b1db086a30a01237a1f8c3ad756f",
+    "gost-linux-amd64": "b6a02ec79bc531847ac3ca698f54c974c5025046a88c55dfe4b123e1e223b3c7",
+    "gost-linux-arm64": "6b02df8addfd2e282cfa5690b79eeaa99f9d2dee6fb2d0d539296022fc2e06e6",
+    "install.sh": "aca4113b316a1f80e277c4cca9305c514d717513d898bce1a0909ac3c3a6120e",
+    "panel_install.sh": "27f159dd505131365ad9788dc04102b7ddceed6d10ae4fbef1ea7a5d4669ff81"
+  },
+  "linux_amd64_configs": {
+    "backend": "d17001af05be34dffd0cfb37885d5944a2024ae4fde97580398c447434550c2e",
+    "frontend": "4533025bc104d9dd608c6bd75a8903c1562ec5a52e0892019b42a1324fc9fb47"
+  }
+}

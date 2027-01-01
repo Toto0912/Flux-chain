@@ -226,11 +226,7 @@ func (r *batchRunner) updateLeaseGrants(s, dropSet *nftables.Set, del []nftables
 				}
 				sec := la.Seconds
 				if !la.Grant.MonoDeadline.IsZero() {
-					rem := la.Grant.MonoDeadline.Sub(now) - r.commitSlack
-					sec = int(rem / time.Second)
-					if la.Grant.MaxSec > 0 && sec > la.Grant.MaxSec {
-						sec = la.Grant.MaxSec
-					}
+					sec = la.Grant.usableSeconds(now, r.commitSlack)
 					if sec < 1 {
 						r.appliedLeases[la.Token] = 0
 						r.overrunDrops = append(r.overrunDrops, la.Token)

@@ -6,17 +6,49 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"time"
 
 	ct "github.com/florianl/go-conntrack"
 	"golang.org/x/sys/unix"
 )
 
-func listConntrack(ctx context.Context) ([]ConntrackFlow, error) {
+// Each call owns a netlink socket. Interrupt the blocking receive directly
+// instead of leaving a Dump goroutine behind when its caller goes away.
+func openConntrack(ctx context.Context) (*ct.Nfct, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	nfct, err := ct.Open(&ct.Config{})
+	if err != nil {
+		return nil, nil, err
+	}
+	until, ok := ctx.Deadline()
+	if !ok {
+		until = time.Now().Add(10 * time.Second)
+	}
+	if err = nfct.Con.SetDeadline(until); err != nil {
+		nfct.Close()
+		return nil, nil, err
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = nfct.Con.SetDeadline(time.Now())
+	})
+	return nfct, func() {
+		if !stop() {
+			<-done
+		}
+		_ = nfct.Close()
+	}, nil
+}
+
+func listConntrack(ctx context.Context) ([]ConntrackFlow, error) {
+	nfct, closeConn, err := openConntrack(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer nfct.Close()
+	defer closeConn()
 
 	var result []ConntrackFlow
 	for _, fam := range []ct.Family{ct.IPv4, ct.IPv6} {
@@ -24,6 +56,9 @@ func listConntrack(ctx context.Context) ([]ConntrackFlow, error) {
 			return nil, err
 		}
 		sessions, err := nfct.Dump(ct.Conntrack, fam)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if fam == ct.IPv6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP)) {
 			continue
 		}
@@ -31,6 +66,9 @@ func listConntrack(ctx context.Context) ([]ConntrackFlow, error) {
 			return nil, err
 		}
 		for _, s := range sessions {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if s.Mark == nil || (s.Zone != nil && *s.Zone != 0) {
 				continue
 			}
@@ -81,11 +119,11 @@ func listConntrack(ctx context.Context) ([]ConntrackFlow, error) {
 // Dump each affected family once. Only exact tuples of the requested tokens
 // in the default zone are eligible for deletion.
 func deleteConntrackByTuple(ctx context.Context, items map[uint16]PlanItem) error {
-	nfct, err := ct.Open(&ct.Config{})
+	nfct, closeConn, err := openConntrack(ctx)
 	if err != nil {
 		return err
 	}
-	defer nfct.Close()
+	defer closeConn()
 
 	families := make(map[int]ct.Family)
 	for _, it := range items {
@@ -103,6 +141,9 @@ func deleteConntrackByTuple(ctx context.Context, items map[uint16]PlanItem) erro
 			return err
 		}
 		sessions, err := nfct.Dump(ct.Conntrack, fam)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return err
 		}

@@ -3,6 +3,7 @@ package socket
 import (
 	"errors"
 	"fmt"
+	"github.com/Toto0912/Flux-chain/shared/protocol/gost"
 	"strings"
 
 	"github.com/go-gost/x/config"
@@ -13,9 +14,7 @@ import (
 type createAutherRequest struct {
 	Data config.AutherConfig `json:"data"`
 }
-type deleteAutherRequest struct {
-	Auther string `json:"auther"`
-}
+type deleteAutherRequest = gost.DeleteAutherRequest
 
 func createAuther(req createAutherRequest) error {
 	name := strings.TrimSpace(req.Data.Name)

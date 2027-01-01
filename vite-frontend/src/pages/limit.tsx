@@ -1,4 +1,6 @@
-import { useState, useEffect } from "react";
+import { editFields, useEditSession } from "@/hooks/use-edit-session";
+import { JwtUtil } from "@/utils/jwt";
+import { useState, useEffect, useRef } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
 import { Input } from "@heroui/input";
@@ -42,10 +44,37 @@ interface SpeedLimitForm {
   status: number;
 }
 
-export default function LimitPage() {
+type PendingCreate = { requestId: string; form: SpeedLimitForm };
+
+function requestId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+}
+
+function limitFields(rule: SpeedLimitForm) {
+  return { name: rule.name.trim(), speed: rule.speed, tunnelId: rule.tunnelId };
+}
+
+export default function LimitPage({ Layout }: { Layout: React.ComponentType<{ children: React.ReactNode }> }) {
+  const editor = useEditSession<SpeedLimitRule | null>();
+  const closeEditor = () => {
+    editor.reset();
+    setModalOpen(false);
+  };
+  const draftKey = `limit-create-${JwtUtil.getUserIdFromToken()}`;
+  const sending = useRef(false);
+  const [pending, setPending] = useState<PendingCreate | null>(() => {
+    try { return JSON.parse(sessionStorage.getItem(draftKey) || 'null'); }
+    catch { return null; }
+  });
+  const savePending = (intent: PendingCreate | null) => {
+    setPending(intent);
+    if (intent) sessionStorage.setItem(draftKey, JSON.stringify(intent));
+    else sessionStorage.removeItem(draftKey);
+  };
   const [loading, setLoading] = useState(true);
   const [rules, setRules] = useState<SpeedLimitRule[]>([]);
   const [tunnels, setTunnels] = useState<Tunnel[]>([]);
+  const [tunnelLoadFailed, setTunnelLoadFailed] = useState(false);
   
   // 模态框状态
   const [modalOpen, setModalOpen] = useState(false);
@@ -71,31 +100,56 @@ export default function LimitPage() {
     loadData();
   }, []);
 
-  // 加载所有数据
-  const loadData = async () => {
-    setLoading(true);
+  const opened = editor.ref.current?.original;
+  const rebinding = !!opened && form.tunnelId !== null && form.tunnelId !== opened.tunnelId;
+  const targetBlocked = isEdit && (!form.tunnelId || (rebinding && tunnelLoadFailed));
+  const tunnelRead = useRef(0);
+
+  const refreshTunnels = async () => {
+    const session = editor.ref.current;
+    const read = ++tunnelRead.current;
+    const current = () => read === tunnelRead.current && session === editor.ref.current;
     try {
-      const [rulesRes, tunnelsRes] = await Promise.all([
-        getSpeedLimitList(),
-        getTunnelList()
-      ]);
+      const res = await getTunnelList();
+      if (!current()) return;
+      if (res.code === 0 && Array.isArray(res.data)) {
+        const options: Tunnel[] = res.data;
+        // A refreshed label is not consent to move the rule to a renamed target.
+        const invalidTarget = !!session && rebinding && !options.some(t => t.id === form.tunnelId && t.name === form.tunnelName);
+        if (invalidTarget) {
+          setForm(prev => ({ ...prev, tunnelId: null, tunnelName: '' }));
+          setErrors(prev => ({ ...prev, tunnelId: '目标隧道已更名或移除，请重新选择' }));
+        }
+        setTunnels(options);
+        setTunnelLoadFailed(false);
+        return invalidTarget;
+      }
+    } catch {
+      // Keep the draft and let the administrator retry the list only.
+    }
+    if (!current()) return;
+    setTunnels([]);
+    setTunnelLoadFailed(true);
+  };
+
+  // 加载所有数据
+  const loadData = async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const [rulesRes, invalidTarget] = await Promise.all([getSpeedLimitList(), refreshTunnels()]);
       
       if (rulesRes.code === 0) {
         setRules(rulesRes.data || []);
       } else {
         toast.error(rulesRes.msg || '获取限速规则失败');
       }
-      
-      if (tunnelsRes.code === 0) {
-        setTunnels(tunnelsRes.data || []);
-      } else {
-        console.warn('获取隧道列表失败:', tunnelsRes.msg);
-      }
+      return invalidTarget;
+
     } catch (error) {
       console.error('加载数据失败:', error);
       toast.error('加载数据失败');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -109,8 +163,8 @@ export default function LimitPage() {
       newErrors.name = '规则名称长度应在2-50个字符之间';
     }
     
-    if (!form.speed || form.speed < 1) {
-      newErrors.speed = '请输入有效的速度限制（≥1 Mbps）';
+    if (!Number.isInteger(form.speed) || form.speed < 1 || form.speed > 2147483647) {
+      newErrors.speed = '速度限制须为 1 至 2147483647 之间的整数（Mbps）';
     }
     
     if (!form.tunnelId) {
@@ -123,6 +177,9 @@ export default function LimitPage() {
 
   // 新增规则
   const handleAdd = () => {
+    if (sending.current) return;
+    editor.open(null);
+    savePending(null);
     setIsEdit(false);
     setForm({
       name: '',
@@ -137,6 +194,8 @@ export default function LimitPage() {
 
   // 编辑规则
   const handleEdit = (rule: SpeedLimitRule) => {
+    if (sending.current) return;
+    editor.open({ ...rule });
     setIsEdit(true);
     setForm({
       id: rule.id,
@@ -163,8 +222,9 @@ export default function LimitPage() {
     setDeleteLoading(true);
     try {
       const res = await deleteSpeedLimit(ruleToDelete.id);
-      if (res.code === 0) {
-        toast.success('删除成功');
+      if (res.code === 0 || res.code === 1) {
+        if (res.code === 1) toast(res.msg || '已删除，节点限速待清理');
+        else toast.success('删除成功');
         setDeleteModalOpen(false);
         loadData();
       } else {
@@ -178,57 +238,100 @@ export default function LimitPage() {
     }
   };
 
-  // 提交表单
-  const handleSubmit = async () => {
-    if (!validateForm()) return;
-    
+  const submit = async (perform: () => ReturnType<typeof updateSpeedLimit>, creating?: PendingCreate) => {
+    const session = editor.ref.current;
+    if (sending.current || (session && !editor.start(session))) return;
+    sending.current = true;
     setSubmitLoading(true);
     try {
-      let res;
-      if (isEdit) {
-        res = await updateSpeedLimit(form);
+      const res = await perform();
+      if (session !== editor.ref.current) return;
+      // An older page's response cannot settle a newer create request.
+      if (creating && JSON.parse(sessionStorage.getItem(draftKey) || 'null')?.requestId !== creating.requestId) return;
+      if (res.code === 0 || (res.code === 1 && res.data?.id)) {
+        if (creating) savePending(null);
+        if (session) closeEditor();
+        if (res.code === 1) toast(res.msg || '已保存，节点限速待同步');
+        else toast.success(creating ? '创建成功' : session ? '保存成功' : '已同步');
+        await loadData();
+      } else if (creating && res.code === -1 && res.data?.createState === 'rejected'
+        && res.data.requestId === creating.requestId) {
+        savePending(null);
+        toast.error(res.msg || '创建失败，请检查输入');
+        if (res.data.refreshTunnels) {
+          setForm(prev => ({ ...prev, tunnelId: null, tunnelName: '' }));
+          setTunnels([]);
+          await refreshTunnels();
+        }
       } else {
-        const { id, ...createData } = form;
-        res = await createSpeedLimit(createData);
-      }
-      
-      if (res.code === 0) {
-        toast.success(isEdit ? '修改成功' : '创建成功');
-        setModalOpen(false);
-        loadData();
-      } else {
+        // Deleted targets return -1. Refresh without replacing the editor's baseline.
+        if (session?.original && (res.code === 409 || (rebinding && res.code === -1 && !res.transportError))) {
+          if (await loadData(true)) return; // The selection now has an inline explanation.
+        }
         toast.error(res.msg || '操作失败');
       }
-    } catch (error) {
-      console.error('提交失败:', error);
-      toast.error('操作失败');
+    } catch {
+      toast.error(creating ? '创建结果待核实，可重试原请求' : '操作失败');
     } finally {
+      if (session) editor.finish(session);
+      sending.current = false;
       setSubmitLoading(false);
     }
   };
 
-  if (loading) {
-    return (
-      
-        <div className="flex items-center justify-center h-64">
-          <div className="flex items-center gap-3">
-            <Spinner size="sm" />
-            <span className="text-default-600">正在加载...</span>
-          </div>
-        </div>
-      
-    );
-  }
+  const submitCreate = (intent: PendingCreate) => {
+    const { id: _id, ...data } = intent.form;
+    return submit(() => createSpeedLimit({ ...data, requestId: intent.requestId }), intent);
+  };
 
-  return (
-    
+  const retryLimit = (id: number) => submit(() => updateSpeedLimit({ id, retry: true }));
+
+  const handleSubmit = () => {
+    if (sending.current || targetBlocked || !validateForm()) return;
+    if (isEdit) {
+      const original = editor.ref.current?.original;
+      if (!original?.id || original.id !== form.id) return;
+      const id = original.id;
+      const patch = editFields<unknown>(limitFields(original), limitFields(form));
+      if (!Object.keys(patch.changes).length) {
+        toast('没有需要保存的修改');
+        return;
+      }
+      return submit(() => updateSpeedLimit({
+        id, ...patch,
+        ...('speed' in patch.changes ? { expectedTunnelId: original.tunnelId } : {}),
+        ...('tunnelId' in patch.changes ? { expectedTunnelName: form.tunnelName } : {}),
+      }));
+    }
+    if (pending && JSON.stringify(pending.form) !== JSON.stringify(form)) {
+      toast.error('上次创建结果待核实，请先核实或关闭后重新新增');
+      return;
+    }
+    const intent = pending || { requestId: requestId(), form };
+    savePending(intent);
+    return submitCreate(intent);
+  };
+
+  const latest = opened && rules.find(rule => rule.id === opened.id);
+
+  const content = loading ? (
+      <div className="flex items-center justify-center h-64">
+        <div className="flex items-center gap-3">
+          <Spinner size="sm" />
+          <span className="text-default-600">正在加载...</span>
+        </div>
+      </div>
+  ) : (
       <div className="px-3 lg:px-6 py-8">
         {/* 页面头部 */}
         <div className="flex items-center justify-between mb-6">
         <div className="flex-1">
         </div>
 
+        {pending && <Button size="sm" variant="flat" color="warning" isDisabled={submitLoading}
+          onPress={() => submitCreate(pending)}>核实上次创建</Button>}
         <Button
+              isDisabled={submitLoading}
               size="sm"
               variant="flat"
               color="primary"
@@ -254,7 +357,7 @@ export default function LimitPage() {
                       variant="flat" 
                       size="sm"
                     >
-                      {rule.status === 1 ? '运行' : '异常'}
+                      {rule.status === 1 ? '已同步' : '待同步'}
                     </Chip>
                   </div>
                 </CardHeader>
@@ -279,10 +382,15 @@ export default function LimitPage() {
                   </div>
                   
                   <div className="flex gap-2 mt-4">
+                    {rule.status !== 1 && (
+                      <Button size="sm" variant="flat" color="warning" isDisabled={submitLoading}
+                        onPress={() => retryLimit(rule.id)}>重试同步</Button>
+                    )}
                     <Button
                       size="sm"
                       variant="flat"
                       color="primary"
+                      isDisabled={submitLoading}
                       onPress={() => handleEdit(rule)}
                       className="flex-1"
                       startContent={
@@ -331,11 +439,17 @@ export default function LimitPage() {
             </CardBody>
           </Card>
         )}
+      </div>
+  );
+
+  return (
+      <>
+        <Layout>{content}</Layout>
 
         {/* 新增/编辑模态框 */}
         <Modal 
           isOpen={modalOpen}
-          onOpenChange={setModalOpen}
+          {...editor.modal(closeEditor)}
           size="2xl"
         scrollBehavior="outside"
         backdrop="blur"
@@ -352,7 +466,12 @@ export default function LimitPage() {
                     {isEdit ? '修改现有限速规则的配置信息' : '创建新的限速规则并绑定到隧道'}
                   </p>
                 </ModalHeader>
-                <ModalBody>
+                <ModalBody {...editor.fieldProps}>
+                  {latest && (latest.tunnelId !== opened.tunnelId || latest.speed !== opened.speed) && (
+                    <p role="alert" className="break-words text-sm text-warning-700 dark:text-warning-400">
+                      当前绑定「{latest.tunnelName}」（#{latest.tunnelId}），限速 {latest.speed} Mbps。草稿已保留，请核对后重新打开编辑。
+                    </p>
+                  )}
                   <div className="space-y-4">
                     <Input
                       label="规则名称"
@@ -369,7 +488,10 @@ export default function LimitPage() {
                       placeholder="请输入速度限制"
                       type="number"
                       value={form.speed.toString()}
-                      onChange={(e) => setForm(prev => ({ ...prev, speed: parseInt(e.target.value) || 0 }))}
+                      min={1}
+                      max={2147483647}
+                      step={1}
+                      onValueChange={(value) => setForm(prev => ({ ...prev, speed: Number(value) }))}
                       isInvalid={!!errors.speed}
                       errorMessage={errors.speed}
                       variant="bordered"
@@ -382,24 +504,13 @@ export default function LimitPage() {
                     
                     <Select
                       label="绑定隧道"
+                      isDisabled={submitLoading || tunnelLoadFailed}
                       placeholder="请选择要绑定的隧道"
-                      selectedKeys={form.tunnelId ? [form.tunnelId.toString()] : []}
+                      selectedKeys={form.tunnelId && !tunnelLoadFailed ? [form.tunnelId.toString()] : []}
                       onSelectionChange={(keys) => {
-                        const selectedKey = Array.from(keys)[0] as string;
-                        if (selectedKey) {
-                          const selectedTunnel = tunnels.find(tunnel => tunnel.id === parseInt(selectedKey));
-                          setForm(prev => ({ 
-                            ...prev, 
-                            tunnelId: parseInt(selectedKey),
-                            tunnelName: selectedTunnel?.name || ''
-                          }));
-                        } else {
-                          setForm(prev => ({ 
-                            ...prev, 
-                            tunnelId: null,
-                            tunnelName: ''
-                          }));
-                        }
+                        const target = tunnels.find(t => t.id === Number(Array.from(keys)[0]));
+                        setForm(prev => ({ ...prev, tunnelId: target?.id ?? null, tunnelName: target?.name ?? '' }));
+                        setErrors(prev => ({ ...prev, tunnelId: '' }));
                       }}
                       isInvalid={!!errors.tunnelId}
                       errorMessage={errors.tunnelId}
@@ -411,15 +522,21 @@ export default function LimitPage() {
                         </SelectItem>
                       ))}
                     </Select>
+                    {tunnelLoadFailed && (
+                      <Button size="sm" variant="flat" isDisabled={submitLoading} onPress={refreshTunnels}>
+                        重新加载隧道
+                      </Button>
+                    )}
                   </div>
                 </ModalBody>
                 <ModalFooter>
-                  <Button variant="light" onPress={onClose}>
+                  <Button variant="light" onPress={onClose} isDisabled={submitLoading}>
                     取消
                   </Button>
                   <Button 
                     color="primary" 
                     onPress={handleSubmit}
+                    isDisabled={targetBlocked}
                     isLoading={submitLoading}
                   >
                     {isEdit ? '保存修改' : '创建规则'}
@@ -469,7 +586,6 @@ export default function LimitPage() {
             )}
           </ModalContent>
         </Modal>
-      </div>
-    
+      </>
   );
 } 

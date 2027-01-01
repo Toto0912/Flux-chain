@@ -6,7 +6,18 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+import subprocess
+
+if "FC_V199_ROOT" in os.environ:
+    ROOT = Path(os.environ["FC_V199_ROOT"]).resolve()
+else:
+    fixture = tempfile.TemporaryDirectory()
+    ROOT = Path(fixture.name)
+    repo = Path(__file__).resolve().parents[1]
+    for name in ("VERSION", "panel_install.sh", "install.sh", "docker-compose-v4.yml"):
+        (ROOT / name).write_bytes(subprocess.check_output(
+            ["git", "show", "v1.9.9:" + name], cwd=repo))
+assert (ROOT / "VERSION").read_text().strip() == "1.9.9"
 
 HARNESS = r"""
 set -eu

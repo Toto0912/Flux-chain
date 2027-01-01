@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/go-gost/core/limiter"
@@ -68,7 +69,7 @@ func (l *tlsListener) Init(md md.Metadata) (err error) {
 	ln = limiter_wrapper.WrapListener(l.options.Service, ln, l.options.TrafficLimiter)
 	ln = climiter.WrapListener(l.options.ConnLimiter, ln)
 
-	l.ln = newSilentTLSListener(ln, l.options.TLSConfig, l.logger)
+	l.ln = newSilentTLSListener(ln, l.options.TLSConfig)
 
 	return
 }
@@ -100,44 +101,96 @@ func (l *tlsListener) Close() error {
 	return l.ln.Close()
 }
 
-// silentTLSListener 是一个自定义的TLS监听器，对非TLS连接静默处理
+// Limit concurrent handshakes per listener. A slow client must not hold up
+// the next Accept, and closing the listener must interrupt unfinished handshakes.
+const maxHandshakes = 64
+
+type acceptResult struct {
+	conn net.Conn
+	err  error
+}
+
 type silentTLSListener struct {
 	net.Listener
 	config *tls.Config
-	logger logger.Logger
+	ctx    context.Context
+	cancel context.CancelFunc
+	start  sync.Once
+	ready  chan acceptResult
 }
 
-func newSilentTLSListener(inner net.Listener, config *tls.Config, logger logger.Logger) net.Listener {
+func newSilentTLSListener(inner net.Listener, config *tls.Config) net.Listener {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &silentTLSListener{
-		Listener: inner,
-		config:   config,
-		logger:   logger,
+		Listener: inner, config: config, ctx: ctx, cancel: cancel,
+		ready: make(chan acceptResult),
 	}
 }
 
+func (l *silentTLSListener) Close() error {
+	l.cancel()
+	return l.Listener.Close()
+}
+
 func (l *silentTLSListener) Accept() (net.Conn, error) {
+	l.start.Do(func() { go l.serve() })
+	r, ok := <-l.ready
+	if !ok || l.ctx.Err() != nil {
+		if r.conn != nil {
+			_ = r.conn.Close()
+		}
+		return nil, net.ErrClosed
+	}
+	return r.conn, r.err
+}
+
+func (l *silentTLSListener) serve() {
+	var wg sync.WaitGroup
+	defer close(l.ready)
+	defer wg.Wait()
+	slots := make(chan struct{}, maxHandshakes)
 	for {
+		select {
+		case <-l.ctx.Done():
+			return
+		case slots <- struct{}{}:
+		}
 		conn, err := l.Listener.Accept()
 		if err != nil {
-			return nil, err
+			<-slots
+			ne, temporary := err.(net.Error)
+			temporary = temporary && ne.Temporary()
+			if !temporary {
+				wg.Wait()
+			}
+			select {
+			case l.ready <- acceptResult{err: err}:
+			case <-l.ctx.Done():
+				return
+			}
+			if !temporary {
+				return
+			}
+			continue
 		}
-
-		// 创建TLS连接
-		tlsConn := tls.Server(conn, l.config)
-
-		// 设置握手超时
-		tlsConn.SetDeadline(time.Now().Add(10 * time.Second))
-
-		// 尝试TLS握手
-		if err := tlsConn.Handshake(); err != nil {
-
-			conn.Close()
-			continue // 继续接受下一个连接
-		}
-
-		// 清除超时设置
-		tlsConn.SetDeadline(time.Time{})
-
-		return tlsConn, nil
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			c := tls.Server(conn, l.config)
+			ctx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
+			err := c.HandshakeContext(ctx)
+			cancel()
+			if err != nil {
+				_ = conn.Close()
+				return
+			}
+			// Ownership passes to Accept only after a successful handshake.
+			select {
+			case l.ready <- acceptResult{conn: c}:
+			case <-l.ctx.Done():
+				_ = conn.Close()
+			}
+		}()
 	}
 }

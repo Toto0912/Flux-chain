@@ -8,7 +8,6 @@ import (
 )
 
 const (
-	dialTimeout          = "dialTimeout"
 	defaultAuthorizePath = "/authorize"
 	defaultPushPath      = "/push"
 	defaultPullPath      = "/pull"

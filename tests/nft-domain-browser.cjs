@@ -14,17 +14,25 @@ const start = require("./segmented-topology.cjs");
     const origin = "http://127.0.0.1:" + server.address().port;
     const ok = (route, data) => route.fulfill({ json: { code: 0, data } });
     let saved, readFailure = false;
-    const config = { app_name: "FluxChain", nft_dns_refresh_interval: "60", nftDnsPending: "false" };
+    const config = { app_name: "FluxChain", nft_dns_refresh_interval: "60", nftDnsPending: "false",
+      node_offline_authority_hours: "6", node_offline_unconfirmed_mib: "128", protectionRevision: "1" };
+    let protection;
+    await page.route("**/config/protection", r => ok(r, protection ?? {}));
     await page.route("**/config/list", r => readFailure ?
       r.fulfill({json:{code:1,msg:"unavailable"}}) : ok(r, config));
     await page.route("**/config/update", r => {
       saved = r.request().postDataJSON();
-      Object.assign(config, saved, { nftDnsPending: "true" });
+      Object.assign(config, saved.changes, { nftDnsPending: "true" });
       return ok(r, {});
     });
     await page.goto(origin + "/config");
     const interval = page.getByLabel("DNS 刷新时间（秒）", { exact: true });
     assert.equal(await interval.inputValue(), "60");
+    const policyProgress = page.getByTestId("protection-progress");
+    await policyProgress.getByText("暂时无法核实同步结果").waitFor();
+    protection = { policy: { revision: 1, hours: 6, mib: 128 }, total: 2, pending: [] };
+    await policyProgress.getByRole("button", { name: "刷新保护设置" }).click();
+    await policyProgress.getByText(/全部适用节点已确认/).waitFor();
     const save = page.getByRole("button", { name: "保存配置", exact: true });
     await interval.fill(" 60 ");
     assert(await save.isDisabled());
@@ -35,7 +43,7 @@ const start = require("./segmented-topology.cjs");
     await interval.fill("");
     await save.click();
     await page.getByText("配置保存成功").first().waitFor();
-    assert.deepEqual(saved, { nft_dns_refresh_interval: "" });
+    assert.deepEqual(saved, { original: { nft_dns_refresh_interval: "60" }, changes: { nft_dns_refresh_interval: "" } });
     const pending = page.getByText(/部分节点待同步/);
     await pending.waitFor();
     config.nft_dns_refresh_interval = "75"; // another tab
@@ -45,7 +53,7 @@ const start = require("./segmented-topology.cjs");
     await name.fill("New Name");
     await save.click();
     await page.waitForFunction(() => document.querySelector('input[placeholder="300"]')?.value === "75");
-    assert.deepEqual(saved, { app_name: "New Name" });
+    assert.deepEqual(saved, { original: { app_name: "FluxChain" }, changes: { app_name: "New Name" } });
     assert(await pending.isVisible());
     await name.fill("Unsubmitted");
     config.nftDnsPending = "false";
@@ -58,10 +66,10 @@ const start = require("./segmented-topology.cjs");
     readFailure = false;
     await page.getByRole("button", { name:"刷新同步状态" }).click();
     await pending.waitFor();
-    assert.deepEqual(saved, { app_name: "Unsubmitted" });
-    let submitted;
+    assert.deepEqual(saved, { original: { app_name: "New Name" }, changes: { app_name: "Unsubmitted" } });
+    let submitted, previewed;
     const preflight = [];
-    const forward = { id: 42, userId: 1, name: "域名测试", tunnelId: 4, tunnelType: 1, tunnelName: "双栈入口",
+    const forward = { id: 42, userId: 1, editVersion: "a".repeat(64), name: "域名测试", tunnelId: 4, tunnelType: 1, tunnelName: "双栈入口",
       inPort: 11223, inIp: "192.0.2.1", status: 1, serviceRunning: true, remoteAddr: "Game.Test.:443",
       forwardEngine: "nftables", effectiveEngine: "nftables", nftTargetFamily: 6, inFlow: 0, outFlow: 0, strategy: "fifo" };
     await page.route("**/forward/list", r => ok(r, [forward]));
@@ -73,7 +81,15 @@ const start = require("./segmented-topology.cjs");
       return ok(r, { eligible: true, requiresDomain: true, domainTargets: true, nftTargetFamily: body.nftTargetFamily,
         affectedNodes: [{ role: "forward", nodeName: "双栈入口" }] });
     });
-    await page.route("**/forward/update", r => { submitted = r.request().postDataJSON(); return ok(r, {}); });
+    await page.route("**/forward/update", r => {
+      const form = r.request().postDataJSON();
+      if (form.preview) {
+        previewed = form;
+        return ok(r, { impact: { version: "edit", stamp: "verified", target: forward.name } });
+      }
+      submitted = form;
+      return ok(r, {});
+    });
     const dnsReads = [];
     const row = { target: "Game.Test.:443", transport: "tcp", family: 6, guarded: true, pending: false,
       cached: true, candidate: true, reason:"HEALTH_FAILED", addressVersion: 2, attemptAt: Date.now(),
@@ -153,16 +169,41 @@ const start = require("./segmented-topology.cjs");
     assert.equal(await dialog.getByText("目标地址族", { exact: true }).count(), 0);
     await targets.fill("Game.Test.:443");
     await page.getByText(/由入口节点解析，目标地址族 IPv6/).first().waitFor();
-    await dialog.getByRole("button", { name:"保存修改" }).click();
+    const editSave = dialog.getByRole("button", { name:"保存修改" });
+    await editSave.click();
+    await page.getByText("没有需要保存的修改").first().waitFor();
+    assert.equal(previewed, undefined);
+    assert.equal(submitted, undefined);
+    await targets.fill("Game.Test.:444");
+    await editSave.click();
     await dialog.waitFor({state:"hidden"});
-    assert.equal(submitted.remoteAddr,"Game.Test.:443");
-    assert.equal(submitted.nftTargetFamily,6);
+    assert.equal(previewed.expectedVersion, forward.editVersion);
+    assert.equal(submitted.expectedVersion, forward.editVersion);
+    assert.equal(submitted.impactStamp, "verified");
+    assert.deepEqual(submitted.original, { remoteAddr: "Game.Test.:443" });
+    assert.deepEqual(submitted.changes, { remoteAddr: "Game.Test.:444" });
+    assert.deepEqual(previewed.changes, submitted.changes);
+    assert.equal(preflight.at(-1).nftTargetFamily, 6);
     let created;
-    await page.route("**/forward/create", r => { created = r.request().postDataJSON(); return ok(r, {}); });
+    const queries = [];
+    await page.route("**/forward/create", r => {
+      const request = r.request().postDataJSON();
+      if (!request.requestStatus) {
+        created = request;
+        return r.fulfill({json:{code:202,msg:"已受理，等待节点确认"}});
+      }
+      queries.push(request);
+      if (queries.length === 1) return r.fulfill({status:408,json:{msg:"查询暂时超时"}});
+      if (queries.length === 2) return r.fulfill({json:{code:-1,ts:Date.now(),msg:"核实失败"}});
+      return ok(r, {replayed:true});
+    });
     await page.getByRole("button", {name:"新增", exact:true}).click();
     await dialog.getByPlaceholder("请输入转发名称").fill("IPv6 域名新建");
     await dialog.getByRole("button", {name:/选择隧道/}).click();
     await page.locator('[role="option"][data-key="4"]').filter({hasText:"双栈入口"}).click();
+    // HeroUI restores focus after dismissing the tunnel popover. Do not
+    // overlap that transition with the next menu on fast local renders.
+    await page.locator('[role="option"][data-key="4"]').waitFor({state:"detached"});
     await dialog.getByRole("button", {name:/转发引擎/}).click();
     await page.locator('[role="option"][data-key="nftables"]').click();
     await targets.fill("edge-1.example:443");
@@ -175,6 +216,15 @@ const start = require("./segmented-topology.cjs");
     assert.equal(created.remoteAddr,"edge-1.example:443");
     assert.equal(created.nftTargetFamily,6);
     assert.equal(created.forwardEngine,"nftables");
+    assert.match(created.requestId,/^[0-9a-f]{32}$/);
+    const check = page.getByRole("button", {name:"查询原请求",exact:true});
+    for (const message of ["查询暂时超时", "核实失败"]) {
+      await check.click();
+      await page.getByText(message, {exact:true}).first().waitFor();
+    }
+    await check.click();
+    await check.waitFor({state:"hidden"});
+    assert.deepEqual(queries, Array(3).fill({requestStatus:true,requestId:created.requestId}));
     assert.deepEqual(errors, []);
     console.log("DNS settings partial updates and readback, pending and recovery, IPv6 create/edit, health labels, family and hostname checks passed");
   } catch (error) {

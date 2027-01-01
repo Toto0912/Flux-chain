@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	wire "github.com/Toto0912/Flux-chain/shared/protocol"
 	"net"
 	"strconv"
 	"time"
@@ -19,13 +20,7 @@ import (
 
 // A segmented QUIC route contains one entry hop; each relay continues down the selected suffix.
 func (w *WebSocketReporter) handleQuicUdpProbe(data interface{}) (interface{}, error) {
-	var req struct {
-		Chain      string
-		Mode       string
-		Target     string
-		UdpEchoKey string
-		Timeout    int
-	}
+	var req wire.QUICProbeRequest
 	payload, err := json.Marshal(data)
 	if err != nil {
 		return nil, err
@@ -67,14 +62,11 @@ func (w *WebSocketReporter) handleQuicUdpProbe(data interface{}) (interface{}, e
 	if err != nil {
 		return nil, err
 	}
-	return map[string]interface{}{"success": true, "latencyMs": durationMilliseconds(elapsed)}, nil
+	return probeTiming(elapsed), nil
 }
 
 func prepareForwardUdpStun(data interface{}) (interface{}, error) {
-	var request struct {
-		Service  string `json:"service"`
-		LinkOnly bool   `json:"linkOnly"`
-	}
+	var request wire.PrepareForwardUDPRequest
 	payload, err := json.Marshal(data)
 	if err != nil {
 		return nil, err
@@ -89,20 +81,11 @@ func prepareForwardUdpStun(data interface{}) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{"token": token}, nil
+	return wire.ForwardUDPTicket{Token: token}, nil
 }
 
 func (w *WebSocketReporter) handleForwardUdpStun(data interface{}) (interface{}, error) {
-	var request struct {
-		Chain      string `json:"chain"`
-		Token      string `json:"token"`
-		Interface  string `json:"interface"`
-		Timeout    int    `json:"timeout"`
-		LinkOnly   bool   `json:"linkOnly"`
-		Mode       string `json:"mode"`
-		Target     string `json:"target"`
-		UDPEchoKey string `json:"udpEchoKey"`
-	}
+	var request wire.ForwardUDPRequest
 	payload, err := json.Marshal(data)
 	if err != nil {
 		return nil, err
@@ -121,6 +104,7 @@ func (w *WebSocketReporter) handleForwardUdpStun(data interface{}) (interface{},
 
 	if request.Chain == "" {
 		router := xchain.NewRouter(chain.InterfaceRouterOption(request.Interface))
+		router.TargetPolicy = request.TargetPolicy
 		dialUDP := func(ctx context.Context, address string) (net.Conn, error) {
 			return router.Dial(ctx, "udp", address)
 		}
@@ -141,7 +125,8 @@ func (w *WebSocketReporter) handleForwardUdpStun(data interface{}) (interface{},
 				}
 				return nil, fmt.Errorf("UDP 回显探测失败：%w", err)
 			}
-			return map[string]float64{"latencyMs": durationMilliseconds(rtt)}, nil
+			ms := durationMilliseconds(rtt)
+			return wire.ForwardUDPReply{LatencyMS: &ms}, nil
 		}
 		rtt, err := stunprobe.ProbeGoogle(ctx, dialUDP)
 		if err != nil {
@@ -150,7 +135,8 @@ func (w *WebSocketReporter) handleForwardUdpStun(data interface{}) (interface{},
 			}
 			return nil, fmt.Errorf("UDP STUN 探测失败：%w", err)
 		}
-		return map[string]float64{"latencyMs": durationMilliseconds(rtt)}, nil
+		ms := durationMilliseconds(rtt)
+		return wire.ForwardUDPReply{LatencyMS: &ms}, nil
 	}
 
 	ch := registry.ChainRegistry().Get(request.Chain)
@@ -173,13 +159,20 @@ func (w *WebSocketReporter) handleForwardUdpStun(data interface{}) (interface{},
 	if timings.LinkRTT == nil {
 		return nil, fmt.Errorf("未收到出口节点的 UDP 回显：%w", err)
 	}
-	result := map[string]interface{}{"linkLatencyMs": durationMilliseconds(*timings.LinkRTT)}
+	link := durationMilliseconds(*timings.LinkRTT)
+	result := wire.ForwardUDPReply{LinkLatencyMS: &link}
 	if err != nil {
-		result["errorMessage"] = "出口未返回有效的 Google STUN 回包"
+		result.ErrorMessage = "出口未返回有效的 Google STUN 回包"
 	} else if timings.STUNRTT != nil {
-		result["latencyMs"] = durationMilliseconds(*timings.STUNRTT)
+		ms := durationMilliseconds(*timings.STUNRTT)
+		result.LatencyMS = &ms
 	}
 	return result, nil
+}
+
+func probeTiming(elapsed time.Duration) wire.ProbeReply {
+	success, ms := true, durationMilliseconds(elapsed)
+	return wire.ProbeReply{Success: &success, Latency: &ms}
 }
 
 func durationMilliseconds(duration time.Duration) float64 {
@@ -187,10 +180,7 @@ func durationMilliseconds(duration time.Duration) float64 {
 }
 
 func forwardTargetHealthStatus(data interface{}) (interface{}, error) {
-	var request struct {
-		Services      []string `json:"services"`
-		LargeResponse bool     `json:"largeResponse"`
-	}
+	var request wire.TargetHealthRequest
 	payload, err := json.Marshal(data)
 	if err != nil {
 		return nil, err

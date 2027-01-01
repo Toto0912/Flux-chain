@@ -314,7 +314,72 @@ func TestLifecycleFencePropagatesConntrackFailure(t *testing.T) {
 		t.Fatal(r)
 	}
 	r := c.FenceService(ctx, PlanRequest{Owner: OwnerRef{"forward", 1}, ResourceIDs: []string{it.ResourceID}, DeleteConntrack: true})
-	if r.Success || !r.Retryable || !c.state.Items[it.ResourceID].Item.Paused {
+	if r.Success || !r.Retryable || !c.state.Items[it.ResourceID].Item.Paused || len(r.ResourceResults) != 1 || r.ResourceResults[0].Reason != CleanupDeleteFailed {
 		t.Fatal(r)
 	}
+}
+
+type lingeringFlowBackend struct{ *cleanupBackend }
+
+func (b lingeringFlowBackend) DeleteConntrack(context.Context, map[uint16]PlanItem) error { return nil }
+func TestLifecycleFenceReportsOnlyRemainingFlows(t *testing.T) {
+	ctx := context.Background()
+	mb := lingeringFlowBackend{&cleanupBackend{mockBackend: newMockBackend()}}
+	c := NewCoordinator(mb, NewJournalStore(filepath.Join(t.TempDir(), "journal")), nil)
+	defer c.Stop()
+	it := stage1Item("fwd-1-udp-g1")
+	if r := c.ActivatePlan(ctx, stage1Req("install", "activate", 1, it)); !r.Success {
+		t.Fatal(r)
+	}
+	tok := c.state.Items[it.ResourceID].Token
+	mb.flows[tok] = []ConntrackFlow{{Token: tok}, {Token: tok}}
+	req := PlanRequest{Owner: OwnerRef{"forward", 1}, ResourceIDs: []string{it.ResourceID}, DeleteConntrack: true}
+	mb.failRead = true
+	if r := c.FenceService(ctx, req); r.Success || len(r.ResourceResults) != 1 || r.ResourceResults[0].Reason != CleanupListFailed || r.ResourceResults[0].ActiveFlows != -1 {
+		t.Fatal(r)
+	}
+	mb.failRead = false
+	if r := c.FenceService(ctx, req); r.Success || len(r.ResourceResults) != 1 || r.ResourceResults[0].Reason != CleanupFlows || r.ResourceResults[0].ActiveFlows != 2 {
+		t.Fatal(r)
+	}
+	delete(mb.flows, tok)
+	if r := c.FenceService(ctx, req); !r.Success || len(r.ResourceResults) != 1 || !r.ResourceResults[0].Fenced || r.ResourceResults[0].ActiveFlows != 0 {
+		t.Fatal(r)
+	}
+}
+
+// A healthy probe is not permission to reopen an entry after either
+// protocol loses its lease during a panel restart.
+func TestLifecycleRouteRequiresLivePair(t *testing.T) {
+	c := NewCoordinator(newMockBackend(), NewJournalStore(filepath.Join(t.TempDir(), "journal")), nil)
+	defer c.Stop()
+	c.SetNodeIdentity(1, "live")
+	owner := OwnerRef{"chain", 1}
+	c.state.OwnerFloors[ownerKeyOf(owner)] = 2
+	c.state.OwnerPolicyEpochs[ownerKeyOf(owner)] = 4
+	req := PlanRequest{Schema: 2, NodeID: 1, SessionID: "live", Revision: 2, PolicyEpoch: 4, Owner: owner, Action: "activate", RequireActive: true}
+	for i, proto := range []string{"tcp", "udp"} {
+		it := PlanItem{OwnerKind: owner.Kind, OwnerID: 1, ResourceID: "ch-1-entry-" + proto + "-g2", Role: "entry", Generation: 2, Transport: proto}
+		req.Items = append(req.Items, it)
+		c.state.Items[it.ResourceID] = PersistedItem{Item: it, State: "active", LeaseVersion: 2, LeaseUntil: time.Now().Add(time.Minute).UnixMilli(), Token: uint16(i + 1)}
+		c.monoDeadlines[it.ResourceID] = time.Now().Add(time.Minute)
+	}
+	check := func(want bool) {
+		t.Helper()
+		r := PlanReceipt{CommandID: "switch-local:activate", ObservedAt: time.Now().UnixMilli()}
+		if got := c.checkPlanRevision(context.Background(), req, &r); got != want || !want && r.FailureCode != ErrCodePolicyConflict {
+			t.Fatal(got, want, r)
+		}
+	}
+	check(true)
+	id := req.Items[1].ResourceID
+	delete(c.monoDeadlines, id)
+	check(false)
+	c.monoDeadlines[id] = time.Now().Add(-time.Second)
+	check(false)
+	c.monoDeadlines[id] = time.Now().Add(time.Minute)
+	item := c.state.Items[id]
+	item.Item.Paused = true
+	c.state.Items[id] = item
+	check(false)
 }

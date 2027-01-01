@@ -28,7 +28,6 @@ type rtcpListener struct {
 	ln      net.Listener
 	logger  logger.Logger
 	closed  chan struct{}
-	md      metadata
 	options listener.Options
 	mu      sync.Mutex
 }
@@ -45,11 +44,7 @@ func NewListener(opts ...listener.Option) listener.Listener {
 	}
 }
 
-func (l *rtcpListener) Init(md md.Metadata) (err error) {
-	if err = l.parseMetadata(md); err != nil {
-		return
-	}
-
+func (l *rtcpListener) Init(md.Metadata) error {
 	network := "tcp"
 	if xnet.IsIPv4(l.options.Addr) {
 		network = "tcp4"
@@ -61,7 +56,7 @@ func (l *rtcpListener) Init(md md.Metadata) (err error) {
 		l.laddr = &bindAddr{addr: l.options.Addr}
 	}
 
-	return
+	return nil
 }
 
 func (l *rtcpListener) Accept() (conn net.Conn, err error) {

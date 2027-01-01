@@ -40,6 +40,26 @@ type parser struct {
 	args Args
 }
 
+// RuntimeLog applies temporary level overrides only to the default logger.
+// The parsed configuration is also the source for subsequent config saves.
+func RuntimeLog(base *config.LogConfig) *config.LogConfig {
+	var log config.LogConfig
+	if base != nil {
+		log = *base
+	}
+	switch {
+	case defaultParser.args.Trace:
+		log.Level = string(logger.TraceLevel)
+	case defaultParser.args.Debug:
+		log.Level = string(logger.DebugLevel)
+	default:
+		if level := os.Getenv("GOST_LOGGER_LEVEL"); level != "" {
+			log.Level = level
+		}
+	}
+	return &log
+}
+
 func (p *parser) Parse() (*config.Config, error) {
 	cfg := &config.Config{}
 
@@ -69,11 +89,6 @@ func (p *parser) Parse() (*config.Config, error) {
 		}
 	}
 
-	if v := os.Getenv("GOST_LOGGER_LEVEL"); v != "" {
-		cfg.Log = &config.LogConfig{
-			Level: v,
-		}
-	}
 	if v := os.Getenv("GOST_API"); v != "" {
 		cfg.API = &config.APIConfig{
 			Addr: v,
@@ -87,17 +102,6 @@ func (p *parser) Parse() (*config.Config, error) {
 	if v := os.Getenv("GOST_PROFILING"); v != "" {
 		cfg.Profiling = &config.ProfilingConfig{
 			Addr: v,
-		}
-	}
-
-	if p.args.Debug || p.args.Trace {
-		if cfg.Log == nil {
-			cfg.Log = &config.LogConfig{}
-		}
-
-		cfg.Log.Level = string(logger.DebugLevel)
-		if p.args.Trace {
-			cfg.Log.Level = string(logger.TraceLevel)
 		}
 	}
 

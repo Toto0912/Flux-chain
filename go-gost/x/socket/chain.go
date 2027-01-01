@@ -2,6 +2,7 @@ package socket
 
 import (
 	"errors"
+	"github.com/Toto0912/Flux-chain/shared/protocol/gost"
 	"strings"
 
 	"github.com/go-gost/core/logger"
@@ -54,10 +55,8 @@ func updateChain(req updateChainRequest) error {
 		return errors.New("create chain " + name + " failed: " + err.Error())
 	}
 
-	registry.ChainRegistry().Unregister(name)
-
-	if err := registry.ChainRegistry().Register(name, v); err != nil {
-		return errors.New("chain " + name + " already exists")
+	if !registry.ReplaceChain(name, v) {
+		return errors.New("chain " + name + " not found")
 	}
 
 	config.OnUpdate(func(c *config.Config) error {
@@ -100,11 +99,6 @@ type createChainRequest struct {
 	Data config.ChainConfig `json:"data"`
 }
 
-type updateChainRequest struct {
-	Chain string             `json:"chain"`
-	Data  config.ChainConfig `json:"data"`
-}
+type updateChainRequest = gost.UpdateChainRequest
 
-type deleteChainRequest struct {
-	Chain string `json:"chain"`
-}
+type deleteChainRequest = gost.DeleteChainRequest

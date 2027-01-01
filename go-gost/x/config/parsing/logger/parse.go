@@ -3,19 +3,32 @@ package logger
 import (
 	"io"
 	"os"
-	"path/filepath"
 
 	"github.com/go-gost/core/logger"
 	"github.com/go-gost/x/config"
+	"github.com/go-gost/x/config/parsing"
 	xlogger "github.com/go-gost/x/logger"
 	"github.com/go-gost/x/registry"
-	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 func ParseLogger(cfg *config.LoggerConfig) logger.Logger {
 	if cfg == nil || cfg.Log == nil {
 		return nil
 	}
+	log, _, err := parse(cfg, parsing.OpenLogFile)
+	if err != nil && logger.Default() != nil {
+		logger.Default().Warn(err)
+	}
+	return log.Logger()
+}
+
+// Prepare returns the output and its separately owned file handle. Only the
+// configuration loader releases that handle, never the loggers derived from it.
+func Prepare(cfg *config.LoggerConfig) (*xlogger.Output, io.Closer, error) {
+	return parse(cfg, parsing.AcquireLogFile)
+}
+
+func parse(cfg *config.LoggerConfig, open func(string, *config.LogRotationConfig) (io.WriteCloser, error)) (*xlogger.Output, io.Closer, error) {
 	opts := []xlogger.Option{
 		xlogger.NameOption(cfg.Name),
 		xlogger.FormatOption(logger.LogFormat(cfg.Log.Format)),
@@ -23,36 +36,24 @@ func ParseLogger(cfg *config.LoggerConfig) logger.Logger {
 	}
 
 	var out io.Writer = os.Stderr
+	var file io.WriteCloser
+	var err error
 	switch cfg.Log.Output {
 	case "none", "null":
-		return xlogger.Nop()
+		return new(xlogger.Output), nil, nil
 	case "stdout":
 		out = os.Stdout
 	case "stderr", "":
 		out = os.Stderr
 	default:
-		if cfg.Log.Rotation != nil {
-			out = &lumberjack.Logger{
-				Filename:   cfg.Log.Output,
-				MaxSize:    cfg.Log.Rotation.MaxSize,
-				MaxAge:     cfg.Log.Rotation.MaxAge,
-				MaxBackups: cfg.Log.Rotation.MaxBackups,
-				LocalTime:  cfg.Log.Rotation.LocalTime,
-				Compress:   cfg.Log.Rotation.Compress,
-			}
-		} else {
-			os.MkdirAll(filepath.Dir(cfg.Log.Output), 0755)
-			f, err := os.OpenFile(cfg.Log.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
-			if err != nil {
-				logger.Default().Warn(err)
-			} else {
-				out = f
-			}
+		file, err = open(cfg.Log.Output, cfg.Log.Rotation)
+		if err == nil {
+			out = file
 		}
 	}
 	opts = append(opts, xlogger.OutputOption(out))
 
-	return xlogger.NewLogger(opts...)
+	return xlogger.NewOutput(opts...), file, err
 }
 
 func List(name string, names ...string) []logger.Logger {

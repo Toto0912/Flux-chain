@@ -1,3 +1,4 @@
+import { editFields } from '@/hooks/use-edit-session';
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '@heroui/button';
@@ -9,7 +10,6 @@ import { Spinner } from '@heroui/spinner';
 import { Switch } from '@heroui/switch';
 import toast from 'react-hot-toast';
 import {
-  bindTelegramChatId,
   createTelegramBindCode,
   getTelegramStatus,
   TelegramBindCodeResponse,
@@ -21,7 +21,6 @@ import {
 import { isAdmin } from '@/utils/auth';
 import { writeClipboard } from '@/utils/clipboard';
 
-const CHAT_ID_PATTERN = /^[1-9]\d{4,19}$/;
 const DEFAULT_NOTIFY_EXPIRE_DAYS = 3;
 const DEFAULT_NOTIFY_REMAIN_FLOW_GB = 5;
 
@@ -61,10 +60,6 @@ export default function TelegramPage() {
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [generatingCode, setGeneratingCode] = useState(false);
 
-  // 方案 A：手动绑定兼容入口 + 解绑
-  const [showManual, setShowManual] = useState(false);
-  const [manualChatId, setManualChatId] = useState('');
-  const [savingManual, setSavingManual] = useState(false);
   const [unbinding, setUnbinding] = useState(false);
 
   // 通知与提醒配置
@@ -81,6 +76,9 @@ export default function TelegramPage() {
   const [savingNotify, setSavingNotify] = useState(false);
   const [testingNotify, setTestingNotify] = useState(false);
   const notifyInitializedRef = useRef(false);
+  const notifyRequest = useRef(0);
+  const savingRef = useRef(false);
+  const unbindRef = useRef(false);
   const boundRef = useRef<boolean | null>(null);
 
   const notifyHasChanges =
@@ -100,6 +98,7 @@ export default function TelegramPage() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      notifyRequest.current++;
     };
   }, []);
 
@@ -113,13 +112,14 @@ export default function TelegramPage() {
   }, [navigate]);
 
   const loadStatus = async (silent = false, syncNotify = false) => {
+    const request = ++notifyRequest.current;
     if (!silent) {
       setLoading(true);
       setFailed(false);
     }
     try {
       const res = await getTelegramStatus();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || request !== notifyRequest.current) return;
       if (res.code === 0 && res.data) {
         const prevBound = boundRef.current;
         const isNowBound = Boolean(res.data.bound);
@@ -144,10 +144,10 @@ export default function TelegramPage() {
         setFailed(true);
       }
     } catch {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || request !== notifyRequest.current) return;
       if (!silent) setFailed(true);
     } finally {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || request !== notifyRequest.current) return;
       if (!silent) setLoading(false);
     }
   };
@@ -203,34 +203,12 @@ export default function TelegramPage() {
     }
   };
 
-  const handleManualBind = async () => {
-    const trimmed = manualChatId.trim();
-    if (!CHAT_ID_PATTERN.test(trimmed)) {
-      toast.error('请输入有效的私聊 Chat ID（5–20 位正整数）');
-      return;
-    }
-    setSavingManual(true);
-    try {
-      const res = await bindTelegramChatId(trimmed);
-      if (res.code === 0) {
-        toast.success(typeof res.data === 'string' && res.data ? res.data : 'Chat ID 绑定成功');
-        setManualChatId('');
-        setShowManual(false);
-        await loadStatus(true, true);
-      } else {
-        toast.error(res.msg || '绑定失败');
-      }
-    } catch {
-      toast.error('绑定失败，请重试');
-    } finally {
-      setSavingManual(false);
-    }
-  };
-
   const handleUnbind = async () => {
+    if (unbindRef.current || savingRef.current) return;
     if (!window.confirm('解除绑定后，该 Telegram 账号将立即失去查询面板数据的权限。确定继续？')) {
       return;
     }
+    unbindRef.current = true;
     setUnbinding(true);
     try {
       const res = await unbindTelegram();
@@ -247,12 +225,13 @@ export default function TelegramPage() {
     } catch {
       toast.error('解除绑定失败，请重试');
     } finally {
+      unbindRef.current = false;
       setUnbinding(false);
     }
   };
 
   const handleSaveNotify = async () => {
-    if (savingNotify || !notifyHasChanges) return;
+    if (savingRef.current || unbindRef.current || !notifyHasChanges || !status?.bound || !status.chatId) return;
     const expireRaw = notifyForm.expireDays.trim();
     const flowRaw = notifyForm.remainFlowGb.trim();
     const expireDays = expireRaw === '' ? DEFAULT_NOTIFY_EXPIRE_DAYS : Number(expireRaw);
@@ -281,9 +260,24 @@ export default function TelegramPage() {
           : DEFAULT_NOTIFY_REMAIN_FLOW_GB,
     };
 
+    const patch = editFields<number | boolean>({
+      notifyEnabled: notifyOriginal.enabled,
+      notifyExpireDays: Number(notifyOriginal.expireDays),
+      notifyRemainFlowGb: Number(notifyOriginal.remainFlowGb),
+    }, payload);
+    if (Object.keys(patch.changes).length === 0) {
+      setNotifyForm(notifyOriginal);
+      return;
+    }
+    savingRef.current = true;
     setSavingNotify(true);
     try {
-      const res = await updateTelegramUserNotify(payload);
+      const res = await updateTelegramUserNotify({
+        ...patch,
+        expectedChatId: status.chatId,
+        expectedBoundTime: status.boundTime ?? 0,
+      });
+      if (!mountedRef.current) return;
       if (res.code === 0) {
         toast.success('通知与提醒设置已保存');
         const nextSnapshot = {
@@ -300,6 +294,7 @@ export default function TelegramPage() {
     } catch {
       toast.error('保存提醒设置失败，请重试');
     } finally {
+      savingRef.current = false;
       setSavingNotify(false);
     }
   };
@@ -459,6 +454,7 @@ export default function TelegramPage() {
                     variant="flat"
                     size="sm"
                     isLoading={unbinding}
+                    isDisabled={savingNotify || unbinding}
                     onPress={() => void handleUnbind()}
                   >
                     解除绑定
@@ -520,44 +516,6 @@ export default function TelegramPage() {
 
           <Divider />
 
-          {/* 兼容绑定区：方案 A 手动输入 Chat ID */}
-          <div className="space-y-3">
-            <button
-              type="button"
-              onClick={() => setShowManual(prev => !prev)}
-              className="flex items-center justify-between w-full text-left text-sm font-medium text-default-700 hover:text-foreground transition-colors"
-            >
-              <span>手动输入 Chat ID 绑定</span>
-              <span className="text-xs text-primary">{showManual ? '收起' : '展开'}</span>
-            </button>
-
-            {showManual && (
-              <div className="space-y-3 rounded-xl border border-divider bg-default-50 dark:bg-default-100/50 p-4">
-                <p className="text-xs text-default-500">
-                  仅支持个人私聊数字 Chat ID（正整数）。若无法使用一键跳转，可先通过 @userinfobot 获取您的数字 ID 后在此填写保存。
-                </p>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <Input
-                    size="sm"
-                    variant="bordered"
-                    placeholder="请输入正整数私聊 Chat ID，例如 987654321"
-                    value={manualChatId}
-                    onChange={e => setManualChatId(e.target.value)}
-                    className="flex-1 font-mono"
-                  />
-                  <Button
-                    size="sm"
-                    color="primary"
-                    variant="flat"
-                    isLoading={savingManual}
-                    onPress={() => void handleManualBind()}
-                  >
-                    保存绑定
-                  </Button>
-                </div>
-              </div>
-            )}
-          </div>
 
           {/* 只读能力说明 */}
           <div className="rounded-lg bg-default-100 dark:bg-default-100/40 px-4 py-3 text-xs text-default-600 dark:text-default-400 leading-relaxed">
@@ -588,7 +546,7 @@ export default function TelegramPage() {
             </div>
             <Switch
               isSelected={notifySwitchOn}
-              isDisabled={!status.bound}
+              isDisabled={!status.bound || savingNotify || unbinding}
               onValueChange={(checked) => setNotifyForm(prev => ({ ...prev, enabled: checked }))}
               color="primary"
               size="md"
@@ -616,6 +574,7 @@ export default function TelegramPage() {
                     <label className="block text-sm font-medium text-foreground">到期时间提醒阈值（天）</label>
                     <Input
                       type="number"
+                      isDisabled={savingNotify || unbinding}
                       min={1}
                       max={365}
                       value={notifyForm.expireDays}
@@ -632,6 +591,7 @@ export default function TelegramPage() {
                     <label className="block text-sm font-medium text-foreground">剩余流量提醒阈值（GB）</label>
                     <Input
                       type="number"
+                      isDisabled={savingNotify || unbinding}
                       min={1}
                       max={10000}
                       value={notifyForm.remainFlowGb}
@@ -673,7 +633,7 @@ export default function TelegramPage() {
                     size="sm"
                     color="primary"
                     isLoading={savingNotify}
-                    isDisabled={savingNotify || !notifyHasChanges}
+                    isDisabled={savingNotify || unbinding || !notifyHasChanges}
                     onPress={() => void handleSaveNotify()}
                   >
                     {savingNotify ? '保存中...' : '保存提醒设置'}

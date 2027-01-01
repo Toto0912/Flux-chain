@@ -1,0 +1,58 @@
+{
+  "wireMajor": 2,
+  "requestId": "cross-6",
+  "issuedAt": 1800000000000,
+  "controlSession": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "type": "NftActivatePlan",
+  "data": {
+    "schema": 2,
+    "operationId": "op-6",
+    "commandId": "op-6:22:activate:entry",
+    "action": "activate",
+    "stepId": "entry",
+    "kind": "forward",
+    "owner": {
+      "kind": "forward",
+      "id": 37
+    },
+    "nodeId": 22,
+    "sessionId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "expectedRevision": 0,
+    "revision": 6,
+    "policyEpoch": 4,
+    "items": [
+      {
+        "resourceId": "b-1",
+        "ownerKind": "forward",
+        "ownerId": 37,
+        "role": "forward",
+        "family": 6,
+        "transport": "udp",
+        "engine": "nftables",
+        "generation": 6,
+        "billing": "account",
+        "bindingId": "bind",
+        "meterEpoch": 9007199254740993,
+        "serviceName": "出口<&>",
+        "listen": {
+          "ip": "::",
+          "port": 12011
+        },
+        "targets": [
+          {
+            "ip": "2001:db8::2",
+            "port": 2048,
+            "healthy": false
+          },
+          {
+            "ip": "2001:db8::3",
+            "port": 9043
+          }
+        ],
+        "strategy": "fifo"
+      }
+    ],
+    "requestDigest": "sha256:4153aada6652b8156e84fc59850523c499d01ed42096d03959a290069e87f990",
+    "planDigest": "sha256:4153aada6652b8156e84fc59850523c499d01ed42096d03959a290069e87f990"
+  }
+}

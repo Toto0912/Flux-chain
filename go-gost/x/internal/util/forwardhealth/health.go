@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Toto0912/Flux-chain/shared/protocol/gost"
 	"net"
 	"strconv"
 	"strings"
@@ -29,21 +30,9 @@ var (
 	roundSlots = make(chan struct{}, roundsPerNode)
 )
 
-type Sample struct {
-	Target       string   `json:"target,omitempty"`
-	ProbeAddress string   `json:"probeAddress"`
-	Available    bool     `json:"available"`
-	LatencyMs    *float64 `json:"latencyMs,omitempty"`
-	Error        string   `json:"error,omitempty"`
-}
+type Sample = gost.HealthSample
 
-type Snapshot struct {
-	LastProbeAt    int64    `json:"lastProbeAt"`
-	AllUnavailable bool     `json:"allUnavailable"`
-	SelectedTarget string   `json:"selectedTarget,omitempty"`
-	Targets        []Sample `json:"targets"`
-	Egress         *Sample  `json:"egress,omitempty"`
-}
+type Snapshot = gost.HealthSnapshot
 
 type roundState struct {
 	snapshot Snapshot

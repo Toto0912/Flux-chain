@@ -21,10 +21,10 @@ func NewLimiter(r int) limiter.Limiter {
 }
 
 func (l *llimiter) Wait(ctx context.Context, n int) int {
-	if l.limiter.Burst() < n {
-		n = l.limiter.Burst()
+	n = min(n, l.limiter.Burst())
+	if n <= 0 || l.limiter.WaitN(ctx, n) != nil {
+		return 0
 	}
-	l.limiter.WaitN(ctx, n)
 	return n
 }
 

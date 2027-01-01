@@ -1,0 +1,17 @@
+**
+!shared/
+!shared/**
+!panel/
+!panel/**
+!LICENSE
+**/.env*
+**/.git
+**/*.log
+**/*.test
+**/*.exe
+**/target/
+**/dist/
+**/.initial-admin*
+**/*.key
+**/activation.json
+**/local-services.json

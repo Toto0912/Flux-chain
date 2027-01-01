@@ -1,5 +1,6 @@
 """Run on a blank, isolated MySQL 5.7 database only."""
 import os
+import hashlib
 import re
 from pathlib import Path
 import subprocess
@@ -12,9 +13,39 @@ if container != os.environ.get("FLUX_TEST_DB_CONTAINER", "flux-ci-db"):
 
 def sql(statement, database=name):
     args = ["docker", "exec", "-i", container, "sh", "-ec",
-            'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql -N -B -uroot "$@"', "verify"]
+            'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql --default-character-set=utf8mb4 --raw -N -B -uroot "$@"', "verify"]
     return subprocess.check_output(args + ([database] if database else []),
                                    input=statement.encode()).decode().strip()
+
+if len(recent) != 4 or not __debug__:
+    raise SystemExit("expected container and the v1.2.2, v1.2.6, original v1.2.7 and reissued v1.2.7 plus the released v1.9.9 inputs")
+for file, expected in zip([legacy, *recent], [
+    "b8355ae2fce8f3314655f7f1545816c79be835bb972cfcaf0df6439af4e01f3a",
+    "39bf900dafeec359b7a0c3bab9ef9faa2d9b9a61e66904af49349bdedbb379fa",
+    "e92d914f8feaf041dfb48c8af852d1ce217c6d32aec095417d44b46412a37206",
+    "aca122ed03b703270eb620234d5c740ee4f3a73bc1da44b546aa51c78dcfd0e5",
+    "aca122ed03b703270eb620234d5c740ee4f3a73bc1da44b546aa51c78dcfd0e5",
+], strict=True):
+    if hashlib.sha256(Path(file).read_bytes()).hexdigest() != expected:
+        raise SystemExit("historical fixture checksum mismatch: " + file)
+
+current = "fc2_test_fresh"
+current_sql = Path("gost.sql").read_text(encoding="utf8")
+
+
+def create(db, script):
+    if not re.fullmatch("fc2_test_[a-z_0-9]+", db):
+        raise ValueError(db)
+    sql("CREATE DATABASE " + db + " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", None)
+    sql(script, db)
+    if os.environ.get("DB_USER") == "fixture":
+        sql("GRANT ALL ON `" + db + "`.* TO 'fixture'@'%'", None)
+
+
+create(current, current_sql)
+# Packages run concurrently and must not share balances, cursors or pending work.
+create("fc2_test_billing", current_sql)
+create("fc2_test_permission", current_sql)
 
 sql("CREATE DATABASE flux_upgrade;", None)
 sql(Path(legacy).read_text(encoding="utf-8"))
@@ -23,7 +54,8 @@ INSERT INTO tunnel(id,name,in_node_id,in_ip,out_node_id,out_ip,type,flow,created
 INSERT INTO forward(id,user_id,user_name,name,tunnel_id,in_port,out_port,remote_addr,created_time,updated_time,status) VALUES (101,1,'demo','ordinary',11,41001,NULL,'10.0.0.3:80',1,1,1),(102,1,'demo','tunnel',12,41002,42002,'10.0.0.3:80',1,1,0);
 INSERT INTO forward_chain(id,name,in_node_id,in_port,target_host,target_port,hops_json,paths_json,endpoint_ports_json,created_time,updated_time) VALUES(103,'chain',100,41003,'10.0.0.3',80,'[]','[]','{}',1,1);
 """)
-upgrade = Path("springboot-backend/src/main/resources/db/upgrade_forward_chain.sql").read_text(encoding="utf-8")
+v1 = Path(__file__).parent / "fixtures" / "v1"
+upgrade = (v1 / "upgrade_forward_chain.sql").read_text(encoding="utf-8")
 # Exercise the accidental node fields found in early fresh installations.
 for table in ("speed_limit","user"):
     sql(f"ALTER TABLE `{table}` ADD nft_enabled tinyint, ADD nft_admin_state varchar(20), "
@@ -60,14 +92,26 @@ def fields(schema):
                   "FROM information_schema.statistics WHERE table_schema=DATABASE() AND "+tables+
                   " ORDER BY 1,2,4",schema)
     return columns+"\n"+indexes
-old, fresh = fields(name), fields(os.environ.get("DB_NAME","flux_r3"))
+# The first upgrade ends at v1.9.9. Only the second upgrade owns v2 tables.
+create("fc2_test_release199", Path(recent[-1]).read_text(encoding="utf-8"))
+old, fresh = fields(name), fields("fc2_test_release199")
 assert old == fresh and "user\tnft_" not in fresh and "speed_limit\tnft_" not in fresh
 print("v1.2.2 upgrade, repeated migration, schema and live reservations passed")
+# The old rollback script is a fixture only. Exercise it on the isolated v1 schema.
+sql("""
+INSERT INTO telegram_reminder_state(id,user_id,subject_type,subject_id,metric,threshold_value,chat_id,epoch)
+VALUES(1,1,'user',1,'flow',10,'test',7);
+INSERT INTO telegram_reminder_event(state_id,user_id,cycle_no,stage,epoch,chat_id,body,triggered_at,status,next_attempt_at)
+VALUES(1,1,1,1,7,'test','pending',1,'PENDING',1),(1,1,1,2,7,'test','sent',1,'SENT',1);
+""")
+sql((v1 / "rebaseline_after_rc1.sql").read_text(encoding="utf-8"))
+assert sql("SELECT cycle_no,epoch FROM telegram_reminder_state WHERE id=1") == "2\t-1"
+assert sql("SELECT status FROM telegram_reminder_event WHERE state_id=1 ORDER BY stage") == "CANCELLED\nSENT"
 
-if recent:
+for input126 in recent[:1]:
     recent_db = "flux_upgrade_126"
     sql("CREATE DATABASE flux_upgrade_126", None)
-    sql(Path(recent[0]).read_text(encoding="utf-8"), recent_db)
+    sql(Path(input126).read_text(encoding="utf-8"), recent_db)
     sql("""INSERT INTO forward(id,user_id,user_name,name,tunnel_id,in_port,remote_addr,created_time,updated_time,status)
         VALUES(12601,1,'demo','old',11,41001,'game.test:443',1,1,1)""", recent_db)
     sql("""
@@ -108,33 +152,35 @@ if recent:
             assert sql("SELECT COUNT(*) FROM " + table, recent_db) == "0"
     print("v1.2.6 upgrade retains GOST, nftables IP rules, grants and refresh interval on repeat")
 
-    # Run the actual installer check with this container's mysql client and disposable schema.
-    installer = Path("panel_install.sh").read_text(encoding="utf-8")
-    check = re.search(r"(?ms)^verify_forward_schema\(\) \{.*?^\}", installer).group(0)
-    def installer_accepts(database=recent_db):
-        assert re.fullmatch(r"[A-Za-z0-9_]+", database)
-        script = "export MYSQL_DATABASE=" + database + "\n" + """
-        export MYSQL_USER=root MYSQL_PASSWORD="$MYSQL_ROOT_PASSWORD"
-        docker() { [[ "$1 $2" == "exec gost-mysql" ]] || return 1; shift 2; "$@"; }
-        """ + check + "\nif verify_forward_schema; then echo ok; else echo invalid; fi\n"
-        return subprocess.check_output(["docker","exec","-i",container,"bash","-eu"],
-                                       input=script.encode()).strip() == b"ok"
-    assert installer_accepts(os.environ.get("DB_NAME", "flux_r3"))
-    assert installer_accepts()
-    sql("CREATE TABLE _fc2_installation (id INT PRIMARY KEY)", recent_db)
-    assert not installer_accepts()
-    sql("DROP TABLE _fc2_installation", recent_db)
-    sql("RENAME TABLE engine_usage_cursor TO test_cursor", recent_db)
-    assert not installer_accepts()
-    sql("RENAME TABLE test_cursor TO engine_usage_cursor", recent_db)
-    assert installer_accepts()
-    print("current v1.2.7 installer accepts unchanged schemas and rejects incomplete or v2 databases")
-    sql("ALTER TABLE node MODIFY nft_exit_ip VARCHAR(15) NULL", recent_db)
-    assert not installer_accepts()
-    sql("ALTER TABLE node MODIFY nft_exit_ip VARCHAR(45) NULL", recent_db)
-    assert installer_accepts()
-    for definition in ("INT NULL", "TINYINT NOT NULL DEFAULT 4", "TINYINT NULL DEFAULT 6"):
-        sql("UPDATE forward SET nft_target_family=4; ALTER TABLE forward MODIFY nft_target_family " + definition, recent_db)
-        sql(upgrade, recent_db)
-        assert not installer_accepts(), definition
-    print("installer rejects wrong type, nullability and non-null default before service replacement")
+# The original and reissued v1.2.7 schemas are preflight-only
+# inputs. Only v1.9.9 is eligible for the Go migrator.
+for historical, label in zip(recent[1:], ["first127", "reissued127", "full"], strict=True):
+    fresh127 = Path(historical).read_text(encoding="utf-8")
+    cases = ["first127", "interrupted"] if label == "first127" else [label] if label == "reissued127" else [
+        "full", "incremental", "wrong_type", "wrong_index", "broken_json", "no_secret", "wrong_key",
+        "wrong_family", "nonnull_family", "default_family", "restored",
+    ]
+    for case in cases:
+        db = "fc2_test_" + case
+        create(db, fresh127)
+        sql(Path("tests/contracts/seed.sql").read_text(encoding="utf-8"), db)
+        count = sql("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() "
+                    "AND table_name='node' AND column_name='nft_exit_ip'", db)
+        assert (count == "0") == (label == "first127")
+        if label == "full":
+            sql("UPDATE node SET nft_exit_ip='10.17.0.22' WHERE id=2", db)
+    print(label, "prepared", len(cases), "cases; run the dbtest suite to apply and verify them")
+
+schema = sql("""SELECT CONCAT_WS('|',table_name,column_name,column_type,is_nullable,COALESCE(column_default,'<NULL>'),extra)
+    FROM information_schema.columns WHERE table_schema=DATABASE() ORDER BY BINARY table_name,BINARY column_name""", current)
+indexes = sql("""SELECT CONCAT_WS('|',table_name,index_name,non_unique,GROUP_CONCAT(CONCAT(column_name,IFNULL(CONCAT(':',sub_part),'')) ORDER BY seq_in_index))
+    FROM information_schema.statistics WHERE table_schema=DATABASE() GROUP BY table_name,index_name,non_unique ORDER BY BINARY table_name,BINARY index_name""", current)
+assert (schema + "\n\n" + indexes).strip() == Path("panel/internal/store/schema.tsv").read_text(encoding="utf8").strip()
+print("PASS all schema columns and index signatures match the Go runtime")
+for suffix in ("create_retry create_preview create_switch create_rejected create_ports create_dual create_recheck management node_drain expired_drain paused_port node_auto credentials edits editday editpending grant_owner notify billing monitor alerts forward edit_guards chain probe_rotation chain_cancel preflight ports deployment meter lease "
+               "domain guard_edit transition uncertain recovery transfer_readback takeover legacy_stop contract retry_edit retry_plan retry_handoff bot_inputs bot_events bot_settings diagnose port_move port_claims "
+                      "calendar_days calendar_credit calendar_renew calendar_worker calendar_fair expiry_retry transfer_expiry bill_review bill_candidate menu legacy_chain legacy_forward "
+                      "cleanup_chain cleanup_steps limits limit_edits limit_owner node_edits node_inputs node_protocol_edit review_fields config_edits reminder_edits pending_listener_edit inventory_gost inventory_nftables impact deployment_history deployment_cleanup deployment_path deployment_web "
+                      "deployment_cursor deployment_recover deployment_holds").split():
+    create("fc2_test_http_" + suffix, current_sql)
+print("Prepared disposable, separate business, notification and reminder fixtures")

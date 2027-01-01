@@ -1,0 +1,11 @@
+SELECT 'users',id,role_id,exp_time,in_flow,out_flow,status FROM user ORDER BY id;
+SELECT 'authorization',id,user_id,tunnel_id,speed_id,exp_time,status FROM user_tunnel ORDER BY id;
+SELECT 'node',id,server_ip,nft_local_ip,nft_exit_ip,nft_admin_state FROM node ORDER BY id;
+SELECT 'rule',id,user_id,remote_addr,in_port,out_port,status,effective_engine,nft_target_family,desired_rev,confirmed_rev,policy_epoch FROM forward ORDER BY id;
+SELECT 'chain',id,status,chain_engine,in_port,remote_addr,hops_json,paths_json FROM forward_chain ORDER BY id;
+SELECT 'operation',op_id,owner_kind,owner_id,rev,phase FROM engine_operation ORDER BY op_id;
+SELECT 'floor',owner_kind,owner_id,max_rev,max_policy_epoch FROM engine_owner_floor ORDER BY owner_kind,owner_id;
+SELECT 'resource',resource_id,node_id,generation,token,port,state,binding_id,meter_epoch FROM engine_resource ORDER BY node_id,resource_id;
+SELECT 'reservation',node_id,port,reservation_id,phase FROM node_port_reservation ORDER BY node_id,port;
+SELECT 'cursor',node_id,resource_id,meter_epoch,last_seq,raw_d,raw_u,binding_id,instance_id FROM engine_usage_cursor ORDER BY node_id,resource_id,meter_epoch;
+SELECT 'cleanup',chain_id,kind FROM chain_cleanup ORDER BY chain_id;

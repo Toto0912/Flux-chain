@@ -1,15 +1,3 @@
-export function localDateString(value: Date | number): string {
-  const d = new Date(value);
-  return [String(d.getFullYear()).padStart(4, '0'), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-");
-}
-
-export function localEndOfDay({year, month, day}: {year:number;month:number;day:number}):number {
-  const d = new Date(0);
-  d.setFullYear(year, month-1, day);
-  d.setHours(23,59,59,999);
-  return d.getTime();
-}
-
 export function normalizeTarget(address: string): string {
   const target = address.trim();
   const colon = target.lastIndexOf(':');

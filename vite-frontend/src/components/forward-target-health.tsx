@@ -52,9 +52,10 @@ export function TargetHealthFields({ settings, targets, latency, onChange }: {
 
   return (
     <div className="space-y-3 rounded-xl border border-divider p-3">
-      <Switch size="sm" isSelected={settings.enabled} onValueChange={(enabled) => onChange({ ...settings, enabled })}>
+      <Switch size="sm" isDisabled={latency && settings.enabled} isSelected={settings.enabled} onValueChange={(enabled) => onChange({ ...settings, enabled })}>
         启用目标健康检查
       </Switch>
+      {latency && <div className="text-xs text-default-500">最低延迟策略需要目标健康检查。若要关闭，请先更换策略。</div>}
       {settings.enabled && (
         <>
           <div className="grid gap-3 sm:grid-cols-2 sm:items-center">

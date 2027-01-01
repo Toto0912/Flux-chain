@@ -1,4 +1,8 @@
-import { isAdmin as currentAccountIsAdmin } from '@/utils/auth';
+import { getToken, isAdmin as currentAccountIsAdmin } from '@/utils/auth';
+import { today } from "@internationalized/date";
+import { billingTime as hourLabel, billingZone, expiryStatus, nextExpiryCheck } from '@/utils/expiry';
+import { notifyExpiries } from '@/utils/expiry-notices';
+import { formatBytes } from '@/utils/fields';
 import { writeClipboard } from '@/utils/clipboard';
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
@@ -10,16 +14,22 @@ import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContai
 
 import { getUserPackageInfo } from "@/api";
 
-interface UserInfo {
+interface Limits {
+  flowUnlimited: boolean;
+  numUnlimited: boolean;
+}
+
+interface UserInfo extends Limits {
+  id: number;
   flow: number;
   inFlow: number;
   outFlow: number;
   num: number;
-  expTime?: string;
+  expTime?: number;
   flowResetTime?: number;
 }
 
-interface UserTunnel {
+interface UserTunnel extends Limits {
   id: number;
   tunnelId: number;
   tunnelName: string;
@@ -27,7 +37,7 @@ interface UserTunnel {
   inFlow: number;
   outFlow: number;
   num: number;
-  expTime?: string;
+  expTime?: number;
   flowResetTime?: number;
   tunnelFlow: number;
 }
@@ -52,11 +62,43 @@ interface AddressItem {
 }
 
 interface StatisticsFlow {
-  id: number;
+  id?: number;
   userId: number;
+  createdTime?: number;
   flow: number;
   totalFlow: number;
   time: string;
+}
+
+function getExpStatus(ms: number | undefined, now: number) {
+  const { days, text } = expiryStatus(ms, now);
+  if (Number.isNaN(days)) return {
+    text, color: 'text-gray-600 dark:text-gray-400',
+    bg: 'bg-gray-50 dark:bg-black/10 border-gray-200 dark:border-gray-500/20',
+  };
+  if (days <= 7) return {
+    text, color: 'text-red-600 dark:text-red-400',
+    bg: 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20',
+  };
+  if (days <= 30) return {
+    text, color: 'text-orange-600 dark:text-orange-400',
+    bg: 'bg-orange-50 dark:bg-orange-500/10 border-orange-200 dark:border-orange-500/20',
+  };
+  return {
+    text, color: 'text-green-600 dark:text-green-400',
+    bg: 'bg-green-50 dark:bg-green-500/10 border-green-200 dark:border-green-500/20',
+  };
+}
+
+function formatLimit(value: number, unlimited: boolean, unit = "") {
+  return unlimited ? "无限制" : String(value ?? 0) + unit;
+}
+
+function chartPoint(sample: StatisticsFlow) {
+  const end = sample.createdTime;
+  const time = end == null ? sample.time : hourLabel.format(end);
+  const period = end == null ? time : `${hourLabel.format(end - 3600000)}–${time}`;
+  return { time, period, flow: sample.flow };
 }
 
 export default function DashboardPage() {
@@ -71,236 +113,90 @@ export default function DashboardPage() {
   const [addressModalTitle, setAddressModalTitle] = useState('');
   const [addressList, setAddressList] = useState<AddressItem[]>([]);
 
-  // 检查有效期通知
-  const checkExpirationNotifications = (userInfo: UserInfo, tunnels: UserTunnel[]) => {
-    // 避免重复通知，检查是否已经显示过
-    const notificationKey = `expiration-${userInfo.expTime}-${tunnels.map(t => t.expTime).join(',')}`;
-    const lastNotified = localStorage.getItem('lastNotified');
-    
-    if (lastNotified === notificationKey) {
-      return; // 已经通知过，不重复显示
-    }
-    
-    let hasNotification = false;
-    
-    // 检查主账户有效期
-    if (userInfo.expTime) {
-      const expDate = new Date(userInfo.expTime);
-      const now = new Date();
-      
-      if (!isNaN(expDate.getTime())) {
-        const diffTime = expDate.getTime() - now.getTime();
-        const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-        
-        if (diffDays <= 7 && diffDays > 0) {
-          hasNotification = true;
-          if (diffDays === 1) {
-            toast('账户将于明天过期，请及时续费', { 
-              icon: '⚠️',
-              duration: 6000,
-              style: { background: '#f59e0b', color: '#fff' }
-            });
-          } else {
-            toast(`账户将于${diffDays}天后过期，请及时续费`, { 
-              icon: '⚠️',
-              duration: 6000,
-              style: { background: '#f59e0b', color: '#fff' }
-            });
-          }
-        } else if (diffDays <= 0) {
-          hasNotification = true;
-          toast('账户已过期，请立即续费', { 
-            icon: '⚠️',
-            duration: 8000,
-            style: { background: '#ef4444', color: '#fff' }
-          });
-        }
-      }
-    }
-    
-    // 检查隧道有效期
-    tunnels.forEach(tunnel => {
-      if (tunnel.expTime) {
-        const expDate = new Date(tunnel.expTime);
-        const now = new Date();
-        
-        if (!isNaN(expDate.getTime())) {
-          const diffTime = expDate.getTime() - now.getTime();
-          const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-          
-          if (diffDays <= 7 && diffDays > 0) {
-            hasNotification = true;
-            if (diffDays === 1) {
-              toast(`隧道"${tunnel.tunnelName}"将于明天过期`, { 
-                icon: '⚠️',
-                duration: 5000,
-                style: { background: '#f59e0b', color: '#fff' }
-              });
-            } else {
-              toast(`隧道"${tunnel.tunnelName}"将于${diffDays}天后过期`, { 
-                icon: '⚠️',
-                duration: 5000,
-                style: { background: '#f59e0b', color: '#fff' }
-              });
-            }
-          } else if (diffDays <= 0) {
-            hasNotification = true;
-            toast(`隧道"${tunnel.tunnelName}"已过期`, { 
-              icon: '⚠️',
-              duration: 6000,
-              style: { background: '#ef4444', color: '#fff' }
-            });
-          }
-        }
-      }
-    });
-    
-    // 如果显示了通知，记录防止重复
-    if (hasNotification) {
-      localStorage.setItem('lastNotified', notificationKey);
-    }
-  };
+  const [checkedAt, setCheckedAt] = useState(Date.now);
 
   useEffect(() => {
-    // 重置状态并加载数据，防止页面切换时显示旧数据
-    setLoading(true);
-    setUserInfo({} as UserInfo);
-    setUserTunnels([]);
-    setForwardList([]);
-    setStatisticsFlows([]);
-    
-    // 检查用户是否是管理员
-    setIsAdmin(currentAccountIsAdmin());
-    
-    loadPackageData();
+    let timer: number | undefined;
+    let pending: AbortController | undefined;
+    let dismiss: (() => void) | undefined;
+    let failed = false;
 
-  }, []);
+    function stop() {
+      window.clearTimeout(timer);
+      pending?.abort();
+    }
 
-  const loadPackageData = async () => {
-    setLoading(true);
-    try {
-      const res = await getUserPackageInfo();
-      if (res.code === 0) {
-        const data = res.data;
-        setUserInfo(data.userInfo || {});
-        setUserTunnels(data.tunnelPermissions || []);
+    async function refresh() {
+      stop();
+      const token = getToken();
+      if (document.hidden || !token) return;
+      const controller = new AbortController();
+      pending = controller;
+      const current = () => !controller.signal.aborted && token === getToken() && !document.hidden;
+      try {
+        const { code, data, msg } = await getUserPackageInfo(controller.signal);
+        if (!current()) return;
+        if (code !== 0 || !data?.userInfo?.id || !Array.isArray(data.tunnelPermissions)) {
+          throw new Error(msg || '获取套餐信息失败');
+        }
+
+        const user: UserInfo = data.userInfo;
+        const grants: UserTunnel[] = data.tunnelPermissions;
+        const now = Date.now();
+        setIsAdmin(currentAccountIsAdmin());
+        setUserInfo(user);
+        setUserTunnels(grants);
         setForwardList(data.forwards || []);
         setStatisticsFlows(data.statisticsFlows || []);
-        
-        // 检查有效期并显示通知
-        checkExpirationNotifications(data.userInfo, data.tunnelPermissions || []);
-      } else {
-        toast.error(res.msg || '获取套餐信息失败');
+        setCheckedAt(now);
+        failed = false;
+        dismiss = notifyExpiries(user, grants, now);
+        const next = nextExpiryCheck(now, [user.expTime, ...grants.map(g => g.expTime)]);
+        timer = window.setTimeout(refresh, Math.max(1, next - Date.now()));
+      } catch (error) {
+        if (!current()) return;
+        if (!failed) toast.error(error instanceof Error ? error.message : '获取套餐信息失败');
+        failed = true;
+        // Never infer a new phase from cached data during an outage.
+        timer = window.setTimeout(refresh, 60000);
+      } finally {
+        if (current()) setLoading(false);
       }
-    } catch (error) {
-      console.error('获取套餐信息失败:', error);
-      toast.error('获取套餐信息失败');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const formatFlow = (value: number, unit: string = 'bytes'): string => {
-    // 99999 表示无限制
-    if (value === 99999) {
-      return '无限制';
-    }
-    
-    if (unit === 'gb') {
-      return value + ' GB';
-    } else {
-      if (value === 0) return '0 B';
-      if (value < 1024) return value + ' B';
-      if (value < 1024 * 1024) return (value / 1024).toFixed(2) + ' KB';
-      if (value < 1024 * 1024 * 1024) return (value / (1024 * 1024)).toFixed(2) + ' MB';
-      return (value / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
-    }
-  };
-
-  const formatNumber = (value: number): string => {
-    // 99999 表示无限制
-    if (value === 99999) {
-      return '无限制';
-    }
-    return value.toString();
-  };
-
-  // 处理24小时流量统计数据
-  const processFlowChartData = () => {
-    // 生成最近24小时的时间数组（从当前小时往前推24小时）
-    const now = new Date();
-    const hours: string[] = [];
-    for (let i = 23; i >= 0; i--) {
-      const time = new Date(now.getTime() - i * 60 * 60 * 1000);
-      const hourString = time.getHours().toString().padStart(2, '0') + ':00';
-      hours.push(hourString);
     }
 
-    // 创建数据映射
-    const flowMap = new Map<string, number>();
-    statisticsFlows.forEach(item => {
-      flowMap.set(item.time, item.flow || 0);
-    });
+    function resume() {
+      stop();
+      if (document.hidden) dismiss?.();
+      else timer = window.setTimeout(refresh, 0);
+    }
 
-    // 生成图表数据，没有数据的小时显示为0
-    return hours.map(hour => ({
-      time: hour,
-      flow: flowMap.get(hour) || 0,
-      // 格式化显示用的流量值
-      formattedFlow: formatFlow(flowMap.get(hour) || 0)
-    }));
-  };
+    function accountChanged(event: StorageEvent) {
+      if (event.key !== 'token' && event.key !== null) return;
+      dismiss?.();
+      failed = false;
+      setLoading(true);
+      setUserInfo({} as UserInfo);
+      setUserTunnels([]);
+      setForwardList([]);
+      setStatisticsFlows([]);
+      setAddressModalOpen(false);
+      resume();
+    }
 
-
-  const getExpStatus = (expTime?: string) => {
-    if (!expTime) return { 
-      color: 'text-green-600 dark:text-green-400', 
-      bg: 'bg-green-50 dark:bg-green-500/10 border-green-200 dark:border-green-500/20',
-      text: '永久' 
+    resume();
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('focus', resume);
+    window.addEventListener('pageshow', resume);
+    window.addEventListener('storage', accountChanged);
+    return () => {
+      stop();
+      dismiss?.();
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('focus', resume);
+      window.removeEventListener('pageshow', resume);
+      window.removeEventListener('storage', accountChanged);
     };
-
-    const now = new Date();
-    const expDate = new Date(expTime);
-
-    if (isNaN(expDate.getTime())) {
-      return { 
-        color: 'text-gray-600 dark:text-gray-400', 
-        bg: 'bg-gray-50 dark:bg-black/10 border-gray-200 dark:border-gray-500/20',
-        text: '无效' 
-      };
-    }
-
-    if (expDate < now) {
-      return { 
-        color: 'text-red-600 dark:text-red-400', 
-        bg: 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20',
-        text: '已过期' 
-      };
-    }
-
-    const diffTime = expDate.getTime() - now.getTime();
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-    if (diffDays <= 7) {
-      return { 
-        color: 'text-red-600 dark:text-red-400', 
-        bg: 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20',
-        text: `${diffDays}天后过期` 
-      };
-    } else if (diffDays <= 30) {
-      return { 
-        color: 'text-orange-600 dark:text-orange-400', 
-        bg: 'bg-orange-50 dark:bg-orange-500/10 border-orange-200 dark:border-orange-500/20',
-        text: `${diffDays}天后过期` 
-      };
-    } else {
-      return { 
-        color: 'text-green-600 dark:text-green-400', 
-        bg: 'bg-green-50 dark:bg-green-500/10 border-green-200 dark:border-green-500/20',
-        text: `${diffDays}天后过期` 
-      };
-    }
-  };
+  }, []);
 
   const calculateUserTotalUsedFlow = (): number => {
     // 后端已按计费类型处理流量，前端直接使用入站+出站总和
@@ -312,13 +208,13 @@ export default function DashboardPage() {
       const totalUsed = calculateUserTotalUsedFlow();
       const totalLimit = (userInfo.flow || 0) * 1024 * 1024 * 1024;
       // 无限制时返回0%
-      if (userInfo.flow === 99999) return 0;
+      if (userInfo.flowUnlimited) return 0;
       return totalLimit > 0 ? Math.min((totalUsed / totalLimit) * 100, 100) : 0;
     } else if (type === 'forwards') {
       const totalUsed = forwardList.length;
       const totalLimit = userInfo.num || 0;
       // 无限制时返回0%
-      if (userInfo.num === 99999) return 0;
+      if (userInfo.numUnlimited) return 0;
       return totalLimit > 0 ? Math.min((totalUsed / totalLimit) * 100, 100) : 0;
     }
     return 0;
@@ -367,7 +263,7 @@ export default function DashboardPage() {
     const totalUsed = calculateTunnelUsedFlow(tunnel);
     const totalLimit = (tunnel.flow || 0) * 1024 * 1024 * 1024;
     // 无限制时返回0%
-    if (tunnel.flow === 99999) return 0;
+    if (tunnel.flowUnlimited) return 0;
     return totalLimit > 0 ? Math.min((totalUsed / totalLimit) * 100, 100) : 0;
   };
 
@@ -379,7 +275,7 @@ export default function DashboardPage() {
     const totalUsed = getTunnelUsedForwards(tunnel.tunnelId);
     const totalLimit = tunnel.num || 0;
     // 无限制时返回0%
-    if (tunnel.num === 99999) return 0;
+    if (tunnel.numUnlimited) return 0;
     return totalLimit > 0 ? Math.min((totalUsed / totalLimit) * 100, 100) : 0;
   };
 
@@ -387,13 +283,10 @@ export default function DashboardPage() {
     if (resetDay === undefined || resetDay === null) return '';
     if (resetDay === 0) return '不重置';
     
-    const now = new Date();
-    const dayInMonth = (month: number) => new Date(now.getFullYear(), month,
-      Math.min(resetDay, new Date(now.getFullYear(), month + 1, 0).getDate()));
-    const month = now.getMonth();
-    const next = now.getDate() <= dayInMonth(month).getDate() ? dayInMonth(month) : dayInMonth(month + 1);
-    const dayNumber = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000;
-    const daysUntilReset = dayNumber(next) - dayNumber(now);
+    const now = today(billingZone);
+    let next = now.set({ day: resetDay });
+    if (next.compare(now) < 0) next = now.add({ months: 1 }).set({ day: resetDay });
+    const daysUntilReset = next.compare(now);
 
     if (daysUntilReset === 0) {
       return '今日重置';
@@ -599,7 +492,7 @@ export default function DashboardPage() {
                      </svg>
                    </div>
                  </div>
-                 <p className="text-base lg:text-xl font-bold text-foreground truncate">{formatFlow(userInfo.flow, 'gb')}</p>
+                 <p className="text-base lg:text-xl font-bold text-foreground truncate">{formatLimit(userInfo.flow, userInfo.flowUnlimited, ' GiB')}</p>
                </div>
              </CardBody>
            </Card>
@@ -615,12 +508,12 @@ export default function DashboardPage() {
                      </svg>
                    </div>
                  </div>
-                 <p className="text-base lg:text-xl font-bold text-foreground truncate">{formatFlow(calculateUserTotalUsedFlow())}</p>
+                 <p className="text-base lg:text-xl font-bold text-foreground truncate">{formatBytes(calculateUserTotalUsedFlow())}</p>
                  <div className="mt-1">
-                   {renderProgressBar(calculateUsagePercentage('flow'), 'sm', userInfo.flow === 99999)}
+                   {renderProgressBar(calculateUsagePercentage('flow'), 'sm', userInfo.flowUnlimited)}
                    <div className="flex items-center justify-between mt-1">
                      <p className="text-xs text-default-500 truncate">
-                       {userInfo.flow === 99999 ? '无限制' : `${calculateUsagePercentage('flow').toFixed(1)}%`}
+                       {userInfo.flowUnlimited ? '无限制' : `${calculateUsagePercentage('flow').toFixed(1)}%`}
                      </p>
                      {(userInfo.flowResetTime !== undefined && userInfo.flowResetTime !== null) && (
                        <div className="text-xs text-default-500 flex items-center gap-1">
@@ -647,7 +540,7 @@ export default function DashboardPage() {
                      </svg>
                    </div>
                  </div>
-                 <p className="text-base lg:text-xl font-bold text-foreground truncate">{formatNumber(userInfo.num || 0)}</p>
+                 <p className="text-base lg:text-xl font-bold text-foreground truncate">{formatLimit(userInfo.num, userInfo.numUnlimited)}</p>
                </div>
              </CardBody>
            </Card>
@@ -665,9 +558,9 @@ export default function DashboardPage() {
                  </div>
                  <p className="text-base lg:text-xl font-bold text-foreground truncate">{forwardList.length}</p>
                  <div className="mt-1">
-                   {renderProgressBar(calculateUsagePercentage('forwards'), 'sm', userInfo.num === 99999)}
+                   {renderProgressBar(calculateUsagePercentage('forwards'), 'sm', userInfo.numUnlimited)}
                    <p className="text-xs text-default-500 mt-1 truncate">
-                     {userInfo.num === 99999 ? '无限制' : `${calculateUsagePercentage('forwards').toFixed(1)}%`}
+                     {userInfo.numUnlimited ? '无限制' : `${calculateUsagePercentage('forwards').toFixed(1)}%`}
                    </p>
                  </div>
                </div>
@@ -678,12 +571,13 @@ export default function DashboardPage() {
          {/* 24小时流量统计图表 */}
          <Card className="mb-6 lg:mb-8 border border-default-200 shadow-md">
            <CardHeader className="pb-3">
-             <div className="flex items-center gap-2">
+             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                <svg className="w-5 h-5 text-primary" fill="currentColor" viewBox="0 0 20 20">
                  <path d="M2 10a8 8 0 018-8v8h8a8 8 0 11-16 0z" />
                  <path d="M12 2.252A8.014 8.014 0 0117.748 8H12V2.252z" />
                </svg>
                <h2 className="text-lg lg:text-xl font-semibold text-foreground">24小时流量统计</h2>
+               <span className="text-xs text-default-500">北京时间 · 已完成时段</span>
              </div>
            </CardHeader>
            <CardBody className="pt-0">
@@ -700,7 +594,7 @@ export default function DashboardPage() {
                                     {/* 流量趋势图 */}
                    <div className="h-64 lg:h-80 w-full">
                      <ResponsiveContainer width="100%" height="100%">
-                       <LineChart data={processFlowChartData()}>
+                       <LineChart data={statisticsFlows.map(chartPoint)}>
                          <CartesianGrid stroke="hsl(var(--heroui-default-200))" strokeDasharray="3 3" />
                          <XAxis 
                            dataKey="time" 
@@ -725,9 +619,9 @@ export default function DashboardPage() {
                              if (active && payload && payload.length) {
                                return (
                                  <div className="bg-content1 border border-default-200 rounded-lg shadow-lg p-3">
-                                   <p className="font-medium text-foreground">{`时间: ${label}`}</p>
+                                   <p className="font-medium text-foreground">{`${payload[0].payload?.period ?? label}（北京时间）`}</p>
                                    <p className="text-primary">
-                                     {`流量: ${formatFlow(payload[0]?.value as number || 0)}`}
+                                     {`入账流量 ${formatBytes(payload[0]?.value as number || 0)}`}
                                    </p>
                                  </div>
                                );
@@ -776,7 +670,7 @@ export default function DashboardPage() {
             ) : (
                              <div className="space-y-3">
                  {userTunnels.map((tunnel) => {
-                   const tunnelExpStatus = getExpStatus(tunnel.expTime);
+                   const tunnelExpStatus = getExpStatus(tunnel.expTime, checkedAt);
                    return (
                      <div key={tunnel.id} className="border border-gray-200 dark:border-default-100 rounded-lg p-3 lg:p-4 hover:shadow-md transition-shadow">
                        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 mb-3">
@@ -786,7 +680,7 @@ export default function DashboardPage() {
                              <span className={`px-2 py-1 rounded-md text-xs font-medium ${tunnel.tunnelFlow === 1 ? 'bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300' : 'bg-orange-100 dark:bg-orange-500/20 text-orange-700 dark:text-orange-300'}`}>
                                {tunnel.tunnelFlow === 1 ? '单向计费' : '双向计费'}
                              </span>
-                             <span className={`px-2 py-1 rounded-md text-xs font-medium border ${tunnelExpStatus.bg} ${tunnelExpStatus.color}`}>
+                             <span title="北京时间" className={`px-2 py-1 rounded-md text-xs font-medium border ${tunnelExpStatus.bg} ${tunnelExpStatus.color}`}>
                                {tunnelExpStatus.text}
                              </span>
                              {(tunnel.flowResetTime !== undefined && tunnel.flowResetTime !== null) && (
@@ -801,24 +695,24 @@ export default function DashboardPage() {
                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 lg:gap-4">
                          <div>
                            <p className="text-sm text-default-600 mb-1">流量配额</p>
-                           <p className="font-semibold text-foreground">{formatFlow(tunnel.flow, 'gb')}</p>
+                           <p className="font-semibold text-foreground">{formatLimit(tunnel.flow, tunnel.flowUnlimited, ' GiB')}</p>
                          </div>
                          <div>
                            <p className="text-sm text-default-600 mb-1">已用流量</p>
-                           <p className="font-semibold text-foreground">{formatFlow(calculateTunnelUsedFlow(tunnel))}</p>
+                           <p className="font-semibold text-foreground">{formatBytes(calculateTunnelUsedFlow(tunnel))}</p>
                            <div className="mt-1">
-                             {renderProgressBar(calculateTunnelFlowPercentage(tunnel), 'sm', tunnel.flow === 99999)}
+                             {renderProgressBar(calculateTunnelFlowPercentage(tunnel), 'sm', tunnel.flowUnlimited)}
                            </div>
                          </div>
                          <div>
                            <p className="text-sm text-default-600 mb-1">转发配额</p>
-                           <p className="font-semibold text-foreground">{formatNumber(tunnel.num)}</p>
+                           <p className="font-semibold text-foreground">{formatLimit(tunnel.num, tunnel.numUnlimited)}</p>
                          </div>
                          <div>
                            <p className="text-sm text-default-600 mb-1">已用转发</p>
                            <p className="font-semibold text-foreground">{getTunnelUsedForwards(tunnel.tunnelId)}</p>
                            <div className="mt-1">
-                             {renderProgressBar(calculateTunnelForwardPercentage(tunnel), 'sm', tunnel.num === 99999)}
+                             {renderProgressBar(calculateTunnelForwardPercentage(tunnel), 'sm', tunnel.numUnlimited)}
                            </div>
                          </div>
                        </div>
@@ -890,15 +784,15 @@ export default function DashboardPage() {
                               <div className="grid grid-cols-3 gap-1 text-xs">
                                 <div className="text-center">
                                   <div className="text-default-500 mb-1">上传</div>
-                                  <div className="font-medium text-green-600 dark:text-green-400 truncate">{formatFlow(forward.inFlow || 0)}</div>
+                                  <div className="font-medium text-green-600 dark:text-green-400 truncate">{formatBytes(forward.inFlow || 0)}</div>
                                 </div>
                                 <div className="text-center">
                                   <div className="text-default-500 mb-1">下载</div>
-                                  <div className="font-medium text-orange-600 dark:text-orange-400 truncate">{formatFlow(forward.outFlow || 0)}</div>
+                                  <div className="font-medium text-orange-600 dark:text-orange-400 truncate">{formatBytes(forward.outFlow || 0)}</div>
                                 </div>
                                 <div className="text-center">
                                   <div className="text-default-500 mb-1">计费</div>
-                                  <div className="font-medium text-primary truncate">{formatFlow(calculateForwardBillingFlow(forward))}</div>
+                                  <div className="font-medium text-primary truncate">{formatBytes(calculateForwardBillingFlow(forward))}</div>
                                 </div>
                               </div>
                             </div>

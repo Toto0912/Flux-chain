@@ -16,7 +16,6 @@ func init() {
 }
 
 type serialDialer struct {
-	md     metadata
 	logger logger.Logger
 }
 
@@ -31,8 +30,8 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
 	}
 }
 
-func (d *serialDialer) Init(md md.Metadata) (err error) {
-	return d.parseMetadata(md)
+func (*serialDialer) Init(md.Metadata) error {
+	return nil
 }
 
 func (d *serialDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (net.Conn, error) {

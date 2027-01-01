@@ -57,8 +57,9 @@ type Backend interface {
 
 // AppliedItem pairs a PlanItem with its locally allocated connection-tracking token.
 type AppliedItem struct {
-	Item  PlanItem
-	Token uint16
+	Yielded bool
+	Item    PlanItem
+	Token   uint16
 }
 
 // IngressKey identifies a unicast-bound managed listen endpoint in kernel maps.

@@ -15,10 +15,10 @@ trap cleanup EXIT
 cat > "$scratch/compose.yml" <<'YAML'
 services:
   db:
-    image: alpine:3.20
+    image: ${FC_ORDER_IMAGE:-alpine:3.20}
     command: ["sleep", "60"]
   backend:
-    image: alpine:3.20
+    image: ${FC_ORDER_IMAGE:-alpine:3.20}
     command: ["sh", "-c", "sleep 3 && touch /tmp/ready && sleep 60"]
     depends_on: [db]
     healthcheck:
@@ -27,7 +27,7 @@ services:
       timeout: 1s
       retries: 15
   frontend:
-    image: alpine:3.20
+    image: ${FC_ORDER_IMAGE:-alpine:3.20}
     command: ["sleep", "60"]
     depends_on:
       backend:

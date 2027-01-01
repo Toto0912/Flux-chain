@@ -15,7 +15,6 @@ func init() {
 }
 
 type udpDialer struct {
-	md     metadata
 	logger logger.Logger
 }
 
@@ -30,8 +29,8 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
 	}
 }
 
-func (d *udpDialer) Init(md md.Metadata) (err error) {
-	return d.parseMetadata(md)
+func (*udpDialer) Init(md.Metadata) error {
+	return nil
 }
 
 func (d *udpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (net.Conn, error) {

@@ -27,18 +27,19 @@ var (
 )
 
 // defaultRoute is a Route without nodes.
-type defaultRoute struct{}
+type defaultRoute struct{ checkAddress func(string) error }
 
-func (*defaultRoute) Dial(ctx context.Context, network, address string, opts ...chain.DialOption) (net.Conn, error) {
+func (r *defaultRoute) Dial(ctx context.Context, network, address string, opts ...chain.DialOption) (net.Conn, error) {
 	var options chain.DialOptions
 	for _, opt := range opts {
 		opt(&options)
 	}
 
 	netd := dialer.Dialer{
-		Interface: options.Interface,
-		Netns:     options.Netns,
-		Logger:    options.Logger,
+		CheckAddress: r.checkAddress,
+		Interface:    options.Interface,
+		Netns:        options.Netns,
+		Logger:       options.Logger,
 	}
 	if options.SockOpts != nil {
 		netd.Mark = options.SockOpts.Mark

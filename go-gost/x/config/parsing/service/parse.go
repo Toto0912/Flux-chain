@@ -11,6 +11,7 @@ import (
 	"github.com/go-gost/core/chain"
 	"github.com/go-gost/core/handler"
 	"github.com/go-gost/core/hop"
+	"github.com/go-gost/core/limiter/traffic"
 	"github.com/go-gost/core/listener"
 	"github.com/go-gost/core/logger"
 	"github.com/go-gost/core/observer"
@@ -43,6 +44,27 @@ import (
 )
 
 func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
+	s, err := PrepareService(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := xservice.BindTraffic(s); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	PublishLimiter(cfg)
+	return s, nil
+}
+
+func PublishLimiter(cfg *config.ServiceConfig) {
+	if config.IsManagedForward(cfg.Name) && !strings.HasSuffix(cfg.Name, "_tls") {
+		registry.ForwardLimit(cfg.Name, cfg.Limiter)
+	}
+}
+
+// PrepareService binds the listener. Full reload defers accounting and live
+// limiter changes until every candidate listener has opened successfully.
+func PrepareService(cfg *config.ServiceConfig) (service.Service, error) {
 	if cfg.Listener == nil {
 		cfg.Listener = &config.ListenerConfig{}
 	}
@@ -184,6 +206,17 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		)
 	}
 
+	var trafficLimit traffic.TrafficLimiter
+	if config.IsManagedForward(cfg.Name) && !strings.HasSuffix(cfg.Name, "_tls") {
+		trafficLimit = registry.ForwardLimitHandle(cfg.Name)
+	} else {
+		trafficLimit = cache_limiter.NewCachedTrafficLimiter(
+			registry.TrafficLimiterRegistry().Get(cfg.Limiter),
+			cache_limiter.RefreshIntervalOption(limiterRefreshInterval),
+			cache_limiter.CleanupIntervalOption(limiterCleanupInterval),
+			cache_limiter.ScopeOption(limiterScope),
+		)
+	}
 	listenOpts := []listener.Option{
 		listener.AddrOption(cfg.Addr),
 		listener.RouterOption(xchain.NewRouter(routerOpts...)),
@@ -191,14 +224,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		listener.AuthOption(auth_parser.Info(cfg.Listener.Auth)),
 		listener.TLSConfigOption(tlsConfig),
 		listener.AdmissionOption(xadmission.AdmissionGroup(admissions...)),
-		listener.TrafficLimiterOption(
-			cache_limiter.NewCachedTrafficLimiter(
-				registry.TrafficLimiterRegistry().Get(cfg.Limiter),
-				cache_limiter.RefreshIntervalOption(limiterRefreshInterval),
-				cache_limiter.CleanupIntervalOption(limiterCleanupInterval),
-				cache_limiter.ScopeOption(limiterScope),
-			),
-		),
+		listener.TrafficLimiterOption(trafficLimit),
 		listener.ConnLimiterOption(registry.ConnLimiterRegistry().Get(cfg.CLimiter)),
 		listener.ServiceOption(cfg.Name),
 		listener.ProxyProtocolOption(ppv),
@@ -319,6 +345,9 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 	}
 
 	router := xchain.NewRouter(routerOpts...)
+	if cfg.Forwarder != nil {
+		router.TargetPolicy = cfg.Forwarder.TargetPolicy
+	}
 	var h handler.Handler
 	if rf := registry.HandlerRegistry().Get(cfg.Handler.Type); rf != nil {
 		h = rf(

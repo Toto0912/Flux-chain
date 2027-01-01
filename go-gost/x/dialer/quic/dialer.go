@@ -61,7 +61,7 @@ func (d *quicDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
 	defer d.sessionMutex.Unlock()
 
 	session, ok := d.sessions[addr]
-	if !ok {
+	if !ok || session.retired.Load() || session.session.Context().Err() != nil {
 		options := &dialer.DialOptions{}
 		for _, opt := range opts {
 			opt(options)
@@ -91,9 +91,15 @@ func (d *quicDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
 		d.sessions[addr] = session
 	}
 
-	conn, err = session.GetConn()
+	conn, err = session.GetConn(ctx)
 	if err != nil {
-		session.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		session.retired.Store(true)
+		if session.active.Load() == 0 {
+			_ = session.Close()
+		}
 		delete(d.sessions, addr)
 		return nil, err
 	}
@@ -121,6 +127,9 @@ func (d *quicDialer) initSession(ctx context.Context, addr net.Addr, conn net.Pa
 	if err != nil {
 		return nil, err
 	}
+	// DialEarly received a caller-owned packet socket. Its lifetime is
+	// the transport, even if the pool has already chosen a replacement.
+	context.AfterFunc(session.Context(), func() { _ = conn.Close() })
 	return &quicSession{session: session}, nil
 }
 

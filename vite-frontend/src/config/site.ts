@@ -1,8 +1,6 @@
 import { getConfigByName, getConfigs } from '@/api';
 import { PRODUCT_NAME, PRODUCT_VERSION, resolveSiteName } from './product';
 
-export type SiteConfig = typeof siteConfig;
-
 // 缓存相关常量
 const CACHE_PREFIX = 'vite_config_';
 const VERSION = PRODUCT_VERSION;
@@ -90,9 +88,9 @@ export const getCachedConfigs = async (): Promise<Record<string, string>> => {
   if (response.code !== 0 || !response.data || typeof response.data !== 'object') {
     throw new Error('读取站点配置失败');
   }
-  const configs = { ...response.data };
-  if ('app_name' in configs) configs.app_name = resolveSiteName(configs.app_name);
-  return configs;
+  // The editor needs the stored spelling as its compare-and-save baseline.
+  // Display aliases belong to the title and navigation, not the settings form.
+  return { ...response.data };
 };
 
 // 动态更新网站配置

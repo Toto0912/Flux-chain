@@ -1,3 +1,4 @@
+import { usePasswordDialog } from "@/hooks/use-password-dialog";
 import { isAdmin as currentAccountIsAdmin } from '@/utils/auth';
 import { useSiteName } from "@/config/use-site-name";
 import { ProductAttribution } from '@/components/product-attribution';
@@ -5,13 +6,10 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Button } from "@heroui/button";
 import { Dropdown, DropdownTrigger, DropdownMenu, DropdownItem } from "@heroui/dropdown";
-import { Modal, ModalContent, ModalHeader, ModalBody, ModalFooter, useDisclosure } from "@heroui/modal";
-import { Input } from "@heroui/input";
-import { toast } from 'react-hot-toast';
 
 import { Logo } from '@/components/icons';
 import { ThemeSwitcher } from '@/components/theme-switcher';
-import { getTelegramStatus, updatePassword } from '@/api';
+import { getTelegramStatus } from '@/api';
 import { safeLogout } from '@/utils/logout';
 import { siteConfig } from '@/config/site';
 
@@ -23,13 +21,6 @@ interface MenuItem {
   userOnly?: boolean;
 }
 
-interface PasswordForm {
-  newUsername: string;
-  currentPassword: string;
-  newPassword: string;
-  confirmPassword: string;
-}
-
 export default function AdminLayout({
   children,
 }: {
@@ -38,20 +29,12 @@ export default function AdminLayout({
   const siteName = useSiteName();
   const navigate = useNavigate();
   const location = useLocation();
-  const { isOpen, onOpen, onOpenChange } = useDisclosure();
 
   const [isMobile, setIsMobile] = useState(false);
   const [mobileMenuVisible, setMobileMenuVisible] = useState(false);
   const [username, setUsername] = useState('');
   const [isAdmin, setIsAdmin] = useState(false);
   const [telegramEnabled, setTelegramEnabled] = useState(false);
-  const [passwordLoading, setPasswordLoading] = useState(false);
-  const [passwordForm, setPasswordForm] = useState<PasswordForm>({
-    newUsername: '',
-    currentPassword: '',
-    newPassword: '',
-    confirmPassword: ''
-  });
 
   // 菜单项配置
   const menuItems: MenuItem[] = [
@@ -213,66 +196,7 @@ export default function AdminLayout({
     }
   };
 
-  // 密码表单验证
-  const validatePasswordForm = (): boolean => {
-    if (!passwordForm.newUsername.trim()) {
-      toast.error('请输入新用户名');
-      return false;
-    }
-    if (passwordForm.newUsername.length < 3) {
-      toast.error('用户名长度至少3位');
-      return false;
-    }
-    if (!passwordForm.currentPassword) {
-      toast.error('请输入当前密码');
-      return false;
-    }
-    if (!passwordForm.newPassword) {
-      toast.error('请输入新密码');
-      return false;
-    }
-    if (passwordForm.newPassword.length < 6) {
-      toast.error('新密码长度不能少于6位');
-      return false;
-    }
-    if (passwordForm.newPassword !== passwordForm.confirmPassword) {
-      toast.error('两次输入密码不一致');
-      return false;
-    }
-    return true;
-  };
-
-  // 提交密码修改
-  const handlePasswordSubmit = async () => {
-    if (!validatePasswordForm()) return;
-
-    setPasswordLoading(true);
-    try {
-      const response = await updatePassword(passwordForm);
-      if (response.code === 0) {
-        toast.success('密码修改成功，请重新登录');
-        onOpenChange();
-        handleLogout();
-      } else {
-        toast.error(response.msg || '密码修改失败');
-      }
-    } catch (error) {
-      toast.error('修改密码时发生错误');
-      console.error('修改密码错误:', error);
-    } finally {
-      setPasswordLoading(false);
-    }
-  };
-
-  // 重置密码表单
-  const resetPasswordForm = () => {
-    setPasswordForm({
-      newUsername: '',
-      currentPassword: '',
-      newPassword: '',
-      confirmPassword: ''
-    });
-  };
+  const { openPasswordForm, passwordDialog } = usePasswordDialog(handleLogout);
 
   // 过滤菜单项（根据权限）
   const filteredMenuItems = menuItems.filter(item => {
@@ -320,7 +244,7 @@ export default function AdminLayout({
          <nav className="flex-1 px-4 py-6 overflow-y-auto">
            <ul className="space-y-1">
             {filteredMenuItems.map((item) => {
-              const isActive = location.pathname === item.path;
+              const isActive = location.pathname === item.path || (item.path === "/node" && location.pathname === "/node/operations");
               return (
                 <li key={item.path}>
                                      <button
@@ -377,7 +301,8 @@ export default function AdminLayout({
 
           <div className="flex min-w-0 items-center gap-3">
             {/* 用户菜单 */}
-             <Dropdown placement="bottom-end">
+             {/* 改密弹窗需要立即接管焦点，避免菜单退出时同时锁定焦点。 */}
+             <Dropdown placement="bottom-end" disableAnimation>
                <DropdownTrigger>
                  <Button variant="light" className="min-w-0 text-sm font-medium text-foreground">
                    <span className="truncate">{username}</span>
@@ -394,7 +319,7 @@ export default function AdminLayout({
                       <path fillRule="evenodd" d="M18 8a6 6 0 01-7.743 5.743L10 14l-1 1-1 1H6v2H2v-4l4.257-4.257A6 6 0 1118 8zm-6-4a1 1 0 100 2 2 2 0 012 2 1 1 0 102 0 4 4 0 00-4-4z" clipRule="evenodd" />
                     </svg>
                   }
-                  onPress={onOpen}
+                  onPress={openPasswordForm}
                 >
                   修改密码
                 </DropdownItem>
@@ -423,73 +348,7 @@ export default function AdminLayout({
         </main>
       </div>
 
-      {/* 修改密码弹窗 */}
-      <Modal 
-        isOpen={isOpen} 
-        onOpenChange={() => {
-          onOpenChange();
-          resetPasswordForm();
-        }}
-        size="2xl"
-        scrollBehavior="outside"
-        backdrop="blur"
-        placement="center"
-      >
-                 <ModalContent>
-           {(onClose: () => void) => (
-            <>
-              <ModalHeader className="flex flex-col gap-1">修改密码</ModalHeader>
-              <ModalBody>
-                                 <div className="space-y-4">
-                   <Input
-                     label="新用户名"
-                     placeholder="请输入新用户名（至少3位）"
-                     value={passwordForm.newUsername}
-                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPasswordForm(prev => ({ ...prev, newUsername: e.target.value }))}
-                     variant="bordered"
-                   />
-                   <Input
-                     label="当前密码"
-                     type="password"
-                     placeholder="请输入当前密码"
-                     value={passwordForm.currentPassword}
-                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPasswordForm(prev => ({ ...prev, currentPassword: e.target.value }))}
-                     variant="bordered"
-                   />
-                   <Input
-                     label="新密码"
-                     type="password"
-                     placeholder="请输入新密码（至少6位）"
-                     value={passwordForm.newPassword}
-                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPasswordForm(prev => ({ ...prev, newPassword: e.target.value }))}
-                     variant="bordered"
-                   />
-                   <Input
-                     label="确认密码"
-                     type="password"
-                     placeholder="请再次输入新密码"
-                     value={passwordForm.confirmPassword}
-                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPasswordForm(prev => ({ ...prev, confirmPassword: e.target.value }))}
-                     variant="bordered"
-                   />
-                 </div>
-              </ModalBody>
-              <ModalFooter>
-                <Button color="default" variant="light" onPress={onClose}>
-                  取消
-                </Button>
-                <Button 
-                  color="primary" 
-                  onPress={handlePasswordSubmit}
-                  isLoading={passwordLoading}
-                >
-                  确定
-                </Button>
-              </ModalFooter>
-            </>
-          )}
-        </ModalContent>
-      </Modal>
+      {passwordDialog}
     </div>
   );
 }

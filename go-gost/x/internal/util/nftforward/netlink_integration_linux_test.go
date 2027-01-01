@@ -5,6 +5,9 @@ package nftforward
 import (
 	"context"
 	"fmt"
+	wire "github.com/Toto0912/Flux-chain/shared/protocol"
+	"github.com/Toto0912/Flux-chain/shared/testkit"
+	"github.com/go-gost/x/meter"
 	"io"
 	"net"
 	"os"
@@ -215,6 +218,7 @@ func TestLinuxKernelDualProtocolAndExactByteAccounting(t *testing.T) {
 	// Apply nftables dual-protocol rule inside nsF
 	tmpDir := t.TempDir()
 	var coord *Coordinator
+	var ledger *meter.Book
 	must(runInNS(nsF, func() error {
 		b, err := NewLinuxNetlinkBackend()
 		if err != nil {
@@ -243,6 +247,38 @@ func TestLinuxKernelDualProtocolAndExactByteAccounting(t *testing.T) {
 					SNAT:    "10.200.2.1", Billing: "account", BindingID: "b1", MeterEpoch: 1, LeaseSeconds: 30,
 				},
 			},
+		}
+		site := wire.Site{InstallationID: "meter-kernel", NodeID: 1, InstanceID: coord.state.InstanceID}
+		coord.nodeID = 1
+		ledger, err = meter.Open(filepath.Join(tmpDir, "book"), site, true)
+		if err != nil {
+			return err
+		}
+		t.Cleanup(func() { ledger.Close() })
+		if err = coord.AttachLedger(ledger); err != nil {
+			return err
+		}
+		for i := range req.Items {
+			item := &req.Items[i]
+			item.Generation = 1
+			item.ServiceName = "1_7_2_" + item.Transport
+			a, w := testkit.Sample()
+			m := a.Meters[0]
+			m.Engine = "nftables"
+			m.MeterBasis = "nft_ip_bytes"
+			m.Owner.OwnerID = 1
+			m.BindingID = "b1"
+			m.Generation = 1
+			m.ResourceID = item.ResourceID
+			m.ServiceName = item.ServiceName
+			m.Stream = wire.StreamKey{Site: site, StreamID: item.ResourceID, MeterEpoch: 1}
+			terms, e := meter.FromWallet(m, a.Price, 1, w)
+			if e != nil {
+				return e
+			}
+			if err = coord.ArmMeter(m, terms, wire.Position{}, time.Now().UnixMilli()); err != nil {
+				return err
+			}
 		}
 		rec := coord.ActivatePlan(context.Background(), req)
 		if !rec.Success {
@@ -313,6 +349,27 @@ func TestLinuxKernelDualProtocolAndExactByteAccounting(t *testing.T) {
 		}
 		if tcpRes.ActiveFlows == 0 {
 			return fmt.Errorf("TCP witness missing before UDP fence")
+		}
+		coord.SampleAndFlushUsage(context.Background())
+		if len(coord.state.PendingBatches) != 0 {
+			return fmt.Errorf("legacy queue not isolated")
+		}
+		for _, id := range []string{"fwd-1-udp", "fwd-1-tcp"} {
+			p, ok, e := ledger.Packet(coord.streams[id], func(wire.Settlement) bool { return true })
+			if e != nil || !ok || p.RawEnd.D == 0 || p.RawEnd.U == 0 {
+				return fmt.Errorf("entry missing %s: %v", id, e)
+			}
+			if id == "fwd-1-udp" && (p.RawEnd.D != 151000 || p.RawEnd.U != 151000) {
+				return fmt.Errorf("wrong IP byte basis: %+v", p.RawEnd)
+			}
+			t.Logf("%s unified settle raw %d/%d", id, p.RawEnd.D, p.RawEnd.U)
+			charge, e := p.Cost()
+			if e != nil {
+				return e
+			}
+			if e = ledger.Confirm(p.ACK(charge)); e != nil {
+				return e
+			}
 		}
 		// Fence UDP rule and verify immediate drop on subsequent packet
 		fence := coord.FenceService(context.Background(), PlanRequest{
@@ -650,8 +707,13 @@ func TestLinuxKernelThreeHopChainWithPeerFilterAndScopedTcpProbe(t *testing.T) {
 func TestLinuxKernelRoundRobinRandomAndLeaseExpiry(t *testing.T) {
 	requireRootNetnsTest(t)
 
-	nsC,nsF,nsT,_:=newForwardNetns(t)
-    must:=func(err error){t.Helper();if err!=nil{t.Fatal(err)}}
+	nsC, nsF, nsT, _ := newForwardNetns(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 	var hits [4]atomic.Int64
@@ -934,15 +996,15 @@ func TestLinuxKernelOrdinaryForwardMasqueradeWithoutExplicitSNAT(t *testing.T) {
 	}
 }
 
-func newForwardNetns(t *testing.T)(string,string,string,string){
-    t.Helper()
-    sfx := fmt.Sprintf("lb%d", time.Now().UnixNano()%10000)
+func newForwardNetns(t *testing.T) (string, string, string, string) {
+	t.Helper()
+	sfx := fmt.Sprintf("lb%d", time.Now().UnixNano()%10000)
 	nsC, nsF, nsT := "fc_c_"+sfx, "fc_f_"+sfx, "fc_t_"+sfx
 	for _, ns := range []string{nsC, nsF, nsT} {
 		if err := runIP("netns", "add", ns); err != nil {
 			t.Fatalf("add netns %s: %v", ns, err)
 		}
-		t.Cleanup(func(){_ = runIP("netns","del",ns)})
+		t.Cleanup(func() { _ = runIP("netns", "del", ns) })
 		_ = runIP("netns", "exec", ns, "ip", "link", "set", "lo", "up")
 	}
 	must := func(err error) {
@@ -970,6 +1032,5 @@ func newForwardNetns(t *testing.T)(string,string,string,string){
 	must(runIP("netns", "exec", nsT, "ip", "route", "add", "default", "via", "10.202.2.1"))
 	must(runIP("netns", "exec", nsF, "sysctl", "-w", "net.ipv4.ip_forward=1"))
 
-
-    return nsC,nsF,nsT,sfx
+	return nsC, nsF, nsT, sfx
 }

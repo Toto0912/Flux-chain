@@ -1,3 +1,7 @@
+import { useForwardImport, type ImportResult } from "@/components/forward-import";
+import { CreateNotice, useCreateRequest } from "@/components/create-request";
+import { useEditImpact } from "@/components/edit-impact";
+import { observed, requested, RuntimeDetail, runLabel, runtimeText, type RuleState } from "@/components/rule-status";
 import { SwitchProgress, checkedSwitch, type SwitchTask } from "@/components/engine-switch-progress";
 import { isAdmin } from "@/utils/auth";
 import { useForwardCleanup } from "@/components/forward-cleanup";
@@ -59,6 +63,7 @@ import { defaultTargetHealth, TargetHealthDialog, TargetHealthFields, type Targe
 import { parseUdpEchoPort, UDP_ECHO_PORT, UdpEchoInstall } from "@/components/udp-echo-install";
 
 interface Forward {
+  editVersion: string;
   tunnelType?: number;
   id: number;
   name: string;
@@ -67,6 +72,7 @@ interface Forward {
   inIp: string;
   inPort: number;
   pendingReason?: string;
+  targetWarning?: string;
   operationType?: string;
   recoveryEligible?: boolean;
   remoteAddr: string;
@@ -78,6 +84,7 @@ interface Forward {
   probeMode?: ForwardProbeMode;
   udpEchoPort?: number;
   targetHealth?: TargetHealthSettings;
+  targetHealthInvalid?: boolean;
   serviceRunning: boolean;
   createdTime: string;
   userName?: string;
@@ -89,6 +96,7 @@ interface Forward {
   switchTask?: SwitchTask;
   engineOperationId?: string;
   engineOperationPhase?: string;
+  runtime?: RuleState;
   nftLeaseIssue?: string;
 }
 
@@ -104,6 +112,8 @@ interface Tunnel {
 
 interface ForwardForm {
   id?: number;
+  expectedStatus?: number;
+  originalTunnelId?: number;
   userId?: number;
   name: string;
   tunnelId: number | null;
@@ -193,6 +203,8 @@ const isAutoRecovering = (rule: Forward) =>
   rule.nftLeaseIssue === 'RECOVERING';
 
 export default function ForwardPage() {
+  const creation = useCreateRequest("forward", createForward);
+  const batch = useForwardImport(createForward);
   const [loading, setLoading] = useState(true);
   const cleanup = useForwardCleanup(isAdmin());
   const latestListRequest = useRef(0);
@@ -229,6 +241,7 @@ export default function ForwardPage() {
   
   // 模态框状态
   const [modalOpen, setModalOpen] = useState(false);
+  const impact = useEditImpact(modalOpen);
   const [engineForwardId, setEngineForwardId] = useState<number | null>(null);
   const engineForward = forwards.find(f => f.id === engineForwardId);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
@@ -236,7 +249,8 @@ export default function ForwardPage() {
   const [diagnosisModalOpen, setDiagnosisModalOpen] = useState(false);
   const [healthForward, setHealthForward] = useState<Forward | null>(null);
   const [isEdit, setIsEdit] = useState(false);
-  const [submitLoading, setSubmitLoading] = useState(false);
+  const { editor } = impact;
+  const submitLoading = editor.busy;
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [diagnosisLoading, setDiagnosisLoading] = useState(false);
   const orderKey = 'forward-order:' + JwtUtil.getUserIdFromToken();
@@ -257,15 +271,18 @@ export default function ForwardPage() {
   // 导入相关状态
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importData, setImportData] = useState('');
-  const [importLoading, setImportLoading] = useState(false);
+  const importLoading = batch.busy;
   const [selectedTunnelForImport, setSelectedTunnelForImport] = useState<number | null>(null);
-  const [importResults, setImportResults] = useState<Array<{
-    line: string;
-    success: boolean;
-    message: string;
-    forwardName?: string;
-  }>>([]);
-  
+  const [importResults, setImportResults] = useState<ImportResult[]>([]);
+
+  // A batch can finish after navigation or a layout remount. Refresh only
+  // the page that is still subscribed, including a newly mounted one.
+  const wasImporting = useRef(importLoading);
+  useEffect(() => {
+    if (wasImporting.current && !importLoading) void loadData(false);
+    wasImporting.current = importLoading;
+  }, [importLoading]);
+
   // 表单状态
   const [form, setForm] = useState<ForwardForm>({
     name: '',
@@ -281,6 +298,9 @@ export default function ForwardPage() {
   const [errors, setErrors] = useState<{[key: string]: string}>({});
   const [selectedTunnel, setSelectedTunnel] = useState<Tunnel | null>(null);
 
+  const portHint = isEdit && form.tunnelId === form.originalTunnelId ? '留空保留原端口' : '留空自动分配';
+  const portRange = selectedTunnel?.inNodePortSta && selectedTunnel.inNodePortEnd
+    ? `允许范围 ${selectedTunnel.inNodePortSta}–${selectedTunnel.inNodePortEnd}` : '';
   const currentTunnelType = selectedTunnel?.type ?? (isEdit ? forwards.find(f => f.id === form.id && f.tunnelId === form.tunnelId)?.tunnelType : undefined);
   const targetOptions = nftTargetOptions(form.remoteAddr, selectedTunnel?.nftAllowedFamilies, form.nftTargetFamily);
   const nftTargetFamily = form.forwardEngine === 'nftables' ? targetOptions.family : undefined;
@@ -374,7 +394,7 @@ export default function ForwardPage() {
       if (forwardsRes.code === 0) {
         const forwardsData = forwardsRes.data?.map((forward: any) => ({
           ...forward,
-          serviceRunning: forward.status === 1
+          serviceRunning: requested(forward)
         })) || [];
         setForwards(forwardsData);
         setPendingDeletes(ids => forwardsData.filter((rule: Forward) =>
@@ -556,6 +576,8 @@ export default function ForwardPage() {
 
   // 新增转发
   const handleAdd = () => {
+    if (editor.ref.current?.saving || !creation.mayCreate()) return;
+    editor.open(null);
     setIsEdit(false);
     setForm({
       name: '',
@@ -574,9 +596,15 @@ export default function ForwardPage() {
 
   // 编辑转发
   const handleEdit = (forward: Forward) => {
+    if (editor.ref.current?.saving) return;
+    if (forward.targetHealthInvalid) {
+      toast.error("已保存的目标健康检查配置无效，请重新设置或明确关闭探测");
+    }
     setIsEdit(true);
-    setForm({
+    const initial: ForwardForm = {
       id: forward.id,
+      expectedStatus: forward.status,
+      originalTunnelId: forward.tunnelId,
       userId: forward.userId,
       name: forward.name,
       tunnelId: forward.tunnelId,
@@ -589,7 +617,18 @@ export default function ForwardPage() {
       targetHealth: forward.targetHealth,
       nftTargetFamily: forward.nftTargetFamily,
       forwardEngine: forward.forwardEngine || forward.effectiveEngine || 'gost',
+    };
+    editor.open({
+      id: forward.id, expectedVersion: forward.editVersion, expectedStatus: forward.status,
+      fields: {
+        name: forward.name, tunnelId: forward.tunnelId, inPort: forward.inPort,
+        remoteAddr: forward.remoteAddr, interfaceName: initial.interfaceName,
+        strategy: initial.strategy, probeMode: initial.probeMode, udpEchoPort: forward.udpEchoPort || UDP_ECHO_PORT,
+        targetHealth: forward.targetHealthInvalid ? null : forward.targetHealth || { enabled: false },
+        nftTargetFamily: forward.nftTargetFamily ?? null, forwardEngine: initial.forwardEngine,
+      },
     });
+    setForm(initial);
     const tunnel = tunnels.find(t => t.id === forward.tunnelId);
     setSelectedTunnel(tunnel || null);
     setErrors({});
@@ -603,9 +642,8 @@ export default function ForwardPage() {
   };
 
   const pendingDeployment = forwards.some(rule => rule.switchTask?.pending ||
-    (rule.status === -3 || rule.status === -2) && rule.operationType !== 'remove' &&
-    (rule.forwardEngine === 'nftables' || rule.effectiveEngine === 'nftables' || Boolean(rule.engineOperationId)));
-  const watchLeases = forwards.some(rule => rule.status === 1 && rule.effectiveEngine === "nftables");
+    (rule.status === -3 || rule.status === -2) && rule.operationType !== 'remove');
+  const watchLeases = forwards.some(rule => (!!rule.runtime && rule.runtime.syncState !== "confirmed" || rule.status === 1 && (!!rule.runtime || rule.effectiveEngine === "nftables")));
   useEffect(() => {
     const pending = pendingDeletes.length > 0 || pendingDeployment;
     if (!pending && (!watchLeases || loading)) return;
@@ -686,7 +724,8 @@ export default function ForwardPage() {
       return;
     }
     
-    setSubmitLoading(true);
+    const session = editor.ref.current;
+    if (!session || !editor.start(session)) return;
     try {
       const processedRemoteAddr = form.remoteAddr
         .split('\n')
@@ -696,48 +735,33 @@ export default function ForwardPage() {
         .join(',');
 
       const addressCount = processedRemoteAddr.split(',').length;
+      if (session.original?.fields.targetHealth === null && !form.targetHealth) {
+        toast.error("请重新设置目标健康检查，或明确关闭探测");
+        return;
+      }
       const targetHealth = addressCount > 1 && form.targetHealth?.enabled ? form.targetHealth : { enabled: false };
       const parsedEchoPort = parseUdpEchoPort(form.udpEchoPort).port;
       
-      let res;
-      if (isEdit) {
-        // 更新时确保包含必要字段
-        const updateData = {
-          id: form.id,
-          userId: form.userId,
-          name: form.name,
-          tunnelId: form.tunnelId,
-          inPort: form.inPort,
-          remoteAddr: processedRemoteAddr,
-          nftTargetFamily,
-          interfaceName: form.interfaceName,
-          strategy: addressCount > 1 ? form.strategy : 'fifo',
-          targetHealth,
-          probeMode: form.probeMode ?? "tcp",
-          udpEchoPort: parsedEchoPort,
-          forwardEngine: currentTunnelType === 2 ? 'gost' : form.forwardEngine || 'gost',
-        };
-        res = await updateForward(updateData);
-      } else {
-        // 创建时不需要id和userId（后端会自动设置）
-        const createData = {
-          name: form.name,
-          tunnelId: form.tunnelId,
-          inPort: form.inPort,
-          remoteAddr: processedRemoteAddr,
-          nftTargetFamily,
-          interfaceName: form.interfaceName,
-          strategy: addressCount > 1 ? form.strategy : 'fifo',
-          targetHealth,
-          probeMode: form.probeMode,
-          udpEchoPort: parsedEchoPort,
-          forwardEngine: currentTunnelType === 2 ? 'gost' : form.forwardEngine || 'gost',
-        };
-        res = await createForward(createData);
+      const data = {
+        name: form.name, tunnelId: form.tunnelId, inPort: form.inPort,
+        remoteAddr: processedRemoteAddr, nftTargetFamily,
+        interfaceName: form.interfaceName || '', strategy: addressCount > 1 ? form.strategy : 'fifo',
+        targetHealth, probeMode: form.probeMode, udpEchoPort: parsedEchoPort,
+        forwardEngine: currentTunnelType === 2 ? 'gost' : form.forwardEngine || 'gost',
+      };
+      if (isEdit && !forwards.some(row => row.id === form.id)) {
+        toast.error("规则已变更，请刷新后重试");
+        return;
       }
-      
+      const res = isEdit
+        ? await impact.save(updateForward, { ...data, name: form.name.trim(), udpEchoPort: parsedEchoPort ?? UDP_ECHO_PORT, probeMode: form.probeMode ?? 'tcp', nftTargetFamily: nftTargetFamily ?? null })
+        : await creation.send(data);
+      if (!res || session !== editor.ref.current) return;
+
       if (res.code === 0 || res.code === 202) {
         if (res.code === 202) toast(res.msg || '已受理，等待节点确认');
+        else if (!isEdit && res.data?.replayed) toast(res.msg || '原请求已处理，请查看原规则');
+        else if (isEdit && form.expectedStatus === 0) toast.success('已保存，规则仍暂停');
         else toast.success(isEdit ? '修改成功' : '创建成功');
         setModalOpen(false);
         await loadData(false);
@@ -758,7 +782,7 @@ export default function ForwardPage() {
       console.error('提交失败:', error);
       toast.error('操作失败');
     } finally {
-      setSubmitLoading(false);
+      editor.finish(session);
     }
   };
 
@@ -787,7 +811,7 @@ export default function ForwardPage() {
       } else {
         toast.error(res.msg || '操作失败');
       }
-      if (res.code === 202 || forward.effectiveEngine === 'nftables') await loadData(false);
+      if (res.code === 202 || forward.runtime || forward.effectiveEngine === 'nftables') await loadData(false);
     } catch {
       toast.error('网络错误，请核实服务状态');
       await loadData(false);
@@ -1053,136 +1077,21 @@ export default function ForwardPage() {
     await copyToClipboard(exportData, '转发数据');
   };
 
-  // 导入转发数据
   const handleImport = () => {
-    setImportData('');
-    setImportResults([]);
-    setSelectedTunnelForImport(null);
+    if (!importLoading) {
+      setImportData('');
+      setImportResults([]);
+      setSelectedTunnelForImport(null);
+    }
     setImportModalOpen(true);
   };
 
-  // 执行导入
-  const executeImport = async () => {
-    if (!importData.trim()) {
-      toast.error('请输入要导入的数据');
-      return;
-    }
-
-    if (!selectedTunnelForImport) {
-      toast.error('请选择要导入的隧道');
-      return;
-    }
-
-    setImportLoading(true);
-    setImportResults([]); // 清空之前的结果
-
-    try {
-      const lines = importData.trim().split('\n').filter(line => line.trim());
-      
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
-        let parts: string[] = [];
-        try {
-          const fields = line.startsWith('["') ? JSON.parse(line) : line.split('|');
-          if (Array.isArray(fields) && [2, 3].includes(fields.length) && fields.every(field => typeof field === 'string')) parts = fields;
-        } catch { /* The row-level format error is reported below. */ }
-        
-        if (parts.length < 2) {
-          setImportResults(prev => [{
-            line,
-            success: false,
-            message: '格式错误：请使用导出的 JSON 行，或目标|名称|可选端口'
-          }, ...prev]);
-          continue;
-        }
-
-        const [remoteAddr, name, inPort] = parts;
-        
-        if (!remoteAddr.trim() || !name.trim()) {
-          setImportResults(prev => [{
-            line,
-            success: false,
-            message: '目标地址和转发名称不能为空'
-          }, ...prev]);
-          continue;
-        }
-
-        // 验证远程地址格式 - 支持单个地址或多个地址用逗号分隔
-        const addresses = remoteAddr.trim().split(',');
-        if (addresses.length > 8) {
-          setImportResults(prev => [{ line, success: false, message: '每条普通转发最多允许 8 个目标地址' }, ...prev]);
-          continue;
-        }
-        const isValidFormat = addresses.every(validTarget);
-        
-        if (!isValidFormat) {
-          setImportResults(prev => [{
-            line,
-            success: false,
-            message: '目标地址格式错误，应为 地址:端口 格式，多个地址用逗号分隔'
-          }, ...prev]);
-          continue;
-        }
-
-        try {
-          // 处理入口端口
-          let portNumber: number | null = null;
-          if (inPort && inPort.trim()) {
-            const port = parseInt(inPort.trim());
-            if (!/^\d+$/.test(inPort.trim()) || port < 1 || port > 65535) {
-              setImportResults(prev => [{
-                line,
-                success: false,
-                message: '入口端口格式错误，应为1-65535之间的数字'
-              }, ...prev]);
-              continue;
-            }
-            portNumber = port;
-          }
-
-          // 调用创建转发接口
-          const response = await createForward({
-            name: name.trim(),
-            tunnelId: selectedTunnelForImport, // 使用用户选择的隧道
-            inPort: portNumber, // 使用指定端口或自动分配
-            remoteAddr: addresses.map(normalizeTarget).join(','),
-            strategy: 'fifo'
-          });
-
-          if (response.code === 0) {
-            setImportResults(prev => [{
-              line,
-              success: true,
-              message: '创建成功',
-              forwardName: name.trim()
-            }, ...prev]);
-          } else {
-            setImportResults(prev => [{
-              line,
-              success: false,
-              message: response.msg || '创建失败'
-            }, ...prev]);
-          }
-        } catch (error) {
-          setImportResults(prev => [{
-            line,
-            success: false,
-            message: '网络错误，创建失败'
-          }, ...prev]);
-        }
-      }
-      
-      
-      toast.success(`导入执行完成`);
-      
-      // 导入完成后刷新转发列表
-      await loadData(false);
-    } catch (error) {
-      console.error('导入失败:', error);
-      toast.error('导入过程中发生错误');
-    } finally {
-      setImportLoading(false);
-    }
+  const executeImport = (onlyCleared = false) => {
+    if (importLoading || !selectedTunnelForImport || !importData.trim()) return;
+    setImportResults([]);
+    void batch.run(importData, selectedTunnelForImport, result => {
+      setImportResults(prev => [result, ...prev]);
+    }, onlyCleared);
   };
 
   // 获取状态显示
@@ -1326,8 +1235,11 @@ export default function ForwardPage() {
   const renderForwardCard = (forward: Forward, listeners?: any) => {
     const recovering = isAutoRecovering(forward) && !pendingDeletes.includes(forward.id);
     const switching = forward.switchTask?.pending;
-    const warning = (forward.serviceRunning || recovering || switching) && leaseWarning(forward.nftLeaseIssue, switching ? 'pending' : 'forward');
-    const statusDisplay = warning ? { color: recovering ? "warning" : "danger", text: warning.label } : switching
+    const canEdit = !switching && !recovering && !pendingDeletes.includes(forward.id) &&
+      !pendingEngine(forward.engineOperationPhase) &&
+      (forward.status === 1 || forward.status === -1 || forward.status === 0);
+    const warning = !forward.runtime && (forward.serviceRunning || recovering || switching) && leaseWarning(forward.nftLeaseIssue, switching ? 'pending' : 'forward');
+    const statusDisplay = forward.runtime && !switching ? runLabel(forward.runtime) : warning ? { color: recovering ? "warning" : "danger", text: warning.label } : switching
       ? { color: "primary", text: "切换中" } : getStatusDisplay(forward.status);
     if (forward.status === -3 && pendingDeletes.includes(forward.id)) statusDisplay.text = "删除待确认";
     const strategyDisplay = getStrategyDisplay(forward.strategy);
@@ -1367,13 +1279,14 @@ export default function ForwardPage() {
               ) : (
                 <Switch
                   size="sm"
+                  aria-label={`${forward.serviceRunning ? "暂停" : "启用"} ${forward.name}`}
                   isSelected={forward.serviceRunning}
                   onValueChange={() => handleServiceToggle(forward)}
                   isDisabled={toggling.has(forward.id) || (forward.status !== 1 && forward.status !== 0)}
                 />
               )}
               <Chip 
-                title={warning ? warning.hint : forward.pendingReason ?? statusDisplay.text}
+                title={forward.runtime ? runtimeText(forward.runtime) : warning ? warning.hint : forward.pendingReason ?? statusDisplay.text}
                 color={statusDisplay.color as any} 
                 variant="flat" 
                 size="sm"
@@ -1395,7 +1308,9 @@ export default function ForwardPage() {
         
         <CardBody className="min-w-0 pt-0 pb-3">
           <SwitchProgress task={forward.switchTask} />
-          {!recovering && forward.pendingReason && <p className="mb-2 break-words text-xs text-warning-600">{forward.pendingReason}</p>}
+          <RuntimeDetail value={forward.runtime} />
+          {forward.targetWarning && <p className="mb-2 break-words text-xs text-warning-600">{forward.targetWarning}</p>}
+              {!recovering && !forward.runtime && forward.pendingReason && <p className="mb-2 break-words text-xs text-warning-600">{forward.pendingReason}</p>}
           {warning && <p className={recovering ? "mb-2 text-xs text-warning-700" : "mb-2 text-xs text-danger"} role="status">{warning.hint}</p>}
           <div className="space-y-2">
             {/* 地址信息 */}
@@ -1488,7 +1403,7 @@ export default function ForwardPage() {
               size="sm"
               variant="flat"
               color="primary"
-              isDisabled={forward.status !== 1 && forward.status !== -1}
+              isDisabled={!canEdit}
               onPress={() => handleEdit(forward)}
               className={forward.status === -1 ? "col-span-2 min-h-8 w-full" : "min-h-8 min-w-0 flex-1 px-2"}
               startContent={
@@ -1556,11 +1471,12 @@ export default function ForwardPage() {
   return (
     
       <div className="px-3 lg:px-6 py-8">
+        <CreateNotice request={creation} reload={() => loadData(false)} onNew={handleAdd} />
         {/* 页面头部 */}
         <div className="flex items-center justify-between mb-6">
           <div className="flex-1">
           </div>
-          <div className="flex flex-wrap items-center justify-end gap-3">
+          <div className="relative flex min-w-0 flex-wrap items-center justify-end gap-3">
             {/* 显示模式切换按钮 */}
             <Button
               size="sm"
@@ -1613,6 +1529,7 @@ export default function ForwardPage() {
               variant="flat"
               color="primary"
               className="min-w-12 sm:min-w-16"
+              isDisabled={creation.sending}
               onPress={handleAdd}
              
             >
@@ -1674,7 +1591,7 @@ export default function ForwardPage() {
                               </div>
                               <div className="flex items-center gap-2 flex-shrink-0 ml-2">
                                 <Chip variant="flat" size="sm" className="text-xs">
-                                  {tunnelGroup.forwards.filter(f => f.serviceRunning && !f.nftLeaseIssue).length}/{tunnelGroup.forwards.length}
+                                  {tunnelGroup.forwards.filter(f => observed(f)).length}/{tunnelGroup.forwards.length}
                                 </Chip>
                               </div>
                             </div>
@@ -1752,9 +1669,10 @@ export default function ForwardPage() {
         )}
 
         {/* 新增/编辑模态框 */}
+        {impact.dialog}
         <Modal 
           isOpen={modalOpen}
-          onOpenChange={setModalOpen}
+          {...editor.modal(() => { editor.reset(); setModalOpen(false); })}
           size="2xl"
           scrollBehavior="outside"
           backdrop="blur"
@@ -1768,10 +1686,12 @@ export default function ForwardPage() {
                     {isEdit ? '编辑转发' : '新增转发'}
                   </h2>
                   <p className="text-small text-default-500">
-                    {isEdit ? '修改现有转发配置的信息' : '创建新的转发配置'}
+                    {isEdit && form.expectedStatus === 0
+                      ? '保存后规则仍暂停，需手动启用。'
+                      : isEdit ? '修改现有转发配置的信息' : '创建新的转发配置'}
                   </p>
                 </ModalHeader>
-                <ModalBody>
+                <ModalBody {...editor.fieldProps}>
                   <div className="space-y-4 pb-4">
                     <Input
                       label="转发名称"
@@ -1843,7 +1763,7 @@ export default function ForwardPage() {
 
                     <Input
                       label="入口端口"
-                      placeholder="留空自动分配"
+                      placeholder={portHint}
                       type="number"
                       value={form.inPort?.toString() || ''}
                       onChange={(e) => setForm(prev => ({ 
@@ -1853,16 +1773,12 @@ export default function ForwardPage() {
                       isInvalid={!!errors.inPort}
                       errorMessage={errors.inPort}
                       variant="bordered"
-                      description={
-                        selectedTunnel && selectedTunnel.inNodePortSta && selectedTunnel.inNodePortEnd
-                          ? `允许范围: ${selectedTunnel.inNodePortSta}-${selectedTunnel.inNodePortEnd}`
-                          : '留空将自动分配可用端口'
-                      }
+                      description={[portRange, form.inPort && portHint].filter(Boolean).join('，') || undefined}
                     />
                     
                     <Textarea
                       label="目标地址"
-                      placeholder="请输入目标地址，多个地址用换行分隔&#10;例如:&#10;192.168.1.100:8080&#10;example.com:3000"
+                      placeholder="请输入目标地址，多个地址用换行分隔&#10;例如:&#10;game.example.com:8080&#10;example.com:3000"
                       value={form.remoteAddr}
                       onChange={(e) => setForm(prev => ({ ...prev, remoteAddr: e.target.value }))}
                       isInvalid={!!errors.remoteAddr}
@@ -1873,7 +1789,7 @@ export default function ForwardPage() {
                       maxRows={6}
                     />
                     
-                    <Input
+                    {(isAdmin() || !!form.interfaceName) && <Input
                       label="出口网卡名或IP"
                       placeholder="请输入出口网卡名或IP"
                       value={form.interfaceName}
@@ -1882,7 +1798,7 @@ export default function ForwardPage() {
                       errorMessage={errors.interfaceName}
                       variant="bordered"
                       description="用于多IP服务器指定使用那个IP请求目标地址，不懂的默认为空就行"
-                    />
+                    />}
                     
                     {hasMultipleTargets && (
                       <>
@@ -1912,10 +1828,19 @@ export default function ForwardPage() {
                           latency={form.strategy === "latency"}
                           onChange={(targetHealth) => setForm(prev => ({
                             ...prev, targetHealth,
-                            strategy: !targetHealth.enabled && prev.strategy === "latency" ? "fifo" : prev.strategy,
                           }))}
                         />
                       </>
+                    )}
+                    {isEdit && forwards.find(row => row.id === form.id)?.targetHealthInvalid && !form.targetHealth && (
+                      <div role="alert" className="text-sm text-warning">
+                        原探测配置异常，请重新设置。
+                        {form.strategy !== "latency" && (
+                          <Button size="sm" variant="light" onPress={() => setForm(prev => ({
+                            ...prev, targetHealth: { ...defaultTargetHealth, enabled: false }
+                          }))}>确认关闭探测</Button>
+                        )}
+                      </div>
                     )}
                     {!formHealthEnabled && (
                       <>
@@ -1948,7 +1873,7 @@ export default function ForwardPage() {
                   </div>
                 </ModalBody>
                 <ModalFooter>
-                  <Button variant="light" onPress={onClose}>
+                  <Button variant="light" isDisabled={submitLoading} onPress={onClose}>
                     取消
                   </Button>
                   <Button 
@@ -1956,7 +1881,7 @@ export default function ForwardPage() {
                     onPress={handleSubmit}
                     isLoading={submitLoading}
                   >
-                    {isEdit ? '保存修改' : '创建转发'}
+                    {isEdit ? '保存修改' : creation.pending ? '按原请求重试' : '创建转发'}
                   </Button>
                 </ModalFooter>
               </>
@@ -2174,6 +2099,12 @@ export default function ForwardPage() {
           <ModalContent>
             <ModalHeader className="flex flex-col gap-1">
               <h2 className="text-xl font-bold">导入转发数据</h2>
+              {batch.any && <div className="text-sm font-normal">
+                <span>{importLoading ? "正在导入，关闭窗口不会中断当前批次。" : "请沿用原顺序和隧道。已成功的行会跳过，已受理的行只查询结果。"}</span>
+                <Button size="sm" variant="light" isDisabled={importLoading} onPress={() => {
+                  if (batch.restart()) { setImportData(""); setImportResults([]); }
+                }}>另行导入</Button>
+              </div>}
               <p className="text-small text-default-500">
                 每行粘贴一条导出记录。兼容旧格式 目标地址|名称|入口端口，省略端口可自动分配。
               </p>
@@ -2187,6 +2118,7 @@ export default function ForwardPage() {
                 <div>
                   <Select
                     label="选择导入隧道"
+                    isDisabled={importLoading}
                     placeholder="请选择要导入的隧道"
                     selectedKeys={selectedTunnelForImport ? [selectedTunnelForImport.toString()] : []}
                     onSelectionChange={(keys) => {
@@ -2208,6 +2140,7 @@ export default function ForwardPage() {
                 <div>
                   <Textarea
                     label="导入数据"
+                    isDisabled={importLoading}
                     placeholder="请输入要导入的转发数据，格式：目标地址|转发名称|入口端口"
                     value={importData}
                     onChange={(e) => setImportData(e.target.value)}
@@ -2230,7 +2163,7 @@ export default function ForwardPage() {
                       <div className="flex items-center gap-2">
                         <span className="text-xs text-default-500">
                           成功：{importResults.filter(r => r.success).length} / 
-                          总计：{importResults.length}
+                          待核实：{importResults.filter(r => r.pending).length} / 总计：{importResults.length}
                         </span>
                       </div>
                     </div>
@@ -2243,13 +2176,13 @@ export default function ForwardPage() {
                         <div 
                           key={index} 
                           className={`p-2 rounded border ${
-                            result.success 
+                            result.pending ? "bg-warning-50 border-warning-200" : result.success
                               ? 'bg-success-50 dark:bg-success-100/10 border-success-200 dark:border-success-300/20' 
                               : 'bg-danger-50 dark:bg-danger-100/10 border-danger-200 dark:border-danger-300/20'
                           }`}
                         >
                           <div className="flex items-center gap-2">
-                            {result.success ? (
+                            {result.pending ? <span className="text-warning-600">…</span> : result.success ? (
                               <svg className="w-3 h-3 text-success-600 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
                                 <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
                               </svg>
@@ -2261,15 +2194,15 @@ export default function ForwardPage() {
                             <div className="flex-1 min-w-0">
                               <div className="flex items-center gap-2 mb-0.5">
                                 <span className={`text-xs font-medium ${
-                                  result.success ? 'text-success-700 dark:text-success-300' : 'text-danger-700 dark:text-danger-300'
+                                  result.pending ? 'text-warning-700 dark:text-amber-300' : result.success ? 'text-success-700 dark:text-emerald-300' : 'text-danger-700 dark:text-rose-300'
                                 }`}>
-                                  {result.success ? '成功' : '失败'}
+                                  {result.pending ? '待核实' : result.success ? '成功' : '失败'}
                                 </span>
                                 <span className="text-xs text-default-500">|</span>
                                 <code className="text-xs font-mono text-default-600 truncate">{result.line}</code>
                               </div>
-                              <div className={`text-xs ${
-                                result.success ? 'text-success-600 dark:text-success-400' : 'text-danger-600 dark:text-danger-400'
+                              <div className={`break-words text-xs ${
+                                result.pending ? 'text-warning-600 dark:text-amber-300' : result.success ? 'text-success-600 dark:text-emerald-300' : 'text-danger-600 dark:text-rose-300'
                               }`}>
                                 {result.message}
                               </div>
@@ -2282,20 +2215,31 @@ export default function ForwardPage() {
                 )}
               </div>
             </ModalBody>
-            <ModalFooter>
+            <ModalFooter className="flex-wrap">
               <Button 
                 variant="light" 
                 onPress={() => setImportModalOpen(false)}
               >
                 关闭
               </Button>
+              {batch.retryCount > 0 && (
+                <Button
+                  variant="flat"
+                  color="primary"
+                  className="order-first w-full sm:order-none sm:w-auto"
+                  isDisabled={importLoading || !batch.canRetry(importData, selectedTunnelForImport)}
+                  onPress={() => executeImport(true)}
+                >
+                  仅重试已清理的失败行（{batch.retryCount}）
+                </Button>
+              )}
               <Button 
                 color="warning" 
-                onPress={executeImport}
+                onPress={() => executeImport()}
                 isLoading={importLoading}
-                isDisabled={!importData.trim() || !selectedTunnelForImport}
+                isDisabled={importLoading || !importData.trim() || !selectedTunnelForImport}
               >
-                开始导入
+                {batch.any ? "继续原批次" : "开始导入"}
               </Button>
             </ModalFooter>
           </ModalContent>
@@ -2471,6 +2415,7 @@ export default function ForwardPage() {
             (engineForward.targetHealth?.enabled && engineForward.targetHealth.udpMode === "echo" &&
               Object.values(engineForward.targetHealth.udpTargets ?? {}).some(target => nftTargetOptions(target).domain))
           ) ? { kind: "forward", id: engineForward.id } : undefined}
+          runtime={engineForward?.runtime}
           ruleName={engineForward?.name}
           switchTask={engineForward?.switchTask}
           operationId={engineForward?.engineOperationId}

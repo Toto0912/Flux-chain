@@ -117,10 +117,8 @@ func updateChain(ctx *gin.Context) {
 		return
 	}
 
-	registry.ChainRegistry().Unregister(name)
-
-	if err := registry.ChainRegistry().Register(name, v); err != nil {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("chain %s already exists", name)))
+	if !registry.ReplaceChain(name, v) {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeNotFound, fmt.Sprintf("chain %s not found", name)))
 		return
 	}
 

@@ -15,49 +15,6 @@ import (
 
 // ProbeTarget is a selector, never authority to resolve a supplied host.
 // A shared echo column may represent several business slots.
-type ProbeTarget struct {
-	Owner       OwnerRef `json:"owner"`
-	Revision    int64    `json:"revision"`
-	PolicyEpoch int64    `json:"policyEpoch"`
-	Service     string   `json:"service,omitempty"`
-	IDs         []string `json:"targetIds"`
-	Version     uint64   `json:"addressVersion,omitempty"`
-	Versions    []uint64 `json:"addressVersions,omitempty"`
-	Family      int      `json:"family"`
-	Echo        bool     `json:"echo,omitempty"`
-}
-
-type DomainQuery struct {
-	Schema      int      `json:"schema"`
-	NodeID      int64    `json:"nodeId"`
-	SessionID   string   `json:"sessionId"`
-	Owner       OwnerRef `json:"owner"`
-	Revision    int64    `json:"revision"`
-	PolicyEpoch int64    `json:"policyEpoch"`
-}
-
-type DomainStatusRow struct {
-	ID        string `json:"targetId"`
-	Host      string `json:"host"`
-	Port      int    `json:"port"`
-	IP        string `json:"ip,omitempty"`
-	Family    int    `json:"family"`
-	Transport string `json:"transport"`
-	Version   uint64 `json:"addressVersion"`
-	Attempt   int64  `json:"attemptAt,omitempty"`
-	Success   int64  `json:"successAt,omitempty"`
-	Changed   int64  `json:"changedAt,omitempty"`
-	Candidate bool   `json:"candidate"`
-	Cached    bool   `json:"cached"`
-	Pending   bool   `json:"pending"`
-	Guarded   bool   `json:"guarded"`
-	Member    bool   `json:"member"`
-	Reason    string `json:"reason,omitempty"`
-}
-type DomainStatus struct {
-	DomainQuery
-	Targets []DomainStatusRow `json:"targets"`
-}
 
 var errNoTarget = errors.New("no confirmed target for this deployment")
 
@@ -300,18 +257,9 @@ func (c *Coordinator) snapshotVersions(q ProbeTarget, host string, port int) (st
 	return picked, versions, nil
 }
 
-type DiagnosticRequest struct {
-	DomainQuery
-	Target    ProbeTarget `json:"target"`
-	Host      string      `json:"host"`
-	Port      int         `json:"port"`
-	EchoKey   string      `json:"echoKey,omitempty"`
-	TimeoutMs int         `json:"timeoutMs"`
-}
-
 // Diagnose only what is already installed. Preserve the TCP and authenticated
 // UDP probe contracts, but never send an actual address in a user-facing error.
-func (c *Coordinator) Diagnose(ctx context.Context, r DiagnosticRequest) (map[string]any, error) {
+func (c *Coordinator) Diagnose(ctx context.Context, r DiagnosticRequest) (*DiagnosticReply, error) {
 	c.mu.Lock()
 	valid := c.validQueryLocked(r.DomainQuery)
 	c.mu.Unlock()
@@ -363,12 +311,12 @@ func (c *Coordinator) Diagnose(ctx context.Context, r DiagnosticRequest) (map[st
 	if !current() {
 		return nil, errNoTarget
 	}
-	out := map[string]any{"success": passed > 0, "packetLoss": 100 * (attempts - passed) / attempts, "addressVersion": v}
+	out := &DiagnosticReply{Success: passed > 0, PacketLoss: 100 * (attempts - passed) / attempts, AddressVersion: v}
 	if passed > 0 {
 		ms := float64(total) / float64(time.Millisecond) / float64(passed)
-		out["averageTime"], out["latencyMs"] = ms, ms
+		out.AverageTime, out.LatencyMS = &ms, &ms
 	} else {
-		out["errorMessage"] = "当前目标未响应"
+		out.ErrorMessage = "当前目标未响应"
 	}
 	return out, nil
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	wire "github.com/Toto0912/Flux-chain/shared/protocol"
 	"net"
 	"strings"
 	"testing"
@@ -59,11 +60,11 @@ func TestHandleForwardUdpEchoSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected udp_echo success, got err: %v", err)
 	}
-	values, ok := result.(map[string]float64)
+	values, ok := result.(wire.ForwardUDPReply)
 	if !ok {
 		t.Fatalf("unexpected result type: %T", result)
 	}
-	if latency, exists := values["latencyMs"]; !exists || latency < 0 {
+	if values.LatencyMS == nil || *values.LatencyMS < 0 || values.LinkLatencyMS != nil {
 		t.Fatalf("unexpected latency result: %+v", values)
 	}
 }

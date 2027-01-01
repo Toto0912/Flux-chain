@@ -3,7 +3,6 @@ package http2
 import (
 	"errors"
 	"net"
-	"net/http"
 	"sync"
 	"time"
 
@@ -14,8 +13,6 @@ import (
 type conn struct {
 	closeOnce sync.Once
 	md        mdata.Metadata
-	r         *http.Request
-	w         http.ResponseWriter
 	laddr     net.Addr
 	raddr     net.Addr
 	closed    chan struct{}

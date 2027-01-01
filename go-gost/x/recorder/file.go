@@ -37,17 +37,20 @@ func FileRecorder(out io.WriteCloser, opts ...FileRecorderOption) recorder.Recor
 	}
 }
 
+// IsFile reports whether a registry swap must finish local file I/O first.
+func IsFile(r recorder.Recorder) bool {
+	_, ok := r.(*fileRecorder)
+	return ok
+}
+
 func (r *fileRecorder) Record(ctx context.Context, b []byte, opts ...recorder.RecordOption) error {
-	if _, err := r.out.Write(b); err != nil {
-		return err
-	}
-
+	// Loggers and other recorders can share this writer. Keep the separator
+	// in the same write and never alter the caller's backing array.
 	if r.sep != "" {
-		_, err := io.WriteString(r.out, r.sep)
-		return err
+		b = append(b[:len(b):len(b)], r.sep...)
 	}
-
-	return nil
+	_, err := r.out.Write(b)
+	return err
 }
 
 func (r *fileRecorder) Close() error {

@@ -1,3 +1,5 @@
+import { editFields, useEditSession } from "@/hooks/use-edit-session";
+import { Link } from "react-router-dom";
 import { writeClipboard } from '@/utils/clipboard';
 import { formatBytes } from '@/utils/fields';
 import { useState, useEffect, useRef } from "react";
@@ -13,6 +15,7 @@ import { Alert } from "@heroui/alert";
 import { Progress } from "@heroui/progress";
 import toast from 'react-hot-toast';
 import axios from 'axios';
+import Network from '@/api/network';
 import { PRODUCT_URL, PRODUCT_VERSION } from '@/config/product';
 
 
@@ -44,6 +47,7 @@ interface NftLiveCapability {
 }
 
 interface Node {
+  verification?: { text: string; lastInventoryAt?: number; reason: string; pending: number };
   id: number;
   name: string;
   ip: string;
@@ -60,13 +64,12 @@ interface Node {
   nftAdminState?: string;
   nftLiveCapability?: NftLiveCapability;
   nftActiveCount?: number;
+  nftDrain?: { message: string; attention: boolean };
   protocolPending?: boolean;
   status: number; // 1: 在线, 0: 离线
   connectionStatus: 'online' | 'offline';
   systemInfo?: {
     cpuUsage: number;
-    withheldInput: number;
-    withheldOutput: number;
     memoryUsage: number;
     uploadTraffic: number;
     downloadTraffic: number;
@@ -75,6 +78,48 @@ interface Node {
     uptime: number;
   } | null;
   copyLoading?: boolean;
+}
+
+interface NodeImpact {
+  nodeId: number;
+  impactStamp: string;
+  chainCount: number;
+  forwardCount: number;
+  pausedForwardCount: number;
+  rules: { kind: 'forward' | 'chain'; id: number; name: string; status: number }[];
+}
+
+function completeImpact(impact: NodeImpact | null, nodeId: number) {
+  return impact?.nodeId === nodeId && !!impact.impactStamp && Array.isArray(impact.rules)
+    && impact.rules.length === impact.forwardCount + impact.chainCount;
+}
+
+const impactStatus: Record<number, string> = {
+  1: '已启用', 0: '已暂停', [-1]: '异常', [-2]: '暂停待同步', [-3]: '部署同步中',
+};
+
+function ImpactRules({ rules }: Pick<NodeImpact, 'rules'>) {
+  const [expanded, setExpanded] = useState(false);
+  const visible = expanded ? rules : rules.slice(0, 4);
+
+  return (
+    <div className="mt-2 rounded-lg border border-divider px-3 text-xs">
+      <ul aria-label="受影响的规则" className="max-h-48 divide-y divide-divider overflow-y-auto">
+        {visible.map(rule => (
+          <li key={`${rule.kind}-${rule.id}`} className="flex items-start gap-2 py-2">
+            <span className="shrink-0 text-default-500">{rule.kind === 'chain' ? '转发链' : '普通转发'} #{rule.id}</span>
+            <span className="min-w-0 flex-1 break-all">{rule.name || '未命名'}</span>
+            <span className="shrink-0 text-default-600">{impactStatus[rule.status] ?? '未知'}</span>
+          </li>
+        ))}
+      </ul>
+      {rules.length > 4 && (
+        <Button size="sm" color="primary" variant="light" aria-expanded={expanded} onPress={() => setExpanded(!expanded)}>
+          {expanded ? '收起明细' : `展开全部 ${rules.length} 条规则`}
+        </Button>
+      )}
+    </div>
+  );
 }
 
 interface NodeForm {
@@ -90,6 +135,15 @@ interface NodeForm {
   nftEnabled: boolean;
   nftLocalIp: string;
   nftExitIp: string;
+}
+
+function nodeFields({ id: _id, ipString, ...values }: NodeForm) {
+  return {
+    ...values,
+    name: values.name.trim(),
+    serverIp: values.serverIp.trim(),
+    ip: ipString.split('\n').map(ip => ip.trim()).filter(Boolean).join(','),
+  };
 }
 
 const chainAddressFields = [
@@ -115,39 +169,40 @@ const adminLabel = (node: Node) => {
   return capabilityLabel(node.nftLiveCapability);
 };
 
-export default function NodePage() {
+export default function NodePage({ Layout }: { Layout: React.ComponentType<{ children: React.ReactNode }> }) {
   const [nodeList, setNodeList] = useState<Node[]>([]);
   const [loading, setLoading] = useState(false);
   const [dialogVisible, setDialogVisible] = useState(false);
   const [dialogTitle, setDialogTitle] = useState('');
   const [isEdit, setIsEdit] = useState(false);
-  const [submitLoading, setSubmitLoading] = useState(false);
+  const editor = useEditSession<NodeForm | null>();
+  const submitLoading = editor.busy;
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [nodeToDelete, setNodeToDelete] = useState<Node | null>(null);
   const [editingNode, setEditingNode] = useState<Node | null>(null);
   const currentNode = isEdit ? nodeList.find(node => node.id === editingNode?.id) : undefined;
+  const editorDraining = currentNode?.nftAdminState === 'DRAINING';
   const knownFlags = !!currentNode && [currentNode.http, currentNode.tls, currentNode.socks]
     .every(flag => flag === 0 || flag === 1);
   const protocolDisabledReason = currentNode?.connectionStatus !== 'online'
     ? '节点未在线，等待节点上线后再设置'
     : !knownFlags ? '协议设置不完整，请刷新节点列表'
-    : currentNode.nftAdminState === 'DRAINING' ? '迁回完成后可修改协议设置' : '';
+    : editorDraining ? '迁回完成后可修改协议设置' : '';
   const protocolDisabled = !!protocolDisabledReason;
   const protocolCap = currentNode?.nftLiveCapability;
   const capability = capabilityLabel(protocolCap);
   const [verifyingNft, setVerifyingNft] = useState(false);
-  const [nftImpact, setNftImpact] = useState<{ chainCount: number; forwardCount: number; pausedForwardCount: number } | null>(null);
+  const [nftImpact, setNftImpact] = useState<NodeImpact | null>(null);
   const [previewing, setPreviewing] = useState(false);
-  const editorVersion = useRef(0);
+  const [draining, setDraining] = useState<Record<number, boolean>>({});
   const resetNftRequests = () => {
-    editorVersion.current++;
     setVerifyingNft(false);
     setPreviewing(false);
     setNftImpact(null);
-    setSubmitLoading(false);
   };
   const closeEditor = () => {
+    editor.reset();
     resetNftRequests();
     setDialogVisible(false);
   };
@@ -178,14 +233,32 @@ export default function NodePage() {
   const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
   const reconnectAttemptsRef = useRef(0);
   const duringLoad = useRef<Map<string, any[]> | null>(null);
-  const maxReconnectAttempts = 5;
+  const ticketRequest = useRef<AbortController | null>(null);
+  const [monitorInterrupted, setMonitorInterrupted] = useState(false);
 
   useEffect(() => {
-    loadNodes();
-    initWebSocket();
-    
+    void loadNodes();
+    const resume = () => {
+      if (!document.hidden && navigator.onLine) void initWebSocket();
+    };
+    const offline = () => {
+      closeWebSocket();
+      attemptReconnect();
+    };
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('online', resume);
+    window.addEventListener('offline', offline);
+    resume();
+    const watch = window.setInterval(() => {
+      if (!document.hidden && navigator.onLine && !duringLoad.current) void loadNodes(true);
+    }, 10000);
+
     return () => {
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('online', resume);
+      window.removeEventListener('offline', offline);
       duringLoad.current = null;
+      window.clearInterval(watch);
       closeWebSocket();
     };
   }, []);
@@ -208,10 +281,10 @@ export default function NodePage() {
         duringLoad.current = null;
         pending.forEach(events => events.forEach(handleWebSocketMessage));
       } else {
-        toast.error(res.msg || '加载节点列表失败');
+        if (!silent) toast.error(res.msg || '加载节点列表失败');
       }
     } catch (error) {
-      toast.error('网络错误，请重试');
+      if (!silent) toast.error('网络错误，请重试');
     } finally {
       if (duringLoad.current === pending) duringLoad.current = null;
       if (!silent) setLoading(false);
@@ -219,29 +292,40 @@ export default function NodePage() {
   };
 
   // 初始化WebSocket连接
-  const initWebSocket = () => {
-    if (websocketRef.current && 
-        (websocketRef.current.readyState === WebSocket.OPEN || 
-         websocketRef.current.readyState === WebSocket.CONNECTING)) {
-      return;
+  const initWebSocket = async (manual = false) => {
+    if (document.hidden || !navigator.onLine) return;
+    // Automatic wake-ups share an in-flight attempt. A manual retry replaces it.
+    if (manual && websocketRef.current?.readyState !== WebSocket.OPEN) closeWebSocket();
+    if (ticketRequest.current || websocketRef.current) return;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
     }
-    
-    if (websocketRef.current) {
-      closeWebSocket();
-    }
-    
-    // 构建WebSocket URL，使用axios的baseURL
-    const baseUrl = axios.defaults.baseURL || (import.meta.env.VITE_API_BASE ? `${import.meta.env.VITE_API_BASE}/api/v1/` : '/api/v1/');
-    const wsUrl = new URL(baseUrl, window.location.href);
-    wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
-    wsUrl.pathname = wsUrl.pathname.replace(/\/api\/v1\/?$/, '') + '/system-info';
-    wsUrl.search = new URLSearchParams({ type: '0', secret: localStorage.getItem('token') || '' }).toString();
-    
+
+    let request: AbortController | undefined;
     try {
+      // 构建WebSocket URL，使用axios的baseURL
+      const baseUrl = axios.defaults.baseURL || (import.meta.env.VITE_API_BASE ? `${import.meta.env.VITE_API_BASE}/api/v1/` : '/api/v1/');
+      const wsUrl = new URL(baseUrl, window.location.href);
+      wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsUrl.pathname = wsUrl.pathname.replace(/\/api\/v1\/?$/, '') + '/system-info';
+      request = new AbortController();
+      ticketRequest.current = request;
+      const ticket = await Network.post<{ticket: string}>('/node/monitor-ticket', {}, request.signal);
+      if (ticketRequest.current !== request || request.signal.aborted) return;
+      if (document.hidden || !navigator.onLine) return;
+      if (ticket.code !== 0 || !ticket.data?.ticket) {
+        attemptReconnect();
+        return;
+      }
+      wsUrl.search = new URLSearchParams({ type: '0', ticket: ticket.data.ticket }).toString();
       websocketRef.current = new WebSocket(wsUrl);
       
       websocketRef.current.onopen = () => {
+        // A new monitor session cannot replay offline changes missed while disconnected.
+        if (reconnectAttemptsRef.current > 0) void loadNodes(true);
         reconnectAttemptsRef.current = 0;
+        setMonitorInterrupted(false);
       };
       
       websocketRef.current.onmessage = (event) => {
@@ -261,14 +345,17 @@ export default function NodePage() {
         websocketRef.current = null;
         attemptReconnect();
       };
-    } catch (error) {
-      attemptReconnect();
+    } catch {
+      if (!request?.signal.aborted) attemptReconnect();
+    } finally {
+      if (ticketRequest.current === request) ticketRequest.current = null;
     }
   };
 
   // 处理WebSocket消息
   const handleWebSocketMessage = (data: any) => {
     const { id, type, data: messageData } = data;
+    const version = typeof data.version === "string" ? data.version.trim() : "";
     
     if (type !== 'status' && type !== 'info') return;
     let systemInfo: any;
@@ -290,6 +377,7 @@ export default function NodePage() {
         if (node.id == id) {
           return {
             ...node,
+            version: (messageData === 1 && version) || node.version,
             connectionStatus: messageData === 1 ? 'online' : 'offline',
             systemInfo: messageData === 0 ? null : node.systemInfo
           };
@@ -332,10 +420,9 @@ export default function NodePage() {
             
             return {
               ...node,
+              version: version || node.version,
               connectionStatus: 'online',
               systemInfo: {
-                withheldInput: Number(systemInfo.withheld_input) || 0,
-                withheldOutput: Number(systemInfo.withheld_output) || 0,
                 cpuUsage: parseFloat(systemInfo.cpu_usage) || 0,
                 memoryUsage: parseFloat(systemInfo.memory_usage) || 0,
                 uploadTraffic: currentUpload,
@@ -354,27 +441,26 @@ export default function NodePage() {
     }
   };
 
-  // 尝试重新连接
+  // Keep retrying while visible. Manual retry, online and visibility events
+  // share the same in-flight ticket and cancel any scheduled retry.
   const attemptReconnect = () => {
+    setMonitorInterrupted(true);
     if (reconnectTimerRef.current) return;
-    if (reconnectAttemptsRef.current < maxReconnectAttempts) {
-      reconnectAttemptsRef.current++;
-      
-      reconnectTimerRef.current = setTimeout(() => {
-        reconnectTimerRef.current = null;
-        initWebSocket();
-      }, 3000 * reconnectAttemptsRef.current);
-    }
+    reconnectAttemptsRef.current = Math.min(10, reconnectAttemptsRef.current + 1);
+    if (document.hidden || !navigator.onLine) return;
+    reconnectTimerRef.current = setTimeout(() => {
+      reconnectTimerRef.current = null;
+      void initWebSocket();
+    }, 3000 * reconnectAttemptsRef.current);
   };
 
-  // 关闭WebSocket连接
   const closeWebSocket = () => {
+    ticketRequest.current?.abort();
+    ticketRequest.current = null;
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
-    
-    reconnectAttemptsRef.current = 0;
     
     if (websocketRef.current) {
       websocketRef.current.onopen = null;
@@ -390,7 +476,6 @@ export default function NodePage() {
       websocketRef.current = null;
     }
     
-    duringLoad.current = null;
   };
 
   const formatSpeed = (value: number) => formatBytes(value, true);
@@ -501,6 +586,7 @@ export default function NodePage() {
 
   // 新增节点
   const handleAdd = () => {
+    editor.open(null);
     setDialogTitle('新增节点');
     setIsEdit(false);
     setDialogVisible(true);
@@ -513,7 +599,7 @@ export default function NodePage() {
     resetNftRequests();
     setDialogTitle('编辑节点');
     setIsEdit(true);
-    setForm({
+    const initial: NodeForm = {
       id: node.id,
       name: node.name,
       ipString: node.ip ? node.ip.split(',').map(ip => ip.trim()).join('\n') : '',
@@ -526,7 +612,9 @@ export default function NodePage() {
       tls: node.tls === 1 ? 1 : 0,
       socks: node.socks === 1 ? 1 : 0,
       nftEnabled: Boolean(node.nftEnabled)
-    });
+    };
+    editor.open(initial);
+    setForm(initial);
     setEditingNode(node);
     setDialogVisible(true);
   };
@@ -593,49 +681,68 @@ export default function NodePage() {
     }
   };
 
-  // 提交表单
+  const retryDrain = async (id: number) => {
+    if (draining[id]) return;
+    setDraining(prev => ({ ...prev, [id]: true }));
+    try {
+      const res = await updateNode({ id, drainOnly: true });
+      if (res.code === 0) toast.success('节点排空完成');
+      else if (res.code === 202) toast(res.msg);
+      else toast.error(res.msg || '未能发起重试，请核对节点状态');
+    } catch {
+      toast.error('未收到迁回结果，请核对节点状态');
+    } finally {
+      await loadNodes(true);
+      setDraining(prev => ({ ...prev, [id]: false }));
+    }
+  };
+
   const handleSubmit = async () => {
     if (submitLoading || previewing || !validateForm()) return;
-    const version = editorVersion.current;
-    
-    setSubmitLoading(true);
-    
-    try {
-      const ipString = form.ipString
-        .split('\n')
-        .map(ip => ip.trim())
-        .filter(ip => ip)
-        .join(',');
-        
-      const { http, tls, socks, nftLocalIp, nftExitIp, ipString: _ipString, ...rest } = form;
-      const changingFlags = !!editingNode && (http !== editingNode.http || tls !== editingNode.tls || socks !== editingNode.socks);
-      if (isEdit && changingFlags && protocolDisabled && knownFlags) {
-        toast.error(protocolDisabledReason);
-        return;
-      }
-      const changingAuthorization = form.nftEnabled !== !!editingNode?.nftEnabled;
-      const sendFlags = isEdit && !protocolDisabled && (changingFlags || (!changingAuthorization && currentNode?.protocolPending));
-      const submitData = {
-        ...rest, ip: ipString,
-        ...(nftLocalIp !== (editingNode?.nftLocalIp || '') ? { nftLocalIp } : {}),
-        ...(nftExitIp !== (editingNode?.nftExitIp || '') ? { nftExitIp } : {}),
-        ...(sendFlags ? { http, tls, socks } : {}),
-      };
+    const version = editor.ref.current;
 
-      const apiCall = isEdit ? updateNode : createNode;
-      const data = isEdit ? submitData : { 
-        name: form.name, 
-        ip: ipString,
-        serverIp: form.serverIp,
-        portSta: form.portSta,
-        portEnd: form.portEnd,
-        http: form.http,
-        tls: form.tls,
-        socks: form.socks
-      };
-      
-      const res = await apiCall(data);
-      if (version !== editorVersion.current) {
+    if (!version || !editor.start(version)) return;
+    try {
+      const next = nodeFields(form);
+      let request: ReturnType<typeof updateNode>;
+      let sendFlags = false;
+      const disabling = version.original?.nftEnabled && !next.nftEnabled;
+      if (version.original) {
+        const id = version.original.id;
+        if (id === null || id !== form.id || id !== editingNode?.id) return;
+        const patch = editFields<unknown>(nodeFields(version.original), next);
+        // Compare display values, but check the exact IP list captured when this editor opened.
+        if ('ip' in patch.changes) patch.original.ip = editingNode.ip;
+        sendFlags = ['http', 'tls', 'socks'].some(key => key in patch.changes);
+        if (sendFlags && 'nftEnabled' in patch.changes) {
+          toast.error('协议屏蔽与 nftables 开关需分开保存，请先还原其中一项。');
+          return;
+        }
+        if (sendFlags && protocolDisabled) {
+          toast.error(protocolDisabledReason);
+          return;
+        }
+        if (!Object.keys(patch.changes).length) {
+          if (!currentNode?.protocolPending || protocolDisabled) {
+            toast('没有需要保存的修改');
+            return;
+          }
+          sendFlags = true;
+          request = updateNode({ id, retryProtocol: true });
+        } else {
+          if (disabling && !nftImpact?.impactStamp) {
+            if (form.id) await handlePreviewNftDisable(form.id);
+            toast('请核对影响范围后再次确认');
+            return;
+          }
+          request = updateNode({ id, ...patch, ...(disabling ? { impactStamp: nftImpact?.impactStamp } : {}) });
+        }
+      } else {
+        const { name, ip, serverIp, portSta, portEnd } = next;
+        request = createNode({ name, ip, serverIp, portSta, portEnd });
+      }
+      const res = await request;
+      if (version !== editor.ref.current) {
         void loadNodes();
         return;
       }
@@ -645,33 +752,36 @@ export default function NodePage() {
         closeEditor();
         void loadNodes();
       } else {
-        toast.error(sendFlags && res.transportError ? '未收到保存结果，请核对节点协议设置' : res.msg || (isEdit ? '更新失败' : '创建失败'));
-        if (sendFlags) closeEditor();
+        const attempted = res.transportError ? undefined : res.data?.protocolAttempted;
+        const message = res.msg || (isEdit ? '更新失败' : '创建失败');
+        toast.error(sendFlags && attempted === undefined ? '未收到保存结果，请核对节点协议设置' : message);
+        if (sendFlags && attempted !== false) closeEditor();
         if (isEdit) {
           void loadNodes(true);
-          if (!sendFlags && form.id && !form.nftEnabled) {
+          if (disabling && form.id && version === editor.ref.current) {
+            setNftImpact(null);
             const refreshed = await getNodeNftImpact(form.id);
-            if (version === editorVersion.current) setNftImpact(refreshed.code === 0 ? refreshed.data : null);
+            if (version === editor.ref.current) setNftImpact(refreshed.code === 0 && completeImpact(refreshed.data, form.id) ? refreshed.data : null);
           }
         }
       }
     } catch {
-      if (version === editorVersion.current) {
+      if (version === editor.ref.current) {
         toast.error('未收到保存结果，请刷新后核对');
         if (isEdit) { closeEditor(); void loadNodes(); }
       }
     } finally {
-      if (version === editorVersion.current) setSubmitLoading(false);
+      editor.finish(version);
     }
   };
 
   // 重置表单
   const handleVerifyNft = async (nodeId: number) => {
-    const version = editorVersion.current;
+    const version = editor.ref.current;
     setVerifyingNft(true);
     try {
       const res = await verifyNodeNft(nodeId);
-      if (version !== editorVersion.current) return;
+      if (version !== editor.ref.current) return;
       if (res.code === 0 && res.data) {
         toast.success('受控环境检测完成');
         setEditingNode((prev) => (prev?.id === nodeId ? { ...prev, nftLiveCapability: res.data } : prev));
@@ -680,28 +790,28 @@ export default function NodePage() {
         toast.error(res.msg || '受控环境检测失败');
       }
     } catch {
-      if (version === editorVersion.current) toast.error('网络错误，检测失败');
+      if (version === editor.ref.current) toast.error('网络错误，检测失败');
     } finally {
-      if (version === editorVersion.current) setVerifyingNft(false);
+      if (version === editor.ref.current) setVerifyingNft(false);
     }
   };
 
   const handlePreviewNftDisable = async (nodeId: number) => {
-    const version = editorVersion.current;
+    const version = editor.ref.current;
     setPreviewing(true);
     try {
       const res = await getNodeNftImpact(nodeId);
-      if (version !== editorVersion.current) return;
-      if (res.code === 0 && res.data) {
+      if (version !== editor.ref.current) return;
+      if (res.code === 0 && completeImpact(res.data, nodeId)) {
         setNftImpact(res.data);
         setForm(prev => prev.id === nodeId ? { ...prev, nftEnabled: false } : prev);
       } else {
-        toast.error(res.msg || '未能获取影响范围，请重试');
+        toast.error(res.code === 0 ? '影响范围不完整，请重新预览' : res.msg || '未能获取影响范围，请重试');
       }
     } catch {
-      if (version === editorVersion.current) toast.error('未能获取影响范围，请重试');
+      if (version === editor.ref.current) toast.error('未能获取影响范围，请重试');
     } finally {
-      if (version === editorVersion.current) setPreviewing(false);
+      if (version === editor.ref.current) setPreviewing(false);
     }
   };
 
@@ -725,12 +835,12 @@ export default function NodePage() {
     setErrors({});
   };
 
-  return (
-    
+  const content = (
       <div className="px-3 lg:px-6 py-8">
         {/* 页面头部 */}
         <div className="flex items-center justify-between mb-6">
         <div className="flex-1">
+          <Link className="inline-flex rounded-lg bg-primary-100 px-3 py-2 text-sm font-medium text-primary-700 dark:text-primary-300" to="/node/operations">节点运维</Link>
         </div>
 
         <Button
@@ -745,7 +855,14 @@ export default function NodePage() {
      
         </div>
 
-        {/* 节点列表 */}
+        {monitorInterrupted && (
+        <div role="status" className="mb-4 flex flex-wrap items-center gap-2 text-sm text-warning-700">
+          实时监控暂时中断，网络可用时将自动重连
+          <Button size="sm" variant="flat" onPress={() => void initWebSocket(true)}>立即重连</Button>
+        </div>
+      )}
+
+      {/* 节点列表 */}
         {loading ? (
           <div className="flex items-center justify-center h-64">
             <div className="flex items-center gap-3">
@@ -804,7 +921,7 @@ export default function NodePage() {
                         size="sm"
                         className="text-xs"
                       >
-                        {node.connectionStatus === 'online' ? '在线' : '离线'}
+                        {node.connectionStatus === 'online' ? '控制在线' : '控制离线'}
                       </Chip>
                       {node.protocolPending && node.connectionStatus === 'online' &&
                         <Chip size="sm" variant="flat" color="warning">协议待核对</Chip>}
@@ -813,6 +930,23 @@ export default function NodePage() {
                 </CardHeader>
 
                 <CardBody className="pt-0 pb-3">
+                  {node.verification && <p className="mb-2 break-words text-xs text-default-600">
+                    {node.verification.text}{node.verification.pending > 0 && ` · ${node.verification.pending} 项待确认`}
+                  </p>}
+                  {node.nftAdminState === 'DRAINING' && (
+                    <div role="status" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-warning-50 px-2 py-1.5 text-xs text-warning-800 dark:text-warning-300">
+                      <div className="min-w-0 flex-1 basis-36 break-words">
+                        <span>{node.nftActiveCount ? `后台迁回 GOST · 剩余 ${node.nftActiveCount} 条` : '正在核对旧资源，确认完成后自动关闭 nftables'}</span>
+                        {node.nftDrain?.attention && (
+                          <p className="mt-1 [overflow-wrap:anywhere]">{node.nftDrain.message}。请排查原因，后台仍会重试。</p>
+                        )}
+                      </div>
+                      {node.nftDrain?.attention && (
+                        <Button size="sm" color="warning" variant="flat" isLoading={draining[node.id]}
+                          onPress={() => void retryDrain(node.id)}>立即重试</Button>
+                      )}
+                    </div>
+                  )}
                   {/* 基础信息 */}
                   <div className="space-y-2 mb-4">
                     <div className="flex justify-between items-center text-sm min-w-0">
@@ -839,6 +973,11 @@ export default function NodePage() {
                       <span className="text-default-600">版本</span>
                       <span className="text-xs">{node.version || '未知'}</span>
                     </div>
+                    {node.connectionStatus === 'offline' && /^v?1(?:\.|$)/i.test(node.version?.trim() ?? '') && (
+                      <p className="text-xs text-warning break-words">
+                        上次记录为 v1。请核实节点已升级到 v2，并检查反向代理是否转发 /node/v2/ws。
+                      </p>
+                    )}
                     <div className="flex justify-between text-sm">
                       <span className="text-default-600">开机时间</span>
                       <span className="text-xs">
@@ -850,8 +989,6 @@ export default function NodePage() {
                     </div>
                   </div>
 
-                  {node.systemInfo && (node.systemInfo.withheldInput > 0 || node.systemInfo.withheldOutput > 0) &&
-                    <p className="text-sm text-warning">本次节点运行待核账 · 入 {formatTraffic(node.systemInfo.withheldInput)} / 出 {formatTraffic(node.systemInfo.withheldOutput)}</p>}
                   {/* 系统监控 */}
                   <div className="space-y-3 mb-4">
                     <div className="grid grid-cols-2 gap-3">
@@ -958,6 +1095,7 @@ export default function NodePage() {
                         size="sm"
                         variant="flat"
                         color="primary"
+                        isDisabled={draining[node.id]}
                         onPress={() => handleEdit(node)}
                         className="flex-1 min-h-8"
                       >
@@ -967,6 +1105,7 @@ export default function NodePage() {
                         size="sm"
                         variant="flat"
                         color="danger"
+                        isDisabled={draining[node.id]}
                         onPress={() => handleDelete(node)}
                         className="flex-1 min-h-8"
                       >
@@ -979,11 +1118,17 @@ export default function NodePage() {
             ))}
           </div>
         )}
+      </div>
+  );
+
+  return (
+      <>
+        <Layout>{content}</Layout>
 
         {/* 新增/编辑节点对话框 */}
         <Modal 
           isOpen={dialogVisible} 
-          onClose={closeEditor}
+          {...editor.modal(closeEditor)}
           size="2xl"
           scrollBehavior="outside"
           backdrop="blur"
@@ -991,7 +1136,7 @@ export default function NodePage() {
         >
           <ModalContent>
             <ModalHeader>{dialogTitle}</ModalHeader>
-            <ModalBody>
+            <ModalBody {...editor.fieldProps}>
               <div className="space-y-4">
                 <Input
                   label="节点名称"
@@ -1150,7 +1295,7 @@ export default function NodePage() {
                       </div>
                       <Switch
                         size="sm"
-                      isDisabled={previewing || submitLoading}
+                      isDisabled={previewing || submitLoading || editorDraining}
                         aria-label="开启 nftables 转发"
                   isSelected={form.nftEnabled}
                         onValueChange={(v) => {
@@ -1163,8 +1308,8 @@ export default function NodePage() {
                         }}
                       />
                     </div>
-                    {currentNode?.nftAdminState === 'DRAINING' && !form.nftEnabled && (
-                      <p role="status" className="text-xs text-warning">节点正在排空，仍有规则等待迁回。可重新提交以继续迁回。</p>
+                    {editorDraining && !form.nftEnabled && (
+                      <p role="status" className="text-xs text-warning-700 dark:text-warning-400">正在后台将关联规则迁回 GOST，可关闭此窗口。</p>
                     )}
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -1179,7 +1324,7 @@ export default function NodePage() {
                           IPv6 {currentNode?.nftLiveCapability?.ipv6Ready ? '就绪' : '未就绪'}
                         </Chip>
                         <Chip size="sm" variant="flat">
-                          运行数量：{currentNode?.nftActiveCount || 0}
+                          关联规则 {currentNode?.nftActiveCount || 0}
                         </Chip>
                       </div>
                       <Button
@@ -1200,7 +1345,7 @@ export default function NodePage() {
                           id={id}
                           className="block w-full rounded-lg bg-default-100 px-3 py-2 text-sm text-foreground"
                           value={form[field]}
-                          disabled={submitLoading || currentNode?.nftAdminState === 'DRAINING'}
+                          disabled={submitLoading || editorDraining}
                           onChange={event => setForm({ ...form, [field]: event.target.value })}
                         >
                           <option value="">{fallback}</option>
@@ -1229,11 +1374,14 @@ export default function NodePage() {
                     )}
                     {previewing && <p className="text-xs text-default-500">正在核实受影响的规则…</p>}
                     {!form.nftEnabled && nftImpact && (nftImpact.chainCount > 0 || nftImpact.forwardCount > 0) && (
-                      <Alert
-                        color="warning"
-                        variant="flat"
-                        description={`该节点仍承载 ${nftImpact.chainCount} 条转发链、${nftImpact.forwardCount} 条普通规则（含 ${nftImpact.pausedForwardCount} 条已暂停），关闭后将逐条迁回 GOST。`}
-                      />
+                      <>
+                        <Alert
+                          color="warning"
+                          variant="flat"
+                          description={`该节点仍承载 ${nftImpact.chainCount} 条转发链、${nftImpact.forwardCount} 条普通规则（含 ${nftImpact.pausedForwardCount} 条已暂停），确认后将在后台逐条迁回 GOST，转发链将整链切换，已暂停的规则保持暂停。`}
+                        />
+                        <ImpactRules key={nftImpact.impactStamp} rules={nftImpact.rules} />
+                      </>
                     )}
                   </div>
                 )}
@@ -1249,7 +1397,8 @@ export default function NodePage() {
             <ModalFooter>
               <Button
                 variant="flat"
-                onPress={closeEditor}
+                isDisabled={submitLoading}
+                onPress={() => { if (!editor.ref.current?.saving) closeEditor(); }}
               >
                 取消
               </Button>
@@ -1259,7 +1408,7 @@ export default function NodePage() {
                 isLoading={submitLoading}
                 isDisabled={previewing}
               >
-                {submitLoading ? '提交中...' : currentNode?.nftAdminState === 'DRAINING' && !form.nftEnabled ? '重试迁回' : '确定'}
+                {submitLoading ? '提交中...' : '确定'}
               </Button>
             </ModalFooter>
           </ModalContent>
@@ -1314,6 +1463,7 @@ export default function NodePage() {
             <ModalHeader>安装命令 - {currentNodeName}</ModalHeader>
             <ModalBody>
               <div className="space-y-6">
+                <p className="text-sm text-default-600">以下命令用于全新安装 v2 节点。已有 v1 节点请按迁移手册完成同批次升级，保留原配置和状态。</p>
                 <section className="space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <h3 className="font-semibold">在线安装</h3>
@@ -1390,7 +1540,6 @@ export default function NodePage() {
             </ModalFooter>
           </ModalContent>
         </Modal>
-      </div>
-    
+      </>
   );
 } 

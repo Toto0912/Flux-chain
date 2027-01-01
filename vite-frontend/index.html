@@ -17,18 +17,6 @@
         const dark = mode === 'dark' ||
           (mode !== 'light' && window.matchMedia?.('(prefers-color-scheme: dark)').matches);
         document.documentElement.classList.add(dark ? 'dark' : 'light');
-        
-        // 检测H5模式并设置标记，避免布局切换时的闪屏
-        const isMobile = window.innerWidth <= 768;
-        const isMobileBrowser = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-        const urlParams = new URLSearchParams(window.location.search);
-        const isH5Param = urlParams.get('h5') === 'true';
-        
-        if (isMobile || isMobileBrowser || isH5Param) {
-          document.documentElement.classList.add('h5-mode');
-        } else {
-          document.documentElement.classList.add('pc-mode');
-        }
       })();
     </script>
     <style>

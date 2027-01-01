@@ -1,0 +1,44 @@
+{
+  "wireMajor": 2,
+  "requestId": "cross-6",
+  "issuedAt": 1800000000000,
+  "controlSession": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "type": "NftActivatePlanResponse",
+  "success": true,
+  "message": "OK",
+  "data": {
+    "operationId": "op-6",
+    "commandId": "op-6:22:activate:entry",
+    "action": "activate",
+    "stepId": "entry",
+    "owner": {
+      "kind": "forward",
+      "id": 37
+    },
+    "nodeId": 22,
+    "sessionId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "revision": 6,
+    "policyEpoch": 4,
+    "requestDigest": "sha256:4153aada6652b8156e84fc59850523c499d01ed42096d03959a290069e87f990",
+    "instanceId": "i2",
+    "bootId": "b2",
+    "netns": "ns2",
+    "kernelDigest": "kernel-6",
+    "phase": "ACTIVE",
+    "success": true,
+    "observedAt": 1800000000123,
+    "resourceResults": [
+      {
+        "resourceId": "b-1",
+        "token": 31,
+        "generation": 6,
+        "policyEpoch": 4,
+        "present": true,
+        "verified": true,
+        "fenced": false,
+        "draining": false
+      }
+    ],
+    "actualDigest": "sha256:618cc97f00e2068996e51d94d8c8600550de70b338c65436d12c6c866aaf427d"
+  }
+}

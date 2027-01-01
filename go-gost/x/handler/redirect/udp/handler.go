@@ -26,7 +26,6 @@ func init() {
 }
 
 type redirectHandler struct {
-	md       metadata
 	options  handler.Options
 	recorder recorder.RecorderObject
 }
@@ -42,11 +41,7 @@ func NewHandler(opts ...handler.Option) handler.Handler {
 	}
 }
 
-func (h *redirectHandler) Init(md md.Metadata) (err error) {
-	if err = h.parseMetadata(md); err != nil {
-		return
-	}
-
+func (h *redirectHandler) Init(md.Metadata) error {
 	for _, ro := range h.options.Recorders {
 		if ro.Record == xrecorder.RecorderServiceHandler {
 			h.recorder = ro
@@ -54,7 +49,7 @@ func (h *redirectHandler) Init(md md.Metadata) (err error) {
 		}
 	}
 
-	return
+	return nil
 }
 
 func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...handler.HandleOption) (err error) {

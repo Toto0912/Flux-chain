@@ -170,6 +170,9 @@ func compileFamilyWithGrants(
 		if code, err := ValidatePlanItem(it); err != nil {
 			return nil, fmt.Errorf("%s: %w", code, err)
 		}
+		if ai.Yielded && (!it.Paused || !fencedSet[tok]) {
+			return nil, fmt.Errorf("kernel listener %s was not fenced before handoff", it.ResourceID)
+		}
 		cf.Tokens[tok] = true
 		cf.MarkChains[tok] = true
 
@@ -189,7 +192,9 @@ func compileFamilyWithGrants(
 		if isWildcard {
 			k := encodeProtoPortKey(proto, port)
 			keyStr = string(k)
-			cf.ManagedAny[keyStr] = true
+			if !ai.Yielded {
+				cf.ManagedAny[keyStr] = true
+			}
 		} else {
 			ipBytes, err := parseFamilyIPBytes(family, normIP)
 			if err != nil {
@@ -197,7 +202,9 @@ func compileFamilyWithGrants(
 			}
 			k := encodeIPProtoPortKey(ipBytes, proto, port)
 			keyStr = string(k)
-			cf.ManagedIP[keyStr] = true
+			if !ai.Yielded {
+				cf.ManagedIP[keyStr] = true
+			}
 		}
 
 		targets := activeTargets(it)

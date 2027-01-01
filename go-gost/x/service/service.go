@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net"
 	"os/exec"
 	"strings"
@@ -150,11 +149,15 @@ func TargetHealthOption(monitor *forwardhealth.Monitor) Option {
 	return func(opts *options) { opts.targetHealth = monitor }
 }
 
-type acceptedTCP struct{ conn net.Conn }
+type acceptedTCP struct {
+	conn   net.Conn
+	cancel context.CancelFunc
+}
 type TCPConnections struct {
 	activeMu  sync.Mutex
 	activeTCP map[*acceptedTCP]struct{}
 	drainTCP  bool
+	drainOnly bool
 }
 
 type defaultService struct {
@@ -166,6 +169,9 @@ type defaultService struct {
 	options      options
 	probeContext context.Context
 	stopProbes   context.CancelFunc
+	tail         *TrafficTail
+	listenerOnce sync.Once
+	listenerErr  error
 }
 
 func NewService(name string, ln listener.Listener, h handler.Handler, opts ...Option) service.Service {
@@ -184,6 +190,9 @@ func NewService(name string, ln listener.Listener, h handler.Handler, opts ...Op
 			events:     make([]Event, 0, MaxEventSize),
 			stats:      options.stats,
 		},
+	}
+	if st, ok := options.stats.(*xstats.Stats); ok && options.observer != nil {
+		s.tail = &TrafficTail{name: name, counters: st, done: make(chan struct{})}
 	}
 	if options.targetHealth != nil {
 		s.probeContext, s.stopProbes = context.WithCancel(context.Background())
@@ -214,14 +223,15 @@ func (s *defaultService) Serve() error {
 		Message: fmt.Sprintf("service %s is listening on %s", s.name, s.listener.Addr()),
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Stats must outlive every handler, including the last bytes on forced stop.
+	statsCtx, cancelStats := context.WithCancel(context.Background())
+	defer cancelStats()
 	if s.options.targetHealth != nil {
 		go s.options.targetHealth.Run(s.probeContext)
 	}
 
 	if s.status.Stats() != nil {
-		go s.observeStats(ctx)
+		go s.observeStats(statsCtx)
 	}
 
 	if v := xmetrics.GetGauge(
@@ -285,7 +295,7 @@ func (s *defaultService) Serve() error {
 		}
 
 		sid := xid.New().String()
-		ctx := ctxvalue.ContextWithSid(ctx, ctxvalue.Sid(sid))
+		ctx := ctxvalue.ContextWithSid(context.Background(), ctxvalue.Sid(sid))
 		ctx = ctxvalue.ContextWithClientAddr(ctx, ctxvalue.ClientAddr(clientAddr))
 		ctx = ctxvalue.ContextWithHash(ctx, &ctxvalue.Hash{Source: clientIP})
 
@@ -308,28 +318,27 @@ func (s *defaultService) Serve() error {
 			continue
 		}
 
-		var accepted *acceptedTCP
-		if strings.HasPrefix(conn.LocalAddr().Network(), "tcp") {
-			accepted = &acceptedTCP{conn}
-			s.activeMu.Lock()
-			if s.drainTCP {
-				s.activeMu.Unlock()
-				conn.Close()
-				continue
-			}
-			if s.activeTCP == nil {
-				s.activeTCP = make(map[*acceptedTCP]struct{})
-			}
-			s.activeTCP[accepted] = struct{}{}
+		// Track accepted TCP streams and UDP peers in the logical service
+		// pool. It survives a listener handoff; only a hard stop aborts dials.
+		s.activeMu.Lock()
+		if s.drainTCP || s.drainOnly {
 			s.activeMu.Unlock()
+			conn.Close()
+			continue
 		}
+		if s.activeTCP == nil {
+			s.activeTCP = make(map[*acceptedTCP]struct{})
+		}
+		handlerCtx, cancel := context.WithCancel(ctx)
+		accepted := &acceptedTCP{conn: conn, cancel: cancel}
+		s.activeTCP[accepted] = struct{}{}
+		s.activeMu.Unlock()
 		wg.Add(1)
 
 		go func() {
-			if accepted != nil {
-				defer func() { s.activeMu.Lock(); delete(s.activeTCP, accepted); s.activeMu.Unlock() }()
-			}
 			defer wg.Done()
+			defer func() { s.activeMu.Lock(); delete(s.activeTCP, accepted); s.activeMu.Unlock() }()
+			defer cancel()
 
 			if v := xmetrics.GetCounter(xmetrics.MetricServiceRequestsCounter,
 				metrics.Labels{"service": s.name, "client": clientIP}); v != nil {
@@ -354,7 +363,7 @@ func (s *defaultService) Serve() error {
 				conn = wrapConnPDetection(conn)
 			}
 
-			if err := s.handler.Handle(ctx, conn); err != nil {
+			if err := s.handler.Handle(handlerCtx, conn); err != nil {
 				log.Error(err)
 				if v := xmetrics.GetCounter(xmetrics.MetricServiceHandlerErrorsCounter,
 					metrics.Labels{"service": s.name, "client": clientIP}); v != nil {
@@ -387,7 +396,21 @@ func (s *defaultService) TargetHealthStatus() map[string]forwardhealth.Snapshot 
 func (s *defaultService) Connections() *TCPConnections     { return s.TCPConnections }
 func (s *defaultService) UseConnections(c *TCPConnections) { s.TCPConnections = c }
 
-// CloseActiveTCP closes connections owned by the committed service.
+// Retain existing streams and UDP peers, refusing each new admission.
+func (s *TCPConnections) DrainNew() int {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	s.drainOnly = true
+	return len(s.activeTCP)
+}
+func (s *TCPConnections) ActiveCount() int {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return len(s.activeTCP)
+}
+
+// CloseActiveTCP also closes accepted relay streams and tracked UDP peers.
+
 func (s *TCPConnections) CloseActiveTCP() {
 	s.activeMu.Lock()
 	s.drainTCP = true
@@ -395,8 +418,24 @@ func (s *TCPConnections) CloseActiveTCP() {
 	s.activeTCP = nil
 	s.activeMu.Unlock()
 	for client := range clients {
+		client.cancel()
+	}
+	for client := range clients {
 		client.conn.Close()
 	}
+}
+
+// Interrupt is scoped to this exact listener. Stop accepting and let
+// Serve finish its active handlers and seal counters immediately, even
+// if other rules are still persisting their configuration changes.
+func (s *defaultService) Interrupt() {
+	s.CloseActiveTCP()
+	_ = s.stopListener()
+}
+
+func (s *defaultService) stopListener() error {
+	s.listenerOnce.Do(func() { s.listenerErr = s.listener.Close() })
+	return s.listenerErr
 }
 
 func (s *defaultService) Close() error {
@@ -409,7 +448,7 @@ func (s *defaultService) Close() error {
 	if closer, ok := s.handler.(io.Closer); ok {
 		closer.Close()
 	}
-	return s.listener.Close()
+	return s.stopListener()
 }
 
 func (s *defaultService) execCmds(phase string, cmds []string) {
@@ -445,7 +484,35 @@ func (s *defaultService) setState(state State) {
 	}
 }
 
+// DiscardPrepared releases a listener that never entered Serve. Callers must
+// not discard a running service: its final reading follows its last handler.
+func DiscardPrepared(svc service.Service) error {
+	err := svc.Close()
+	if s, ok := svc.(*defaultService); ok && s.tail != nil {
+		err = errors.Join(err, s.finishTraffic())
+	}
+	return err
+}
+
+func (s *defaultService) finishTraffic() error {
+	s.tail.captureClose()
+	close(s.tail.done)
+	if c := s.tail.collector; c != nil {
+		if err := c.detach(s.tail); err != nil {
+			if c.Failure != nil {
+				c.Failure(s.tail.point.key, err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *defaultService) observeStats(ctx context.Context) {
+	if s.tail != nil {
+		// Serve cancellation follows the last handler.
+		defer s.finishTraffic()
+	}
 	if s.options.observer == nil {
 		return
 	}
@@ -459,10 +526,6 @@ func (s *defaultService) observeStats(ctx context.Context) {
 	}
 
 	var events []observer.Event
-	var withheldIn, withheldOut uint64
-	var nextAttempt time.Time
-	backoff := time.Second
-
 	ticker := time.NewTicker(d)
 	defer ticker.Stop()
 
@@ -485,34 +548,6 @@ func (s *defaultService) observeStats(ctx context.Context) {
 			isUpdated := st.IsUpdated()
 			inputBytes := st.Get(stats.KindInputBytes)
 			outputBytes := st.Get(stats.KindOutputBytes)
-			// An ambiguous batch remains visible in stats but is excluded from future sends.
-			if (inputBytes > withheldIn || outputBytes > withheldOut) && !time.Now().Before(nextAttempt) {
-				input, output := inputBytes-withheldIn, outputBytes-withheldOut
-				success, err := sendTrafficReport(ctx, TrafficReportItem{N: s.name, U: int64(output), D: int64(input)})
-				if err != nil {
-					nextAttempt = time.Now().Add(backoff/2 + time.Duration(rand.Int63n(int64(backoff/2)+1)))
-					backoff = min(2*backoff, 5*time.Minute)
-				}
-				if errors.Is(err, errReportUnconfirmed) {
-					unconfirmedInput.Add(input)
-					unconfirmedOutput.Add(output)
-					withheldIn += input
-					withheldOut += output
-					if counters, ok := st.(*xstats.Stats); ok {
-						counters.WithheldInput.Store(withheldIn)
-						counters.WithheldOutput.Store(withheldOut)
-					}
-					fmt.Printf("服务 %s 计费应答不确定，待核对入 %d 出 %d 字节 %s\n", s.name, input, output, reportTraceSummary(err))
-				} else if err != nil {
-
-					fmt.Printf("服务 %s 流量上报失败，将重试: %v\n", s.name, err)
-				} else if success {
-					if counters, ok := st.(*xstats.Stats); ok {
-						counters.AcknowledgeTraffic(input, output)
-					}
-					backoff = time.Second
-				}
-			}
 			if isUpdated && len(events) == 0 {
 
 				evs := []observer.Event{

@@ -22,6 +22,8 @@ var (
 // limitConn is a Conn with traffic limiter supported.
 type limitConn struct {
 	net.Conn
+	ctx     context.Context
+	cancel  context.CancelFunc
 	rbuf    bytes.Buffer
 	limiter traffic.TrafficLimiter
 	opts    []limiter.Option
@@ -33,61 +35,29 @@ func WrapConn(c net.Conn, tlimiter traffic.TrafficLimiter, key string, opts ...l
 		return c
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	return &limitConn{
 		Conn:    c,
+		ctx:     ctx,
+		cancel:  cancel,
 		limiter: tlimiter,
 		opts:    opts,
 		key:     key,
 	}
 }
 
-func (c *limitConn) Read(b []byte) (n int, err error) {
-	limiter := c.limiter.In(context.Background(), c.key, c.opts...)
-	if limiter == nil || limiter.Limit() <= 0 {
-		return c.Conn.Read(b)
-	}
-
-	if c.rbuf.Len() > 0 {
-		burst := len(b)
-		if c.rbuf.Len() < burst {
-			burst = c.rbuf.Len()
-		}
-		lim := limiter.Wait(context.Background(), burst)
-		return c.rbuf.Read(b[:lim])
-	}
-
-	nn, err := c.Conn.Read(b)
-	if err != nil {
-		return nn, err
-	}
-
-	n = limiter.Wait(context.Background(), nn)
-	if n < nn {
-		if _, err = c.rbuf.Write(b[n:nn]); err != nil {
-			return 0, err
-		}
-	}
-
-	return
+func (c *limitConn) Close() error {
+	// Closing the socket alone does not wake a blocked rate reservation.
+	c.cancel()
+	return c.Conn.Close()
 }
 
-func (c *limitConn) Write(b []byte) (n int, err error) {
-	limiter := c.limiter.Out(context.Background(), c.key, c.opts...)
-	if limiter == nil || limiter.Limit() <= 0 {
-		return c.Conn.Write(b)
-	}
+func (c *limitConn) Read(b []byte) (int, error) {
+	return readLimited(c.ctx, c.Conn, &c.rbuf, b, c.limiter.In(c.ctx, c.key, c.opts...))
+}
 
-	nn := 0
-	for len(b) > 0 {
-		nn, err = c.Conn.Write(b[:limiter.Wait(context.Background(), len(b))])
-		n += nn
-		if err != nil {
-			return
-		}
-		b = b[nn:]
-	}
-
-	return
+func (c *limitConn) Write(b []byte) (int, error) {
+	return writeLimited(c.ctx, c.Conn, b, c.limiter.Out(c.ctx, c.key, c.opts...))
 }
 
 func (c *limitConn) SyscallConn() (rc syscall.RawConn, err error) {

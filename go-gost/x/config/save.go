@@ -1,9 +1,8 @@
 package config
 
 import (
+	"github.com/go-gost/x/internal/durable"
 	"io"
-	"os"
-	"path/filepath"
 	"sync"
 )
 
@@ -18,20 +17,5 @@ func Save(path, format string) error {
 
 // AtomicWrite publishes a complete private file only after encoding and sync succeed.
 func AtomicWrite(path string, write func(io.Writer) error) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if err = write(f); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), path)
+	return durable.Write(path, write)
 }

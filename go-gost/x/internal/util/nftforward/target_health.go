@@ -74,7 +74,14 @@ func healthMonitor(it PlanItem) (*forwardhealth.Monitor, error) {
 		nodes = append(nodes, &config.ForwardNodeConfig{Addr: net.JoinHostPort(healthHost(t), strconv.Itoa(t.Port))})
 	}
 	handler := healthProtocol(it)
-	return forwardhealth.New(it.TargetHealth, nodes, it.Strategy, handler, (&net.Dialer{}).DialContext)
+	dial := func(ctx context.Context, network, endpoint string) (net.Conn, error) {
+		addr, err := it.TargetPolicy.Pin(ctx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	return forwardhealth.New(it.TargetHealth, nodes, it.Strategy, handler, dial)
 }
 
 // Health decides admission of new flows only. An empty pool must leave the managed

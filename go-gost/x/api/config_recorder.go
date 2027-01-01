@@ -2,12 +2,16 @@ package api
 
 import (
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-gost/x/config"
+	"github.com/go-gost/x/config/parsing"
 	parser "github.com/go-gost/x/config/parsing/recorder"
+	"github.com/go-gost/x/config/servicestate"
 	"github.com/go-gost/x/registry"
 )
 
@@ -34,35 +38,7 @@ func createRecorder(ctx *gin.Context) {
 	//     Responses:
 	//       200: createRecorderResponse
 
-	var req createRecorderRequest
-	ctx.ShouldBindJSON(&req.Data)
-
-	name := strings.TrimSpace(req.Data.Name)
-	if name == "" {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, "recorder name is required"))
-		return
-	}
-	req.Data.Name = name
-
-	if registry.RecorderRegistry().IsRegistered(name) {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("recorder %s already exists", name)))
-		return
-	}
-	v := parser.ParseRecorder(&req.Data)
-
-	if err := registry.RecorderRegistry().Register(name, v); err != nil {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("recorder %s already exists", name)))
-		return
-	}
-
-	config.OnUpdate(func(c *config.Config) error {
-		c.Recorders = append(c.Recorders, &req.Data)
-		return nil
-	})
-
-	ctx.JSON(http.StatusOK, Response{
-		Msg: "OK",
-	})
+	changeRecorder(ctx, http.MethodPost)
 }
 
 // swagger:parameters updateRecorderRequest
@@ -91,41 +67,7 @@ func updateRecorder(ctx *gin.Context) {
 	//     Responses:
 	//       200: updateRecorderResponse
 
-	var req updateRecorderRequest
-	ctx.ShouldBindUri(&req)
-	ctx.ShouldBindJSON(&req.Data)
-
-	name := strings.TrimSpace(req.Recorder)
-
-	if !registry.RecorderRegistry().IsRegistered(name) {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeNotFound, fmt.Sprintf("recorder %s not found", name)))
-		return
-	}
-
-	req.Data.Name = name
-
-	v := parser.ParseRecorder(&req.Data)
-
-	registry.RecorderRegistry().Unregister(name)
-
-	if err := registry.RecorderRegistry().Register(name, v); err != nil {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("recorder %s already exists", name)))
-		return
-	}
-
-	config.OnUpdate(func(c *config.Config) error {
-		for i := range c.Recorders {
-			if c.Recorders[i].Name == name {
-				c.Recorders[i] = &req.Data
-				break
-			}
-		}
-		return nil
-	})
-
-	ctx.JSON(http.StatusOK, Response{
-		Msg: "OK",
-	})
+	changeRecorder(ctx, http.MethodPut)
 }
 
 // swagger:parameters deleteRecorderRequest
@@ -152,30 +94,71 @@ func deleteRecorder(ctx *gin.Context) {
 	//     Responses:
 	//       200: deleteRecorderResponse
 
-	var req deleteRecorderRequest
-	ctx.ShouldBindUri(&req)
+	changeRecorder(ctx, http.MethodDelete)
+}
 
-	name := strings.TrimSpace(req.Recorder)
-
-	if !registry.RecorderRegistry().IsRegistered(name) {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeNotFound, fmt.Sprintf("recorder %s not found", name)))
+// Check the entire proposed set before opening or replacing a file. Serialize
+// the check and publication with other recorder edits and full reloads.
+func changeRecorder(ctx *gin.Context, method string) {
+	var data config.RecorderConfig
+	if method != http.MethodDelete {
+		if err := ctx.ShouldBindJSON(&data); err != nil {
+			writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+			return
+		}
+	}
+	if method != http.MethodPost {
+		data.Name = ctx.Param("recorder")
+	}
+	name := strings.TrimSpace(data.Name)
+	if name == "" {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, "recorder name is required"))
 		return
 	}
-	registry.RecorderRegistry().Unregister(name)
-
-	config.OnUpdate(func(c *config.Config) error {
-		recorders := c.Recorders
-		c.Recorders = nil
-		for _, s := range recorders {
-			if s.Name == name {
-				continue
+	data.Name = name
+	err := servicestate.WithConfigLock(func() error {
+		cfg := config.Global()
+		i := slices.IndexFunc(cfg.Recorders, func(c *config.RecorderConfig) bool {
+			return c != nil && c.Name == name
+		})
+		exists := registry.RecorderRegistry().IsRegistered(name)
+		if method == http.MethodPost {
+			if exists || i >= 0 {
+				return NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("recorder %s already exists", name))
 			}
-			c.Recorders = append(c.Recorders, s)
+			cfg.Recorders = append(cfg.Recorders, &data)
+		} else if !exists || i < 0 {
+			return NewError(http.StatusBadRequest, ErrCodeNotFound, fmt.Sprintf("recorder %s not found", name))
+		} else if method == http.MethodDelete {
+			cfg.Recorders = slices.Delete(cfg.Recorders, i, i+1)
+			registry.RecorderRegistry().Unregister(name)
+		} else {
+			cfg.Recorders[i] = &data
 		}
-		return nil
+		if method != http.MethodDelete {
+			if err := parsing.ValidateLogFiles(cfg); err != nil {
+				return NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error())
+			}
+			r, err := parser.Prepare(&data)
+			if err != nil {
+				if closer, ok := r.(io.Closer); ok {
+					_ = closer.Close()
+				}
+				return NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error())
+			}
+			if r == nil {
+				return NewError(http.StatusBadRequest, ErrCodeInvalid, "recorder destination is required")
+			}
+			registry.SetRecorder(name, r)
+		}
+		return config.OnUpdate(func(c *config.Config) error {
+			c.Recorders = cfg.Recorders
+			return nil
+		})
 	})
-
-	ctx.JSON(http.StatusOK, Response{
-		Msg: "OK",
-	})
+	if err != nil {
+		writeError(ctx, err)
+		return
+	}
+	ctx.JSON(http.StatusOK, Response{Msg: "OK"})
 }

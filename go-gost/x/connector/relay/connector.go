@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -119,6 +120,10 @@ func (c *relayConnector) Connect(ctx context.Context, conn net.Conn, network, ad
 		}
 		// drain the response
 		if err := readResponse(conn); err != nil {
+			var timeout net.Error
+			if pooled, ok := conn.(interface{ RetireSession() }); ok && errors.As(err, &timeout) && timeout.Timeout() {
+				pooled.RetireSession()
+			}
 			return nil, err
 		}
 	}

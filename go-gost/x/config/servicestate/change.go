@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -15,12 +16,27 @@ import (
 )
 
 var serviceMu sync.Mutex
+var probeName = regexp.MustCompile("^fcx_[1-9][0-9]*_([0-9]+|[0-9a-f]{64})_stun$")
+
+// A managed UDP probe survives in gost.json while restart admission
+// suspends it. A new generation must replace, not resume, its old
+// destination metadata. Keep AddService conflicts for every other service.
+func ownedProbe(s *config.ServiceConfig) bool {
+	return s != nil && probeName.MatchString(s.Name) && s.Handler != nil && s.Handler.Type == "fluxchain-stun" &&
+		s.Listener != nil && s.Listener.Type == "udp" && s.Forwarder == nil
+}
 
 func IsManaged(name string) bool { return config.IsManagedForward(name) }
 
 // ValidateLimiter enforces the panel contract without changing generic GOST configurations.
 func ValidateLimiter(cfg *config.ServiceConfig) error {
-	if cfg != nil && IsManaged(cfg.Name) && cfg.Limiter != "" && !registry.TrafficLimiterRegistry().IsRegistered(cfg.Limiter) {
+	return ValidateLimiterWith(cfg, registry.TrafficLimiterRegistry().IsRegistered)
+}
+
+// A full reload must validate against the proposed definitions, even while the
+// previous limiter still serves active traffic.
+func ValidateLimiterWith(cfg *config.ServiceConfig, exists func(string) bool) error {
+	if cfg != nil && IsManaged(cfg.Name) && cfg.Limiter != "" && !exists(cfg.Limiter) {
 		return fmt.Errorf("%w: %s", ErrLimiterMissing, cfg.Limiter)
 	}
 	return nil
@@ -74,8 +90,8 @@ type serviceChange struct {
 	running   bool
 }
 
-// startConfigured is called only after the previous owner has released its listener.
-func startConfigured(c *config.ServiceConfig, active *xservice.TCPConnections) error {
+// StartConfigured requires the configuration lock and a released listener.
+func StartConfigured(c *config.ServiceConfig, active *xservice.TCPConnections) error {
 	if c == nil || c.Metadata["paused"] == true {
 		return nil
 	}
@@ -89,7 +105,7 @@ func startConfigured(c *config.ServiceConfig, active *xservice.TCPConnections) e
 		owner.UseConnections(active)
 	}
 	if err = registry.ServiceRegistry().Register(c.Name, svc); err != nil {
-		svc.Close()
+		_ = xservice.DiscardPrepared(svc)
 		return err
 	}
 	go svc.Serve()
@@ -111,9 +127,19 @@ func Change(op string, configs []config.ServiceConfig, names []string, persist b
 
 // DeleteForHandoff snapshots the same running listeners that changeLocked
 // will remove. Callers must discard the snapshot on any persistence failure.
-func DeleteForHandoff(names []string, capture func(string)) error {
+func DeleteForHandoff(names []string, capture func(string), keep func(string, *xservice.TrafficTail)) error {
 	serviceMu.Lock()
 	defer serviceMu.Unlock()
+	tails := map[string]*xservice.TrafficTail{}
+	for _, name := range names {
+		if config.IsManagedForward(name) || config.IsChainIngress(name) {
+			if svc, ok := registry.ServiceRegistry().Get(name).(interface{ TrafficTail() *xservice.TrafficTail }); ok {
+				if tail := svc.TrafficTail(); tail != nil {
+					tails[name] = tail
+				}
+			}
+		}
+	}
 	for _, cfg := range config.Global().Services {
 		if cfg == nil || !(config.IsManagedForward(cfg.Name) || config.IsChainIngress(cfg.Name)) ||
 			!strings.HasSuffix(cfg.Name, "_udp") {
@@ -126,7 +152,13 @@ func DeleteForHandoff(names []string, capture func(string)) error {
 			}
 		}
 	}
-	return changeLocked("delete", nil, names, true)
+	if e := changeLocked("delete", nil, names, true); e != nil {
+		return e
+	}
+	for name, tail := range tails {
+		keep(name, tail)
+	}
+	return nil
 }
 
 func ConfirmPause(names []string) (map[string]string, error) {
@@ -192,7 +224,7 @@ func changeLocked(op string, configs []config.ServiceConfig, names []string, per
 		seen[name] = true
 		old := previous[name]
 		running := registry.ServiceRegistry().Get(name) != nil
-		if IsManaged(name) && (op == "create" || op == "update" || op == "resume") {
+		if IsManaged(name) && (op == "install" || op == "create" || op == "update" || op == "resume") {
 			target := desired[name]
 			if target == nil {
 				target = old
@@ -203,7 +235,19 @@ func changeLocked(op string, configs []config.ServiceConfig, names []string, per
 		}
 		if op == "create" {
 			if old != nil || running {
-				return fmt.Errorf("%w: %s", ErrExists, name)
+				if !ownedProbe(old) || !ownedProbe(desired[name]) {
+					return fmt.Errorf("%w: %s", ErrExists, name)
+				}
+				if running && equalConfig(old, desired[name]) {
+					continue
+				}
+			}
+		} else if op == "install" {
+			if desired[name] == nil {
+				return ErrInvalid
+			}
+			if running && old != nil && equalConfig(old, desired[name]) {
+				continue
 			}
 		} else if old == nil && (op == "pause" || op == "delete") {
 			if running {
@@ -268,7 +312,7 @@ func changeLocked(op string, configs []config.ServiceConfig, names []string, per
 			}
 			registry.ServiceRegistry().Unregister(c.name)
 			if c.running && c.old != nil {
-				err := startConfigured(c.old, connections[c.name])
+				err := StartConfigured(c.old, connections[c.name])
 				cause = errors.Join(cause, err)
 				if err == nil && registry.ServiceRegistry().Get(c.name) != nil {
 					continue
@@ -285,7 +329,7 @@ func changeLocked(op string, configs []config.ServiceConfig, names []string, per
 	var paused []*xservice.TCPConnections
 	for i, c := range changes {
 		if c.running {
-			if op == "update" && strings.HasPrefix(c.name, "fcx_") {
+			if (op == "update" || op == "install") && c.old != nil && strings.HasPrefix(c.name, "fcx_") {
 				a, oldAddr := withoutTargetPin(c.old)
 				b, nextAddr := withoutTargetPin(c.next)
 				if oldAddr != "" && nextAddr != "" && equalConfig(a, b) {
@@ -303,7 +347,7 @@ func changeLocked(op string, configs []config.ServiceConfig, names []string, per
 			}
 			registry.ServiceRegistry().Unregister(c.name)
 		}
-		if err := startConfigured(c.next, connections[c.name]); err != nil {
+		if err := StartConfigured(c.next, connections[c.name]); err != nil {
 			return rollback(changes[:i+1], err)
 		}
 		if connections[c.name] == nil {
@@ -347,4 +391,28 @@ func changeLocked(op string, configs []config.ServiceConfig, names []string, per
 		owner.CloseActiveTCP()
 	}
 	return nil
+}
+
+// Install only prepared services. The caller has already reconciled all
+// referenced objects and armed the counters under the generation fence.
+func Install(services []config.ServiceConfig, commit func() bool) error {
+	return WithConfigLock(func() error {
+		if !commit() {
+			return ErrInvalid
+		}
+		return changeLocked("install", services, nil, true)
+	})
+}
+
+func Matches(cfg *config.ServiceConfig) bool {
+	if cfg == nil || registry.ServiceRegistry().Get(cfg.Name) == nil {
+		return false
+	}
+	if config.IsManagedForward(cfg.Name) && !strings.HasSuffix(cfg.Name, "_tls") {
+		if id, ok := registry.ForwardReference(cfg.Name); !ok || id != cfg.Limiter {
+			return false
+		}
+	}
+	v := config.ServiceSnapshot(cfg.Name)
+	return v != nil && equalConfig(v, cfg)
 }

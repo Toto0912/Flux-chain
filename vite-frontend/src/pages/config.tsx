@@ -11,13 +11,16 @@ import { Select, SelectItem } from "@heroui/select";
 import toast from 'react-hot-toast';
 import {
   getTelegramAdminConfig,
+  getProtection, retryProtection, type ProtectionStatus,
   TelegramChannel,
   testTelegramNotification,
   updateConfigs,
   updateTelegramAdminConfig,
 } from '@/api';
+import DeploymentHistoryCard from "@/components/deployment-history-card";
 import { SettingsIcon } from '@/components/icons';
 
+import { editFields } from '@/hooks/use-edit-session';
 import { isAdmin } from '@/utils/auth';
 import { getCachedConfigs, clearConfigCache, updateSiteConfig } from '@/config/site';
 
@@ -92,6 +95,78 @@ interface ConfigItem {
 }
 
 // 网站配置项定义
+const hours = 'node_offline_authority_hours';
+const capMiB = 'node_offline_unconfirmed_mib';
+
+function protectionError(key: string, value: string) {
+  if (key !== hours && key !== capMiB) return "";
+  const max = key === hours ? 24 : 4096;
+  return /^[1-9][0-9]*$/.test(value) && Number(value) <= max ? "" : `请输入 1–${max} 的整数`;
+}
+
+function ProtectionProgress({ revision, refresh, busy }: {
+  revision: string; refresh: () => Promise<void>; busy: boolean;
+}) {
+  const [state, setState] = useState<ProtectionStatus>();
+  const [retrying, setRetrying] = useState(false);
+  const [unknown, setUnknown] = useState(false);
+  const [tick, next] = useState(0);
+
+  useEffect(() => {
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try {
+        const result = await getProtection();
+        if (closed) return;
+        if (result.code || !result.data?.policy || !Array.isArray(result.data.pending)) throw Error();
+        setState(result.data);
+        setUnknown(false);
+        if (result.data.pending.length) {
+          timer = setTimeout(read, result.data.pending.some(n => n.online) ? 2000 : 15000);
+        }
+      } catch {
+        if (!closed) setUnknown(true);
+      }
+    };
+    void read();
+    return () => { closed = true; clearTimeout(timer); };
+  }, [revision, tick]);
+
+  const retry = async () => {
+    setRetrying(true);
+    try {
+      const result = await retryProtection();
+      if (result.code !== 0) throw Error();
+      next(n => n + 1);
+    } catch {
+      toast.error("重试请求未确认，系统仍会自动重试");
+    } finally {
+      setRetrying(false);
+    }
+  };
+  const stale = state && String(state.policy.revision) !== revision;
+  return <div className="flex flex-wrap items-center gap-2 text-xs" data-testid="protection-progress">
+    <span role="status" className={unknown || stale || state?.pending.length ? "text-warning-700 dark:text-warning-400" : "text-default-600"}>
+      {unknown ? "暂时无法核实同步结果" : !state ? "正在读取同步进度…" : <>
+        已保存 {state.policy.hours} 小时、{state.policy.mib} MiB　·　
+        {stale ? "设置版本有变化，请刷新并核对修改" : !state.total ? "暂无适用节点" :
+          state.pending.length ? `${state.pending.length} / ${state.total} 台节点待同步` : "全部适用节点已确认"}
+      </>}
+    </span>
+    <Button size="sm" variant="light" isDisabled={retrying || busy}
+      onPress={async () => { await refresh(); next(n => n + 1); }}>刷新保护设置</Button>
+    {!!state?.pending.length && !stale && !unknown && <>
+      <Button size="sm" variant="flat" isLoading={retrying} isDisabled={busy} onPress={retry}>重试待同步节点</Button>
+      <details className="w-full text-default-600">
+        <summary className="cursor-pointer">查看待同步节点</summary>
+        <ul className="mt-2 flex flex-wrap gap-3">{state.pending.map(n =>
+          <li key={n.nodeId} className="break-all">{n.name} · {n.online ? "等待节点确认" : "离线，重连后同步"}</li>)}</ul>
+      </details>
+    </>}
+  </div>;
+}
+
 const CONFIG_ITEMS: ConfigItem[] = [
   {
     key: 'ip',
@@ -112,6 +187,20 @@ const CONFIG_ITEMS: ConfigItem[] = [
     label: 'DNS 刷新时间（秒）',
     placeholder: '300',
     description: '仅作用于 nftables 域名目标。可设为 30–3600 秒，留空恢复 300 秒。实际换址还受节点解析缓存影响。',
+    type: 'input'
+  },
+  {
+    key: hours,
+    label: '离线授权有效期（小时）',
+    placeholder: '6',
+    description: '适用于 GOST 和 nftables。从面板最后签发授权时起算，可设为 1–24 小时。账号或授权到期、额度用尽时会提前停止。',
+    type: 'input'
+  },
+  {
+    key: capMiB,
+    label: '离线未确认流量上限（MiB）',
+    placeholder: '128',
+    description: '可设为 1–4096 MiB。每名用户在同一节点的所有受限转发共享此上限。跨节点分别计算，可能分别产生超额。结算正常时不受此项限制。',
     type: 'input'
   },
   {
@@ -159,7 +248,7 @@ const CONFIG_ITEMS: ConfigItem[] = [
 
 function configValue(values: Record<string, string>, key: string) {
   const value = values[key] ?? "";
-  return key === "nft_dns_refresh_interval" ? value.trim() : value;
+  return key === "nft_dns_refresh_interval" || key === "ip" ? value.trim() : value;
 }
 
 export default function ConfigPage() {
@@ -167,12 +256,13 @@ export default function ConfigPage() {
   const initialConfigs: Record<string,string> = {};
   const generation = useRef(0);
   const [failed, setFailed] = useState(false);
-  const [configs, setConfigs] = useState<Record<string, string>>(initialConfigs);
+  const [{ draft: configs, baseline: originalConfigs }, setSite] = useState({
+    draft: initialConfigs, baseline: initialConfigs,
+  });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [syncUnknown, setSyncUnknown] = useState(false);
-  const [originalConfigs, setOriginalConfigs] = useState<Record<string, string>>(initialConfigs);
 
   // Telegram Bot 配置状态
   const [tgForm, setTgForm] = useState<TelegramFormState>(DEFAULT_TG_FORM);
@@ -188,9 +278,13 @@ export default function ConfigPage() {
 
   const dnsInterval = configValue(configs, "nft_dns_refresh_interval");
   const invalidInterval = !!dnsInterval && (!/^[1-9][0-9]{1,3}$/.test(dnsInterval) || Number(dnsInterval) < 30 || Number(dnsInterval) > 3600);
-  const changedKeys = CONFIG_ITEMS.map(item => item.key)
-    .filter(key => configValue(configs, key) !== configValue(originalConfigs, key));
+  const siteFields = (source: Record<string,string>) => Object.fromEntries(
+    CONFIG_ITEMS.map(({key}) => [key, configValue(source, key)])
+  );
+  const siteEdit = editFields(siteFields(originalConfigs), siteFields(configs));
+  const changedKeys = Object.keys(siteEdit.changes);
   const hasChanges = changedKeys.length > 0;
+  const invalidSettings = invalidInterval || [hours, capMiB].some(k => protectionError(k, configs[k] ?? ''));
 
   // 权限检查
   useEffect(() => {
@@ -202,9 +296,18 @@ export default function ConfigPage() {
   }, [navigate]);
 
   // 加载配置数据（优先从缓存）
+  const [tgVersion, setTgVersion] = useState<number | null>(null);
+  const [tgReadError, setTgReadError] = useState(false);
+  const tgLoad = useRef(0);
   const loadTelegramConfig = async () => {
+    const request = ++tgLoad.current;
+    setTgReadError(false);
+    setTgVersion(null);
     try {
       const res = await getTelegramAdminConfig();
+      if (request !== tgLoad.current) return;
+      if (res.code !== 0 || !res.data || !Number.isSafeInteger(res.data.updatedTime)) throw new Error();
+      setTgVersion(res.data.updatedTime);
       if (res.code === 0 && res.data) {
         const next: TelegramFormState = {
           enabled: Boolean(res.data.enabled),
@@ -224,7 +327,7 @@ export default function ConfigPage() {
         setTgTokenMask(res.data.botTokenMask || '');
       }
     } catch {
-      // 后端尚未就绪时保持默认关闭状态，不阻塞基本设置加载
+      if (request === tgLoad.current) setTgReadError(true);
     }
   };
 
@@ -238,8 +341,7 @@ export default function ConfigPage() {
         loadTelegramConfig(),
       ]);
       if (current !== generation.current) return;
-      setConfigs(data);
-      setOriginalConfigs({...data});
+      setSite({ draft: data, baseline: data });
 
     } catch {
       if (current === generation.current) setFailed(true);
@@ -250,22 +352,17 @@ export default function ConfigPage() {
   useEffect(() => {
     for (const key of ['captcha_enabled','captcha_type','ip']) localStorage.removeItem('vite_config_'+key);
     void loadConfigs();
-    return () => {generation.current++;};
+    return () => { generation.current++; tgLoad.current++; };
   }, []);
 
   const handleConfigChange = (key: string, value: string) => {
-    let newConfigs = { ...configs, [key]: value };
-    
-    // 特殊处理：启用验证码时，如果验证码类型未设置，默认为随机
-    if (key === 'captcha_enabled' && value === 'true') {
-      if (!newConfigs.captcha_type) {
-        newConfigs.captcha_type = 'RANDOM';
+    setSite(state => {
+      const draft = { ...state.draft, [key]: value };
+      if (key === 'captcha_enabled' && value === 'true' && !draft.captcha_type) {
+        draft.captcha_type = 'RANDOM';
       }
-    }
-    
-    setConfigs(newConfigs);
-    
-
+      return { ...state, draft };
+    });
   };
 
   // Read back the normalized values and server-only sync state. Keep edits
@@ -285,15 +382,22 @@ export default function ConfigPage() {
         if (!saved) return;
         fresh = { ...originalConfigs, ...saved };
       }
-      const baseline = saved ? configs : originalConfigs;
-      setConfigs(draft => {
-        const merged = { ...fresh };
+      // Readbacks may advance untouched fields only. A pending draft keeps
+      // both the value and the original the user actually saw.
+      setSite(state => {
+        const baseline = { ...fresh };
+        const draft = { ...fresh };
+        const base = saved ? configs : state.baseline;
         for (const { key } of CONFIG_ITEMS) {
-          if (configValue(draft, key) !== configValue(baseline, key)) merged[key] = draft[key];
+          if (configValue(state.draft, key) === configValue(base, key)) continue;
+          draft[key] = state.draft[key];
+          baseline[key] = base[key];
+          if (key === hours || key === capMiB) {
+            baseline.protectionRevision = state.baseline.protectionRevision;
+          }
         }
-        return merged;
+        return { draft, baseline };
       });
-      setOriginalConfigs(fresh);
     } finally {
       if (current === generation.current) setRefreshing(false);
     }
@@ -301,20 +405,24 @@ export default function ConfigPage() {
 
   const saveInFlight = useRef(false);
   const handleSave = async () => {
-    if (saveInFlight.current || refreshing || !hasChanges || invalidInterval) return;
+    if (failed || loading || saveInFlight.current || refreshing || !hasChanges || invalidSettings) return;
     saveInFlight.current = true;
     setSaving(true);
     const current = generation.current;
     try {
-      const values = Object.fromEntries(changedKeys.map(key => [key, configValue(configs, key)]));
-      const response = await updateConfigs(values);
+      const policy = changedKeys.includes(hours) || changedKeys.includes(capMiB);
+      const response = await updateConfigs({
+        ...siteEdit,
+        ...(policy ? { protectionRevision: originalConfigs.protectionRevision } : {}),
+      });
+      if (current !== generation.current) return;
       if (response.code === 0) {
         toast.success('配置保存成功');
         
         // 清除所有配置缓存，强制下次重新获取
         clearConfigCache();
         
-        if (current === generation.current) await refreshConfigs(values);
+        if (current === generation.current) await refreshConfigs(siteEdit.changes);
 
         // 如果应用名称发生变化，立即更新网站配置
         if (changedKeys.includes('app_name')) {
@@ -326,10 +434,10 @@ export default function ConfigPage() {
           detail: { changedKeys } 
         }));
       } else {
-        toast.error('保存配置失败: ' + response.msg);
+        toast.error(response.msg || '配置未能保存，请核对后重试');
       }
     } catch (error) {
-      toast.error('保存配置出错，请重试');
+      toast.error('未收到保存结果，请先刷新核对。输入已保留。');
     } finally {
       saveInFlight.current = false;
       setSaving(false);
@@ -338,7 +446,7 @@ export default function ConfigPage() {
 
   // 保存 Telegram Bot 配置
   const handleSaveTelegram = async () => {
-    if (tgSaveInFlight.current || !tgHasChanges) return;
+    if (tgVersion === null || tgReadError || tgSaveInFlight.current || !tgHasChanges) return;
 
     const tokenTrimmed = tgForm.botToken.trim();
     const adminChatIdTrimmed = tgForm.adminChatId.trim();
@@ -413,6 +521,7 @@ export default function ConfigPage() {
 
     tgSaveInFlight.current = true;
     setTgSaving(true);
+    const request = tgLoad.current;
     try {
       const payload = {
         enabled: tgForm.enabled,
@@ -424,7 +533,26 @@ export default function ConfigPage() {
         nodeOfflineMinutes: Number.isInteger(offlineMinutes) && offlineMinutes >= 1 ? offlineMinutes : 5,
         channels: cleanedChannels,
       };
-      const res = await updateTelegramAdminConfig(payload);
+      const original = {
+        enabled: tgOriginal.enabled,
+        adminChatId: tgOriginal.adminChatId,
+        alertChatId: tgOriginal.alertChatId,
+        nodeAlertEnabled: tgOriginal.nodeAlertEnabled,
+        nodeOfflineMinutes: Number(tgOriginal.nodeOfflineMinutes),
+        channels: tgOriginal.channels,
+        botUrl: tgOriginal.botUrl,
+      };
+      const patch = editFields<unknown>(original, payload);
+      if (tokenTrimmed) {
+        delete patch.original.botToken;
+        patch.original.updatedTime = tgVersion;
+      }
+      if (Object.keys(patch.changes).length === 0) {
+        setTgForm(tgOriginal);
+        return;
+      }
+      const res = await updateTelegramAdminConfig({ ...patch, expectedVersion: tgVersion });
+      if (request !== tgLoad.current) return;
       if (res.code === 0) {
         toast.success('Telegram Bot 配置已保存');
         const nextSnapshot: TelegramFormState = {
@@ -444,6 +572,7 @@ export default function ConfigPage() {
           detail: { changedKeys: ['telegram'] },
         }));
       } else {
+        if (res.code === 409) setTgReadError(true);
         toast.error(res.msg || '保存 Telegram Bot 配置失败');
       }
     } catch {
@@ -487,6 +616,7 @@ export default function ConfigPage() {
   // 渲染不同类型的配置项
   const renderConfigItem = (item: ConfigItem) => {
     const isChanged = changedKeys.includes(item.key);
+    const problem = protectionError(item.key, configs[item.key] ?? '');
     
     switch (item.type) {
       case 'input':
@@ -494,8 +624,9 @@ export default function ConfigPage() {
           <Input
             value={configs[item.key] || ''}
             aria-label={item.label}
-            isInvalid={item.key === "nft_dns_refresh_interval" && invalidInterval}
-            errorMessage="请输入 30–3600 的整数或留空"
+            isInvalid={!!problem || (item.key === "nft_dns_refresh_interval" && invalidInterval)}
+            inputMode={item.key === hours || item.key === capMiB ? 'numeric' : undefined}
+            errorMessage={problem || "请输入 30–3600 的整数或留空"}
             onChange={(e) => handleConfigChange(item.key, e.target.value)}
             placeholder={item.placeholder}
             variant="bordered"
@@ -581,7 +712,7 @@ export default function ConfigPage() {
           <div>
             <h1 className="text-2xl font-bold">网站配置</h1>
             <p className="text-gray-600 dark:text-gray-400">
-              管理网站的基本信息和显示设置
+              管理网站基本信息、部署历史和 Telegram 通知
             </p>
           </div>
         </div>
@@ -602,7 +733,7 @@ export default function ConfigPage() {
                   startContent={<SaveIcon className="w-4 h-4" />}
                   onPress={handleSave}
                   isLoading={saving}
-                  isDisabled={saving || refreshing || !hasChanges || invalidInterval}
+                  isDisabled={saving || refreshing || !hasChanges || invalidSettings}
                 >
                   {saving ? '保存中...' : '保存配置'}
                 </Button>
@@ -638,6 +769,8 @@ export default function ConfigPage() {
                   
                   {/* 渲染配置项 */}
                   {renderConfigItem(item)}
+                  {item.key === capMiB && <ProtectionProgress
+                    revision={originalConfigs.protectionRevision} refresh={refreshConfigs} busy={saving || refreshing} />}
                   {item.key === "nft_dns_refresh_interval" && (syncUnknown || configs.nftDnsPending === "true") &&
                     <div className="flex flex-wrap items-center gap-2 text-xs text-warning">
                       <span role="status">{syncUnknown ? "暂时无法核实节点同步状态。" : "已保存，部分节点待同步，系统将自动重试。"}</span>
@@ -669,6 +802,8 @@ export default function ConfigPage() {
           </Card>
         )}
 
+        {isAdmin() && <DeploymentHistoryCard />}
+
         {/* Telegram Bot 设置 */}
         <Card className="mt-6 shadow-md">
           <CardHeader className="pb-4">
@@ -680,8 +815,8 @@ export default function ConfigPage() {
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-xl font-semibold">Telegram Bot 设置</h2>
-                    <Chip size="sm" variant="flat" color={tgForm.enabled ? 'success' : 'default'}>
-                      {tgForm.enabled ? '已启用' : '已关闭'}
+                    <Chip size="sm" variant="flat" color={tgVersion === null || tgReadError ? 'warning' : tgForm.enabled ? 'success' : 'default'}>
+                      {tgVersion === null || tgReadError ? '待核实' : tgForm.enabled ? '已启用' : '已关闭'}
                     </Chip>
                   </div>
                   <p className="text-sm text-gray-600 dark:text-gray-400">
@@ -695,6 +830,12 @@ export default function ConfigPage() {
           <Divider />
 
           <CardBody className="space-y-6 pt-6">
+            {tgReadError && <div role="alert" className="flex items-center gap-3 text-warning-700">
+              配置尚未核实，已暂停保存。
+              <Button size="sm" onPress={() => void loadTelegramConfig()}>{tgVersion === null ? "重试" : "放弃草稿并重新读取"}</Button>
+            </div>}
+            {tgVersion === null && !tgReadError && <p>正在读取 Telegram 配置…</p>}
+            {tgVersion !== null && <fieldset className="min-w-0 space-y-6" disabled={tgSaving || tgReadError}>
             {/* 总开关 */}
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div>
@@ -978,12 +1119,13 @@ export default function ConfigPage() {
                   startContent={<SaveIcon className="w-4 h-4" />}
                   onPress={() => void handleSaveTelegram()}
                   isLoading={tgSaving}
-                  isDisabled={tgSaving || !tgHasChanges}
+                  isDisabled={tgSaving || tgReadError || !tgHasChanges}
                 >
                   {tgSaving ? '保存中...' : '保存 Telegram 配置'}
                 </Button>
               </div>
             </div>
+          </fieldset>}
           </CardBody>
         </Card>
       </div>

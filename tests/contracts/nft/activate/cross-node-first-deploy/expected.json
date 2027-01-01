@@ -1,0 +1,12 @@
+{
+  "phase": "ACTIVE",
+  "resources": [
+    "b-1"
+  ],
+  "newDeployments": 1,
+  "onTimeout": "NftInspectPlan",
+  "usageDelta": 0,
+  "previousRevision": 5,
+  "newNodePrecondition": 0,
+  "ifNewer": "STALE_REVISION"
+}

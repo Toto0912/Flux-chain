@@ -1,4 +1,6 @@
-import { useState, useEffect } from "react";
+import { timeLabel } from "@/components/rule-status";
+import { useEditImpact } from "@/components/edit-impact";
+import { useState, useEffect, useRef } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
 import { Input } from "@heroui/input";
@@ -21,7 +23,33 @@ import {
   diagnoseTunnel
 } from "@/api";
 
+const tunnelProtocols = ["tls", "wss", "tcp", "mtls", "mwss", "mtcp"] as const;
+
+type PriceProgress = {
+  node: string; rule: string; user: string; total: number; pending: number; appliedAt: number;
+};
+
+function PriceStatus({ rows }: { rows?: PriceProgress[] }) {
+  if (!rows?.length) return null;
+  const pending = rows.filter(r => r.pending > 0).length;
+  return <details className="text-xs">
+    <summary className={pending ? "cursor-pointer text-warning-700 dark:text-warning-400" : "cursor-pointer text-primary"}>
+      调价进度 · {pending ? `已保存，${pending} 项待同步` : "全部生效"}
+    </summary>
+    <ul className="mt-2 divide-y divide-divider rounded-lg bg-default-100 px-2">
+      {rows.map((r, i) => <li className="break-all py-2" key={i}>
+        <p>{r.node} · {r.user} · {r.rule || "交接中的原转发"}</p>
+        <p className="mt-0.5 text-default-600">{r.total - r.pending}/{r.total} 条流已生效
+          {r.pending ? " · 等待入口确认" : ` · ${timeLabel(r.appliedAt)}`}
+        </p>
+      </li>)}
+    </ul>
+  </details>;
+}
+
 interface Tunnel {
+  editVersion: string;
+  priceProgress?: PriceProgress[];
   syncGeneration?: string;
   id: number;
   name: string;
@@ -61,6 +89,14 @@ interface TunnelForm {
   status: number;
 }
 
+function tunnelFields(form: TunnelForm) {
+  return {
+    name: form.name.trim(), flow: form.flow, trafficRatio: Number(form.trafficRatio),
+    protocol: form.protocol, tcpListenAddr: form.tcpListenAddr.trim(),
+    udpListenAddr: form.udpListenAddr.trim(), interfaceName: form.interfaceName?.trim() || "",
+  };
+}
+
 interface DiagnosisResult {
   tunnelName: string;
   tunnelType: string;
@@ -85,10 +121,12 @@ export default function TunnelPage() {
   
   // 模态框状态
   const [modalOpen, setModalOpen] = useState(false);
+  const impact = useEditImpact(modalOpen);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [diagnosisModalOpen, setDiagnosisModalOpen] = useState(false);
   const [isEdit, setIsEdit] = useState(false);
-  const [submitLoading, setSubmitLoading] = useState(false);
+  const { editor } = impact;
+  const submitLoading = editor.busy;
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [diagnosisLoading, setDiagnosisLoading] = useState(false);
   const [tunnelToDelete, setTunnelToDelete] = useState<Tunnel | null>(null);
@@ -117,9 +155,23 @@ export default function TunnelPage() {
     loadData();
   }, []);
 
+  useEffect(() => {
+    if (loading || !tunnels.some(t => t.priceProgress?.some(r => r.pending))) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      const res = await getTunnelList();
+      if (stopped) return;
+      if (!res.code && Array.isArray(res.data)) setTunnels(res.data);
+      else timer = setTimeout(poll, 10000);
+    };
+    timer = setTimeout(poll, 3500);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [loading, tunnels]);
+
   // 加载所有数据
-  const loadData = async () => {
-    setLoading(true);
+  const loadData = async (showLoading = true) => {
+    if (showLoading) setLoading(true);
     try {
       const [tunnelsRes, nodesRes] = await Promise.all([
         getTunnelList(),
@@ -141,7 +193,7 @@ export default function TunnelPage() {
       console.error('加载数据失败:', error);
       toast.error('加载数据失败');
     } finally {
-      setLoading(false);
+      if (showLoading) setLoading(false);
     }
   };
 
@@ -190,6 +242,8 @@ export default function TunnelPage() {
 
   // 新增隧道
   const handleAdd = () => {
+    if (editor.ref.current?.saving) return;
+    editor.open(null);
     setIsEdit(false);
     setForm({
       name: '',
@@ -210,8 +264,9 @@ export default function TunnelPage() {
 
   // 编辑隧道 - 只能修改部分字段
   const handleEdit = (tunnel: Tunnel) => {
+    if (editor.ref.current?.saving) return;
     setIsEdit(true);
-    setForm({
+    const initial: TunnelForm = {
       id: tunnel.id,
       name: tunnel.name,
       type: tunnel.type,
@@ -224,7 +279,9 @@ export default function TunnelPage() {
       flow: tunnel.flow,
       trafficRatio: tunnel.trafficRatio,
       status: tunnel.status
-    });
+    };
+    editor.open({ id: tunnel.id, expectedVersion: tunnel.editVersion, fields: tunnelFields(initial) });
+    setForm(initial);
     setErrors({});
     setModalOpen(true);
   };
@@ -269,34 +326,38 @@ export default function TunnelPage() {
 
   // 提交表单
   const handleSubmit = async () => {
-    if (!validateForm()) return;
-    
-    setSubmitLoading(true);
+    const session = editor.ref.current;
+    if (!session || !validateForm() || !editor.start(session)) return;
     try {
-      const data = { ...form, trafficRatio: Number(form.trafficRatio) };
-      
-      const response = isEdit 
-        ? await updateTunnel(data)
-        : await createTunnel(data);
+      const response = isEdit
+        ? await impact.save(updateTunnel, tunnelFields(form))
+        : await createTunnel({ ...form, trafficRatio: Number(form.trafficRatio) });
+      if (session !== editor.ref.current) return;
+      if (!response) return;
         
       if (response.code === 0) {
-        toast.success(isEdit ? '更新成功' : '创建成功');
+        toast.success(isEdit ? '隧道已保存，请查看同步进度' : '创建成功');
         setModalOpen(false);
         loadData();
       } else {
         toast.error(response.msg || (isEdit ? '更新失败' : '创建失败'));
         if (response.code === 1) { setModalOpen(false); await loadData(); }
+        if (isEdit && response.code === 409) await loadData(false);
       }
     } catch (error) {
       console.error('提交失败:', error);
       toast.error('网络错误，请重试');
     } finally {
-      setSubmitLoading(false);
+      editor.finish(session);
     }
   };
 
+  const diagnosisRequest = useRef(0);
+  useEffect(() => () => { diagnosisRequest.current++; }, []);
+
   // 诊断隧道
   const handleDiagnose = async (tunnel: Tunnel) => {
+    const request = ++diagnosisRequest.current;
     setCurrentDiagnosisTunnel(tunnel);
     setDiagnosisModalOpen(true);
     setDiagnosisLoading(true);
@@ -304,6 +365,7 @@ export default function TunnelPage() {
 
     try {
       const response = await diagnoseTunnel(tunnel.id);
+      if (request !== diagnosisRequest.current) return;
       if (response.code === 0) {
         setDiagnosisResult(response.data);
       } else {
@@ -324,6 +386,7 @@ export default function TunnelPage() {
         });
       }
     } catch (error) {
+      if (request !== diagnosisRequest.current) return;
       console.error('诊断失败:', error);
       toast.error('网络错误，请重试');
       setDiagnosisResult({
@@ -341,7 +404,7 @@ export default function TunnelPage() {
         }]
       });
     } finally {
-      setDiagnosisLoading(false);
+      if (request === diagnosisRequest.current) setDiagnosisLoading(false);
     }
   };
 
@@ -488,6 +551,7 @@ export default function TunnelPage() {
                   
                   <CardBody className="pt-0 pb-3">
                     <div className="space-y-2">
+                      <PriceStatus rows={tunnel.priceProgress} />
                       {/* 流程展示 */}
                       <div className="space-y-1.5">
                         <div className="p-2 bg-default-50 dark:bg-default-100/50 rounded border border-default-200 dark:border-default-300">
@@ -609,13 +673,14 @@ export default function TunnelPage() {
         )}
 
         {/* 新增/编辑模态框 */}
+        {impact.dialog}
         <Modal 
           isOpen={modalOpen}
-          onOpenChange={setModalOpen}
+          {...editor.modal(() => { editor.reset(); setModalOpen(false); })}
           size="2xl"
-        scrollBehavior="outside"
-        backdrop="blur"
-        placement="center"
+          scrollBehavior="outside"
+          backdrop="blur"
+          placement="center"
         >
           <ModalContent>
             {(onClose) => (
@@ -628,9 +693,10 @@ export default function TunnelPage() {
                     {isEdit ? '修改现有隧道配置的信息' : '创建新的隧道配置'}
                   </p>
                 </ModalHeader>
-                <ModalBody>
+                <ModalBody {...editor.fieldProps}>
                   <div className="space-y-4">
                     <Input
+                      isDisabled={submitLoading}
                       label="隧道名称"
                       placeholder="请输入隧道名称"
                       value={form.name}
@@ -653,7 +719,7 @@ export default function TunnelPage() {
                       isInvalid={!!errors.type}
                       errorMessage={errors.type}
                       variant="bordered"
-                      isDisabled={isEdit}
+                      isDisabled={isEdit || submitLoading}
                     >
                       <SelectItem key="1">端口转发</SelectItem>
                       <SelectItem key="2">隧道转发</SelectItem>
@@ -661,6 +727,7 @@ export default function TunnelPage() {
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <Select
+                        isDisabled={submitLoading}
                         label="流量计算"
                         placeholder="请选择流量计算方式"
                         selectedKeys={[form.flow.toString()]}
@@ -679,6 +746,7 @@ export default function TunnelPage() {
                       </Select>
 
                       <Input
+                        isDisabled={submitLoading}
                         label="流量倍率"
                         placeholder="请输入流量倍率"
                         type="number"
@@ -715,7 +783,7 @@ export default function TunnelPage() {
                       isInvalid={!!errors.inNodeId}
                       errorMessage={errors.inNodeId}
                       variant="bordered"
-                      isDisabled={isEdit}
+                      isDisabled={isEdit || submitLoading}
                     >
                       {nodes.map((node) => (
                         <SelectItem 
@@ -738,6 +806,7 @@ export default function TunnelPage() {
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <Input
+                        isDisabled={submitLoading}
                         label="TCP监听地址"
                         placeholder="请输入TCP监听地址"
                         value={form.tcpListenAddr}
@@ -753,6 +822,7 @@ export default function TunnelPage() {
                       />
 
                       <Input
+                        isDisabled={submitLoading}
                         label="UDP监听地址"
                         placeholder="请输入UDP监听地址"
                         value={form.udpListenAddr}
@@ -771,6 +841,7 @@ export default function TunnelPage() {
                     {/* 隧道转发时显示出口网卡配置 */}
                     {form.type === 2 && (
                       <Input
+                        isDisabled={submitLoading}
                         label="出口网卡名或IP"
                         placeholder="请输入出口网卡名或IP"
                         value={form.interfaceName}
@@ -788,6 +859,7 @@ export default function TunnelPage() {
                         <h3 className="text-lg font-semibold">出口配置</h3>
 
                         <Select
+                          isDisabled={submitLoading}
                           label="协议类型"
                           placeholder="请选择协议类型"
                           selectedKeys={[form.protocol]}
@@ -801,12 +873,9 @@ export default function TunnelPage() {
                           errorMessage={errors.protocol}
                           variant="bordered"
                         >
-                          <SelectItem key="tls">TLS</SelectItem>
-                          <SelectItem key="wss">WSS</SelectItem>
-                          <SelectItem key="tcp">TCP</SelectItem>
-                          <SelectItem key="mtls">MTLS</SelectItem>
-                          <SelectItem key="mwss">MWSS</SelectItem>
-                          <SelectItem key="mtcp">MTCP</SelectItem>
+                          {tunnelProtocols.map(protocol => (
+                            <SelectItem key={protocol}>{protocol.toUpperCase()}</SelectItem>
+                          ))}
                         </Select>
 
                         <Select
@@ -822,7 +891,7 @@ export default function TunnelPage() {
                           isInvalid={!!errors.outNodeId}
                           errorMessage={errors.outNodeId}
                           variant="bordered"
-                          isDisabled={isEdit}
+                          isDisabled={isEdit || submitLoading}
                         >
                           {nodes.map((node) => (
                             <SelectItem 
@@ -869,11 +938,12 @@ export default function TunnelPage() {
                   </div>
                 </ModalBody>
                 <ModalFooter>
-                  <Button variant="light" onPress={onClose}>
+                  <Button variant="light" isDisabled={submitLoading} onPress={onClose}>
                     取消
                   </Button>
-                  <Button 
-                    color="primary" 
+                  <Button
+                    color="primary"
+                    isDisabled={submitLoading}
                     onPress={handleSubmit}
                     isLoading={submitLoading}
                   >
@@ -924,7 +994,10 @@ export default function TunnelPage() {
         {/* 诊断结果模态框 */}
         <Modal 
           isOpen={diagnosisModalOpen}
-          onOpenChange={setDiagnosisModalOpen}
+          onOpenChange={open => {
+            if (!open) diagnosisRequest.current++;
+            setDiagnosisModalOpen(open);
+          }}
           size="2xl"
         scrollBehavior="outside"
         backdrop="blur"

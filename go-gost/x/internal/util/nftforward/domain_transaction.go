@@ -397,7 +397,7 @@ func (c *Coordinator) activeDomainLocked(p PersistedItem) bool {
 }
 
 func (c *Coordinator) currentGroupLocked(g domainGroup, session string, local mapAddrSet) bool {
-	if c.journalCorrupt || c.rollbackPending || session == "" || session != c.sessionID {
+	if c.journalCorrupt || c.rollbackPending || session == "" && !c.unified || session != c.sessionID {
 		return false
 	}
 	a := g.pair[0].Item
@@ -408,7 +408,7 @@ func (c *Coordinator) currentGroupLocked(g domainGroup, session string, local ma
 	}
 	for _, old := range g.pair {
 		current, ok := c.state.Items[old.Item.ResourceID]
-		if !ok || current.Token != old.Token || current.Item.Generation != old.Item.Generation || !c.activeDomainLocked(current) ||
+		if !ok || current.Token != old.Token || current.Item.Generation != old.Item.Generation || !c.activeDomainLocked(current) || !c.authorizedDNSLocked(current) ||
 			!reflect.DeepEqual(current.Item.Targets, old.Item.Targets) || !reflect.DeepEqual(current.DNS, old.DNS) {
 			return false
 		}

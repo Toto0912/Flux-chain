@@ -2,7 +2,7 @@ const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
 const start = require("./segmented-topology.cjs");
 const fs = require("node:fs");
-const dir = process.env.FC_EVIDENCE || "springboot-backend/target/browser";
+const dir = process.env.FC_EVIDENCE || fs.mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "fc-browser-"));
 fs.mkdirSync(dir, { recursive: true });
 
 (async () => {
@@ -391,7 +391,7 @@ fs.mkdirSync(dir, { recursive: true });
             await close();
         }
         // After a switch the old listener timed out, but the new path used a different port.
-        const fixturesDir = process.env.FC_FIXTURES || "springboot-backend/target";
+        const fixturesDir = process.env.FC_FIXTURES;
         const switched = JSON.parse(fs.readFileSync(fixturesDir + "/F1-UDP.json", "utf8"));
         fixtures[0][1] = { ...switched, chainId: saved.chainId };
         await open();

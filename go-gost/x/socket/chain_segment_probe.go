@@ -1,6 +1,9 @@
 package socket
 
 import (
+	wire "github.com/Toto0912/Flux-chain/shared/protocol"
+	"github.com/Toto0912/Flux-chain/shared/protocol/gost"
+
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -33,18 +36,6 @@ func segmentDataFailure(err error) bool {
 	var n net.Error
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.ECONNREFUSED) ||
 		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) || errors.As(err, &n) && n.Timeout()
-}
-
-type segmentEndpoint struct {
-	Service, Host string
-	Port          int
-}
-type segmentCommand struct {
-	Domain                                                                                    *nftforward.ProbeTarget `json:"domain,omitempty"`
-	ChainID, SourceNodeID, DestNodeID                                                         int64
-	DeploymentID, RoundID, EdgeID, Kind, Transport, SourceService, TargetRef, Ticket, EchoKey string
-	Endpoint                                                                                  segmentEndpoint
-	TimeoutMs                                                                                 int
 }
 
 func (q segmentCommand) scope() string {
@@ -160,7 +151,7 @@ func (q segmentCommand) managed(prepare bool) bool {
 			}
 		}
 	}
-	return s.Handler.Type == "relay" && s.Handler.Auther == fmt.Sprintf("fc_auth_%d_%d", q.ChainID, node)
+	return s.Handler.Type == "relay" && gost.OwnsChainAuther(s.Handler.Auther, q.ChainID, node)
 }
 
 func handleSegment(ctx context.Context, command string, data any) (any, error) {
@@ -175,13 +166,13 @@ func handleSegment(ctx context.Context, command string, data any) (any, error) {
 	if decoder.Decode(&q) != nil || !q.valid(prepare) || !q.managed(prepare) || ctx.Err() != nil {
 		return nil, segment.Invalid
 	}
-	out := map[string]any{"chainId": q.ChainID, "deploymentId": q.DeploymentID, "roundId": q.RoundID, "edgeId": q.EdgeID}
+	out := wire.SegmentReply{ChainID: q.ChainID, DeploymentID: q.DeploymentID, RoundID: q.RoundID, EdgeID: q.EdgeID}
 	if prepare {
 		ticket, err := segment.Issue(q.Endpoint.Service, q.scope())
 		if err != nil {
 			return nil, err
 		}
-		out["ticket"] = ticket
+		out.Ticket = ticket
 		return out, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(q.TimeoutMs)*time.Millisecond)
@@ -201,9 +192,9 @@ func handleSegment(ctx context.Context, command string, data any) (any, error) {
 				return nil, segment.Invalid
 			}
 			q.Endpoint.Host = ip
-			out["addressVersion"] = v
+			out.AddressVersion = v
 			if len(d.Versions) > 0 {
-				out["addressVersions"] = d.Versions
+				out.AddressVersions = d.Versions
 			}
 			validate = func() bool {
 				current, _, err := c.SnapshotTarget(d, host, q.Endpoint.Port)
@@ -218,11 +209,12 @@ func handleSegment(ctx context.Context, command string, data any) (any, error) {
 	if validate != nil && !validate() {
 		return nil, segment.Invalid
 	}
-	out["phase"] = phase
-	out["reused"] = reused
+	out.Phase = phase
+	out.Reused = &reused
 	if err == nil && ctx.Err() == nil {
-		out["state"] = "UP"
-		out["latencyMs"] = float64(time.Since(started)) / float64(time.Millisecond)
+		out.State = "UP"
+		ms := float64(time.Since(started)) / float64(time.Millisecond)
+		out.LatencyMS = &ms
 	} else {
 		state, reason := "UNKNOWN", "AUTH_ERROR"
 		var dns *net.DNSError
@@ -246,9 +238,9 @@ func handleSegment(ctx context.Context, command string, data any) (any, error) {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout():
 			state, reason = "DOWN", "PROBE_TIMEOUT"
 		}
-		out["state"] = state
-		out["reason"] = reason
-		out["phase"] = phase
+		out.State = state
+		out.Reason = reason
+		out.Phase = phase
 	}
 	return out, nil
 }
@@ -401,3 +393,6 @@ func segmentStream(ctx context.Context, deployment, addr string) (net.Conn, bool
 	}
 	return &probeStream{Stream: stream, session: session, closeSession: oneShot}, reused, nil
 }
+
+type segmentEndpoint = wire.SegmentEndpoint
+type segmentCommand wire.SegmentCommand

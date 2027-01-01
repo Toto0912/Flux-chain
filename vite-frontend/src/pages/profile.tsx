@@ -1,23 +1,13 @@
+import { usePasswordDialog } from "@/hooks/use-password-dialog";
 import { isAdmin as currentAccountIsAdmin } from '@/utils/auth';
 import { ProductAttribution } from '@/components/product-attribution';
 import React, { useState, useEffect } from 'react';
 import { Card, CardBody } from "@heroui/card";
-import { Button } from "@heroui/button";
-import { Modal, ModalContent, ModalHeader, ModalBody, ModalFooter, useDisclosure } from "@heroui/modal";
-import { Input } from "@heroui/input";
-import { toast } from 'react-hot-toast';
 import { useNavigate } from 'react-router-dom';
 import { isWebViewFunc } from '@/utils/panel';
 import { siteConfig } from '@/config/site';
-import { getTelegramStatus, updatePassword } from '@/api';
+import { getTelegramStatus } from '@/api';
 import { safeLogout } from '@/utils/logout';
-interface PasswordForm {
-  newUsername: string;
-  currentPassword: string;
-  newPassword: string;
-  confirmPassword: string;
-}
-
 
 interface MenuItem {
   path: string;
@@ -29,17 +19,9 @@ interface MenuItem {
 
 export default function ProfilePage() {
   const navigate = useNavigate();
-  const { isOpen, onOpen, onOpenChange } = useDisclosure();
   const [username, setUsername] = useState('');
   const [isAdmin, setIsAdmin] = useState(false);
   const [telegramEnabled, setTelegramEnabled] = useState(false);
-  const [passwordLoading, setPasswordLoading] = useState(false);
-  const [passwordForm, setPasswordForm] = useState<PasswordForm>({
-    newUsername: '',
-    currentPassword: '',
-    newPassword: '',
-    confirmPassword: ''
-  });
 
   useEffect(() => {
     // 获取用户信息
@@ -111,66 +93,7 @@ export default function ProfilePage() {
     navigate('/', { replace: true });
   };
 
-  // 密码表单验证
-  const validatePasswordForm = (): boolean => {
-    if (!passwordForm.newUsername.trim()) {
-      toast.error('请输入新用户名');
-      return false;
-    }
-    if (passwordForm.newUsername.length < 3) {
-      toast.error('用户名长度至少3位');
-      return false;
-    }
-    if (!passwordForm.currentPassword) {
-      toast.error('请输入当前密码');
-      return false;
-    }
-    if (!passwordForm.newPassword) {
-      toast.error('请输入新密码');
-      return false;
-    }
-    if (passwordForm.newPassword.length < 6) {
-      toast.error('新密码长度不能少于6位');
-      return false;
-    }
-    if (passwordForm.newPassword !== passwordForm.confirmPassword) {
-      toast.error('两次输入密码不一致');
-      return false;
-    }
-    return true;
-  };
-
-  // 提交密码修改
-  const handlePasswordSubmit = async () => {
-    if (!validatePasswordForm()) return;
-
-    setPasswordLoading(true);
-    try {
-      const response = await updatePassword(passwordForm);
-      if (response.code === 0) {
-        toast.success('密码修改成功，请重新登录');
-        onOpenChange();
-        handleLogout();
-      } else {
-        toast.error(response.msg || '密码修改失败');
-      }
-    } catch (error) {
-      toast.error('修改密码时发生错误');
-      console.error('修改密码错误:', error);
-    } finally {
-      setPasswordLoading(false);
-    }
-  };
-
-  // 重置密码表单
-  const resetPasswordForm = () => {
-    setPasswordForm({
-      newUsername: '',
-      currentPassword: '',
-      newPassword: '',
-      confirmPassword: ''
-    });
-  };
+  const { openPasswordForm, passwordDialog } = usePasswordDialog(handleLogout);
 
   return (
     <div className="px-3 lg:px-6 py-8 flex flex-col h-full">
@@ -239,7 +162,7 @@ export default function ProfilePage() {
 
               {/* 修改密码 */}
               <button
-                onClick={onOpen}
+                onClick={openPasswordForm}
                 className="flex flex-col items-center p-3 rounded-2xl bg-gray-50 dark:bg-default-100 hover:bg-gray-100 dark:hover:bg-default-200 transition-colors duration-200"
               >
                 <div className="w-10 h-10 bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 rounded-full flex items-center justify-center mb-2">
@@ -277,77 +200,7 @@ export default function ProfilePage() {
 
       </div>
 
-
-      
-
-
-      {/* 修改密码弹窗 */}
-      <Modal 
-        isOpen={isOpen} 
-        onOpenChange={() => {
-          onOpenChange();
-          resetPasswordForm();
-        }}
-        size="2xl"
-      scrollBehavior="outside"
-      backdrop="blur"
-      placement="center"
-      >
-        <ModalContent>
-          {(onClose: () => void) => (
-            <>
-              <ModalHeader className="flex flex-col gap-1">修改密码</ModalHeader>
-              <ModalBody>
-                <div className="space-y-4">
-                  <Input
-                    label="新用户名"
-                    placeholder="请输入新用户名（至少3位）"
-                    value={passwordForm.newUsername}
-                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPasswordForm(prev => ({ ...prev, newUsername: e.target.value }))}
-                    variant="bordered"
-                  />
-                  <Input
-                    label="当前密码"
-                    type="password"
-                    placeholder="请输入当前密码"
-                    value={passwordForm.currentPassword}
-                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPasswordForm(prev => ({ ...prev, currentPassword: e.target.value }))}
-                    variant="bordered"
-                  />
-                  <Input
-                    label="新密码"
-                    type="password"
-                    placeholder="请输入新密码（至少6位）"
-                    value={passwordForm.newPassword}
-                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPasswordForm(prev => ({ ...prev, newPassword: e.target.value }))}
-                    variant="bordered"
-                  />
-                  <Input
-                    label="确认密码"
-                    type="password"
-                    placeholder="请再次输入新密码"
-                    value={passwordForm.confirmPassword}
-                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPasswordForm(prev => ({ ...prev, confirmPassword: e.target.value }))}
-                    variant="bordered"
-                  />
-                </div>
-              </ModalBody>
-              <ModalFooter>
-                <Button color="default" variant="light" onPress={onClose}>
-                  取消
-                </Button>
-                <Button 
-                  color="primary" 
-                  onPress={handlePasswordSubmit}
-                  isLoading={passwordLoading}
-                >
-                  确定
-                </Button>
-              </ModalFooter>
-            </>
-          )}
-        </ModalContent>
-      </Modal>
+      {passwordDialog}
     </div>
   );
 }

@@ -11,13 +11,22 @@ import (
 	"github.com/go-gost/core/observer/stats"
 	xnet "github.com/go-gost/x/internal/net"
 	"github.com/go-gost/x/internal/net/udp"
+	xstats "github.com/go-gost/x/observer/stats"
 )
 
 var (
 	errUnsupport = errors.New("unsupported operation")
 )
 
+func listenerIO(s stats.Stats) *xstats.SocketIO {
+	if local, ok := s.(*xstats.Stats); ok && local != nil {
+		return &local.Socket
+	}
+	return nil
+}
+
 type conn struct {
+	socket *xstats.SocketIO
 	net.Conn
 	stats  stats.Stats
 	closed chan struct{}
@@ -25,6 +34,9 @@ type conn struct {
 }
 
 func WrapConn(c net.Conn, pStats stats.Stats) net.Conn {
+	return wrapConn(c, pStats, nil)
+}
+func wrapConn(c net.Conn, pStats stats.Stats, socket *xstats.SocketIO) net.Conn {
 	if c == nil || pStats == nil {
 		return c
 	}
@@ -33,6 +45,7 @@ func WrapConn(c net.Conn, pStats stats.Stats) net.Conn {
 	pStats.Add(stats.KindCurrentConns, 1)
 
 	return &conn{
+		socket: socket,
 		Conn:   c,
 		stats:  pStats,
 		closed: make(chan struct{}),
@@ -40,12 +53,20 @@ func WrapConn(c net.Conn, pStats stats.Stats) net.Conn {
 }
 
 func (c *conn) Read(b []byte) (n int, err error) {
+	if !c.socket.Begin() {
+		return 0, net.ErrClosed
+	}
+	defer c.socket.End()
 	n, err = c.Conn.Read(b)
 	c.stats.Add(stats.KindInputBytes, int64(n))
 	return
 }
 
 func (c *conn) Write(b []byte) (n int, err error) {
+	if !c.socket.Begin() {
+		return 0, net.ErrClosed
+	}
+	defer c.socket.End()
 	n, err = c.Conn.Write(b)
 	c.stats.Add(stats.KindOutputBytes, int64(n))
 	return
@@ -83,6 +104,7 @@ func (c *conn) Metadata() metadata.Metadata {
 }
 
 type packetConn struct {
+	socket *xstats.SocketIO
 	net.PacketConn
 	stats stats.Stats
 }
@@ -92,18 +114,27 @@ func WrapPacketConn(pc net.PacketConn, stats stats.Stats) net.PacketConn {
 		return pc
 	}
 	return &packetConn{
+		socket:     listenerIO(stats),
 		PacketConn: pc,
 		stats:      stats,
 	}
 }
 
 func (c *packetConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+	if !c.socket.Begin() {
+		return 0, nil, net.ErrClosed
+	}
+	defer c.socket.End()
 	n, addr, err = c.PacketConn.ReadFrom(p)
 	c.stats.Add(stats.KindInputBytes, int64(n))
 	return
 }
 
 func (c *packetConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	if !c.socket.Begin() {
+		return 0, net.ErrClosed
+	}
+	defer c.socket.End()
 	n, err = c.PacketConn.WriteTo(p, addr)
 	c.stats.Add(stats.KindOutputBytes, int64(n))
 	return

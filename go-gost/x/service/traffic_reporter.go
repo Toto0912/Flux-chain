@@ -1,15 +1,14 @@
 package service
 
 import (
+	wire "github.com/Toto0912/Flux-chain/shared/protocol"
+
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptrace"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -22,45 +21,48 @@ import (
 	"github.com/go-gost/x/registry"
 )
 
-type uncertainReport struct{ getConn, wroteHeaders, completedWrites int32 }
-
-func (e *uncertainReport) Error() string { return errReportUnconfirmed.Error() }
-func (e *uncertainReport) Unwrap() error { return errReportUnconfirmed }
-func reportTraceSummary(err error) string {
-	var trace *uncertainReport
-	if !errors.As(err, &trace) {
-		return "trace unavailable"
-	}
-	return fmt.Sprintf("getConn=%d wroteHeaders=%d completedWrites=%d", trace.getConn, trace.wroteHeaders, trace.completedWrites)
-}
-
 var errReportUnconfirmed = errors.New("计费结果待核对")
 var configReportURL string
 var httpPanelEndpoint panelurl.Endpoint
 var httpNodeSecret string
-var useQuerySecret atomic.Bool
-var httpAESCrypto *crypto.AESCrypto // 新增：HTTP上报加密器
+var reportSession atomic.Value
+var httpAESCrypto *crypto.AESCrypto
 
-func SetUseQuerySecret(enabled bool) {
-	useQuerySecret.Store(enabled)
+var localEvidence atomic.Value
+
+func SetEvidence(f func() wire.Evidence) { localEvidence.Store(f) }
+
+var inventoryWanted = make(chan struct{}, 1)
+
+func SetReportSession(s string) {
+	reportSession.Store(s)
+	RequestInventory()
 }
+func RequestInventory() {
+	select {
+	case inventoryWanted <- struct{}{}:
+	default:
+	}
+}
+func ClearReportSession(s string) { reportSession.CompareAndSwap(s, "") }
 
 func StartNftCoordinator(ctx context.Context) {
 	coord := nftforward.DefaultCoordinator()
+	coord.RequireLedger()
 	coord.InitializeProtocol(ProtocolMask())
-	coord.SetUsageSender(SendUsageV2Batch)
 	coord.Start(ctx)
 }
 
-func StopNftCoordinator() {
-	nftforward.DefaultCoordinator().Stop()
-}
-
-// TrafficReportItem 流量报告项（压缩格式）
-type TrafficReportItem struct {
-	N string `json:"n"` // 服务名（name缩写）
-	U int64  `json:"u"` // 上行流量（up缩写）
-	D int64  `json:"d"` // 下行流量（down缩写）
+func StopNftCoordinator() error {
+	coord := nftforward.DefaultCoordinator()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := coord.Shutdown(ctx)
+	if err != nil {
+		fmt.Println("nftables 停机阻断未确认，等待剩余租约到期")
+	}
+	coord.Stop()
+	return err
 }
 
 func SetHTTPReportURL(addr string, secret string) {
@@ -69,10 +71,10 @@ func SetHTTPReportURL(addr string, secret string) {
 	if err != nil {
 		fmt.Printf("❌ 解析面板地址失败: %v\n", err)
 		httpPanelEndpoint = panelurl.Endpoint{HTTPScheme: "http", WSScheme: "ws", Host: addr}
-		configReportURL = "http://" + addr + "/flow/config"
+		configReportURL = "http://" + addr + wire.Config
 	} else {
 		httpPanelEndpoint = ep
-		configReportURL = ep.HTTPURL("/flow/config", "")
+		configReportURL = ep.HTTPURL(wire.Config, "")
 	}
 
 	// 创建 AES 加密器
@@ -85,168 +87,36 @@ func SetHTTPReportURL(addr string, secret string) {
 	}
 }
 
-func buildReportRequest(ctx context.Context, endpointPath string, body []byte, userAgent string) (*http.Request, error) {
-	return httpPanelEndpoint.NewReportRequest(ctx, endpointPath, body, httpNodeSecret, userAgent, useQuerySecret.Load())
+func buildReportRequest(ctx context.Context, path string, data []byte, userAgent string) (*http.Request, error) {
+	sid, _ := reportSession.Load().(string)
+	if sid == "" {
+		return nil, errors.New("no active v2 control session")
+	}
+	report := wire.NewReport(sid, path, data)
+	limit := 16 << 20
+	if path == wire.Settle {
+		limit = wire.SettleLimit
+	}
+	body, err := wire.Encode(httpAESCrypto, report, limit)
+	if err != nil {
+		return nil, err
+	}
+	req, err := httpPanelEndpoint.NewReportRequest(ctx, path, body, httpNodeSecret, userAgent)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(wire.ProtocolHeader, wire.Version)
+	req.Header.Set(wire.SessionHeader, sid)
+	req.Header.Set(wire.RequestHeader, report.ID)
+	return req, nil
 }
 
-// sendTrafficReport 发送流量报告到HTTP接口
-func sendTrafficReport(ctx context.Context, reportItems TrafficReportItem) (bool, error) {
-	return sendTrafficReportWithClient(ctx, reportItems, panelurl.NewHTTPClient(5*time.Second))
+func confirmsReport(req *http.Request, resp *http.Response) bool {
+	return wire.Single(resp.Header, wire.ProtocolHeader) == wire.Version &&
+		wire.Single(resp.Header, wire.SessionHeader) == req.Header.Get(wire.SessionHeader) &&
+		wire.Single(resp.Header, wire.RequestHeader) == req.Header.Get(wire.RequestHeader)
 }
 
-func sendTrafficReportWithClient(ctx context.Context, reportItems TrafficReportItem, client *http.Client) (bool, error) {
-	jsonData, err := json.Marshal(reportItems)
-	if err != nil {
-		return false, fmt.Errorf("序列化报告数据失败: %v", err)
-	}
-
-	requestBody, err := httpAESCrypto.Envelope(jsonData)
-	if err != nil {
-		return false, err
-	}
-
-	req, err := buildReportRequest(ctx, "/flow/upload", requestBody, "GOST-Traffic-Reporter/1.0")
-	if err != nil {
-		return false, fmt.Errorf("创建HTTP请求失败: %s", panelurl.SanitizeError(err, httpNodeSecret))
-	}
-
-	var gotConn atomic.Bool
-	var attempts, headers, completed atomic.Int32
-	trace := &httptrace.ClientTrace{
-		GetConn:      func(string) { attempts.Add(1) },
-		GotConn:      func(httptrace.GotConnInfo) { gotConn.Store(true) },
-		WroteHeaders: func() { headers.Add(1) },
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err == nil {
-				completed.Add(1)
-			}
-		},
-	}
-	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
-	if err != nil {
-		if gotConn.Load() {
-			return false, &uncertainReport{attempts.Load(), headers.Load(), completed.Load()}
-		}
-		return false, fmt.Errorf("发送HTTP请求失败: %s", panelurl.SanitizeError(err, httpNodeSecret))
-	}
-	defer resp.Body.Close()
-
-	if resp.Request.Response != nil && resp.StatusCode != http.StatusOK {
-		return false, &uncertainReport{attempts.Load(), headers.Load(), completed.Load()}
-	}
-	if resp.StatusCode == http.StatusConflict && resp.Header.Get("X-FluxChain-Accounting") == "rolled-back" {
-		return false, errors.New("panel confirmed transaction rollback")
-	}
-	if err := panelurl.ValidateReportResponse(resp.StatusCode, resp.Body); err != nil {
-		if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 {
-			return false, err
-		}
-		return false, &uncertainReport{attempts.Load(), headers.Load(), completed.Load()}
-	}
-	return true, nil
-}
-
-// SendUsageV2Batch sends an immutable cumulative nftables usage batch to /flow/usage-v2.
-func SendUsageV2Batch(ctx context.Context, batch nftforward.UsageBatch) error {
-	if httpAESCrypto == nil {
-		return errors.New("http aes crypto not initialized")
-	}
-	jsonData, err := json.Marshal(struct {
-		nftforward.UsageBatch
-		AckVersion int `json:"ackVersion"`
-	}{batch, 2})
-	if err != nil {
-		return err
-	}
-	requestBody, err := httpAESCrypto.Envelope(jsonData)
-	if err != nil {
-		return err
-	}
-	req, err := buildReportRequest(ctx, "/flow/usage-v2", requestBody, "GOST-Traffic-Reporter/2.0")
-	if err != nil {
-		return fmt.Errorf("create usage-v2 request failed: %s", panelurl.SanitizeError(err, httpNodeSecret))
-	}
-	client := panelurl.NewHTTPClient(5 * time.Second)
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("send usage-v2 request failed: %s", panelurl.SanitizeError(err, httpNodeSecret))
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusConflict && resp.Header.Get("X-FluxChain-Accounting") == "rolled-back" {
-		return errors.New("panel rolled back usage-v2 transaction")
-	}
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("usage-v2 rejected: http=%d summary=%s", resp.StatusCode, sanitizeUsageError(bodyBytes))
-	}
-	if readErr != nil {
-		return fmt.Errorf("usage-v2 read ack failed: %w", readErr)
-	}
-	var ack struct {
-		InstanceID string
-		ResourceID string
-		BindingID  string
-		MeterEpoch int64
-		AckSeq     int64
-		RawD       string
-		RawU       string
-		Digest     string
-	}
-	if json.Unmarshal(bodyBytes, &ack) != nil ||
-		ack.ResourceID != batch.ResourceID || ack.BindingID != batch.BindingID || ack.InstanceID != batch.InstanceID ||
-		ack.MeterEpoch != batch.MeterEpoch || ack.AckSeq != batch.Seq || ack.RawD != batch.RawD || ack.RawU != batch.RawU || ack.Digest != batch.Digest {
-		return errors.New("usage-v2 unconfirmed: invalid acknowledgement (http=200)")
-	}
-	return nil
-}
-
-// sanitizeUsageError reduces an HTTP error body to a bounded, safe diagnostic token
-// without leaking raw HTML or sensitive response content into node logs.
-func sanitizeUsageError(raw []byte) string {
-	s := strings.TrimSpace(string(raw))
-	if s == "" {
-		return "empty"
-	}
-	lower := strings.ToLower(s)
-	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<head") {
-		return "html_response"
-	}
-	for _, known := range []string{
-		"unauthorized",
-		"COUNTER_GAP",
-		"invalid usage-v2",
-		"invalid usage identity",
-		"unknown or closed usage binding",
-		"usage resource, epoch or owner mismatch",
-		"usage sequence gap",
-		"stale or conflicting usage sequence",
-		"usage binding conflict",
-		"usage charge overflow",
-		"usage ledger unavailable",
-		"rolled-back",
-		"BadSqlGrammar",
-	} {
-		if strings.Contains(s, known) {
-			return known
-		}
-	}
-	var b strings.Builder
-	b.Grow(48)
-	for i := 0; i < len(s) && b.Len() < 48; i++ {
-		ch := s[i]
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
-			ch == '_' || ch == '-' || ch == ':' || ch == '.' || ch == ' ' {
-			b.WriteByte(ch)
-		}
-	}
-	out := strings.TrimSpace(b.String())
-	if out == "" {
-		return "non_ascii_body"
-	}
-	return out
-}
-
-// sendConfigReport 发送配置报告到HTTP接口
 func sendConfigReport(ctx context.Context) (bool, error) {
 	if configReportURL == "" {
 		return false, fmt.Errorf("配置上报URL未设置")
@@ -258,12 +128,7 @@ func sendConfigReport(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("获取配置数据失败: %v", err)
 	}
 
-	requestBody, err := httpAESCrypto.Envelope(configData)
-	if err != nil {
-		return false, err
-	}
-
-	req, err := buildReportRequest(ctx, "/flow/config", requestBody, "Config-Reporter/1.0")
+	req, err := buildReportRequest(ctx, wire.Config, configData, "Config-Reporter/1.0")
 	if err != nil {
 		return false, fmt.Errorf("创建HTTP请求失败: %s", panelurl.SanitizeError(err, httpNodeSecret))
 	}
@@ -275,6 +140,9 @@ func sendConfigReport(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("发送HTTP请求失败: %s", panelurl.SanitizeError(err, httpNodeSecret))
 	}
 	defer resp.Body.Close()
+	if !confirmsReport(req, resp) {
+		return false, errors.New("unconfirmed v2 config")
+	}
 
 	if err := panelurl.ValidateReportResponse(resp.StatusCode, resp.Body); err != nil {
 		return false, err
@@ -292,40 +160,33 @@ func StartConfigReporter(ctx context.Context) {
 	fmt.Printf("🚀 配置定时上报器已启动，每10分钟上报一次（WebSocket连接稳定后启动）\n")
 
 	// 创建10分钟定时器
-	ticker := time.NewTicker(10 * time.Minute)
-	defer ticker.Stop()
-
-	// 立即执行一次配置上报
-	go func() {
-		success, err := sendConfigReport(ctx)
-		if err != nil {
-			fmt.Printf("❌ 初始配置上报失败: %v\n", err)
-		} else if success {
-			fmt.Printf("✅ 初始配置上报成功\n")
-		}
-	}()
-
-	// 定时上报循环
+	// Serialize snapshots. A fresh control session must not wait for
+	// the next ten-minute tick to discover missing listeners.
+	timer := time.NewTimer(10 * time.Minute)
+	defer timer.Stop()
 	for {
 		select {
-		case <-ticker.C:
-			go func() {
-				success, err := sendConfigReport(ctx)
-				if err != nil {
-					fmt.Printf("❌ 定时配置上报失败: %v\n", err)
-				} else if success {
-					fmt.Printf("✅ 定时配置上报成功\n")
-				}
-			}()
-
 		case <-ctx.Done():
-			fmt.Printf("⏹️ 配置定时上报器已停止\n")
 			return
+		case <-inventoryWanted:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
 		}
+		delay := 10 * time.Minute
+		if sid, _ := reportSession.Load().(string); sid != "" {
+			if ok, err := sendConfigReport(ctx); err != nil || !ok {
+				delay = 10 * time.Second
+			}
+		}
+		timer.Reset(delay)
 	}
 }
 
-// serviceStatus 接口定义
 type serviceStatus interface {
 	Status() *Status
 }
@@ -370,6 +231,9 @@ func getConfigData() ([]byte, error) {
 	payload["nftResources"] = rows
 	payload["nftInventoryComplete"] = complete
 	payload["nftInstanceId"] = instance
+	if reader, ok := localEvidence.Load().(func() wire.Evidence); ok {
+		payload["authority"] = reader()
+	}
 
 	buf := &bytes.Buffer{}
 	if err := json.NewEncoder(buf).Encode(payload); err != nil {
@@ -393,3 +257,5 @@ func StatusStats(st stats.Stats) *config.ServiceStats {
 	}
 	return snapshot
 }
+
+type TrafficReportItem = wire.TrafficReportItem

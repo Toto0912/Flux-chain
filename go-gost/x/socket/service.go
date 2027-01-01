@@ -1,6 +1,8 @@
 package socket
 
 import (
+	gost "github.com/Toto0912/Flux-chain/shared/protocol/gost"
+
 	"fmt"
 	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/config/servicestate"
@@ -32,28 +34,6 @@ func resumeServices(req resumeServicesRequest) error {
 		configs = append(configs, config.ServiceConfig{Name: name, Limiter: *req.Limiter})
 	}
 	return servicestate.Change("resume", configs, nil, true)
-}
-
-type resumeServicesRequest struct {
-	Services []string `json:"services"`
-	Limiter  *string  `json:"limiter,omitempty"`
-}
-
-type pauseServicesRequest struct {
-	Services []string `json:"services"`
-}
-
-type deleteServicesRequest struct {
-	UDPHandoff bool     `json:"udpHandoff,omitempty"`
-	Services   []string `json:"services"`
-}
-
-type updateServicesRequest struct {
-	Data []config.ServiceConfig `json:"data"`
-}
-
-type createServicesRequest struct {
-	Data []config.ServiceConfig `json:"data"`
 }
 
 var dnsLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
@@ -108,3 +88,9 @@ func deployServices(op string, services []config.ServiceConfig) error {
 	}
 	return servicestate.Change(op, services, nil, true)
 }
+
+type resumeServicesRequest = gost.ResumeServicesRequest
+type pauseServicesRequest = gost.PauseServicesRequest
+type deleteServicesRequest = gost.DeleteServicesRequest
+type updateServicesRequest = gost.UpdateServicesRequest
+type createServicesRequest = gost.CreateServicesRequest

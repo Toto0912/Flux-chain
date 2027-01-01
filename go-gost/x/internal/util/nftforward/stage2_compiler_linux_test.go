@@ -313,6 +313,59 @@ func TestStage2HostCtMarkPreservation(t *testing.T) {
 	}
 }
 
+// Plans with a concrete listen address must pass the same live interface
+// check as production. Keep both ends of the veth in this test's namespace.
+func stage2Bindings(t *testing.T, ns string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"link", "add", "local0", "type", "veth", "peer", "name", "peer0"},
+		{"link", "set", "peer0", "up"},
+		{"link", "set", "local0", "up"},
+		{"addr", "add", "192.0.2.1/32", "dev", "local0"},
+		{"addr", "add", "192.0.2.2/32", "dev", "local0"},
+		{"addr", "add", "192.0.2.9/32", "dev", "local0"},
+		{"-6", "addr", "add", "2001:db8::10/128", "dev", "local0", "nodad"},
+	} {
+		if err := runIP(append([]string{"-n", ns}, args...)...); err != nil {
+			t.Fatalf("binding %s %v: %v", ns, args, err)
+		}
+	}
+}
+
+func TestLinuxFixedListenerRequiresInterface(t *testing.T) {
+	requireRootNetnsTest(t)
+	const ns = "s2_bound"
+	if err := runIP("netns", "add", ns); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = runIP("netns", "del", ns) }()
+	stage2Bindings(t, ns)
+	tmp := t.TempDir()
+	err := runInNS(ns, func() error {
+		b, e := NewLinuxNetlinkBackend()
+		if e != nil {
+			return e
+		}
+		c := NewCoordinator(b, NewJournalStore(filepath.Join(tmp, "binding.json")), []byte("k1"))
+		defer c.Stop()
+		q := PlanRequest{Schema: 2, OperationID: "missing-listen", NodeID: 1, Owner: OwnerRef{Kind: "forward", ID: 1}, Revision: 1, PolicyEpoch: 1,
+			Items: []PlanItem{{ResourceID: "binding-1", OwnerKind: "forward", OwnerID: 1, Role: "forward", Engine: EngineNftables, Family: 4, Transport: "udp",
+				Listen: EndpointAddr{IP: "192.0.2.200", Port: 25000}, Targets: []TargetSpec{{TargetID: "T1", IP: "198.51.100.1", Port: 4001}}, Strategy: "fifo", Billing: "account", LeaseSeconds: 30}}}
+		if r := c.ActivatePlan(context.Background(), q); r.Success || r.FailureCode != ErrCodePolicyConflict || r.ErrorCategory != ErrCatDefiniteNotApplied || len(c.state.Items) != 0 {
+			return fmt.Errorf("absent NIC address was not rejected before apply: %+v", r)
+		}
+		q.OperationID = "assigned-listen"
+		q.Items[0].Listen.IP = "192.0.2.1"
+		if r := c.ActivatePlan(context.Background(), q); !r.Success {
+			return fmt.Errorf("failed on live NIC: %s (%s)", r.Message, r.FailureCode)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStage2TargetPoolLifecycleNoEBUSY(t *testing.T) {
 	requireRootNetnsTest(t)
 
@@ -322,6 +375,7 @@ func TestStage2TargetPoolLifecycleNoEBUSY(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = runIP("netns", "del", nsName) }()
+	stage2Bindings(t, nsName)
 
 	tmpDir := t.TempDir()
 	err := runInNS(nsName, func() error {
@@ -456,6 +510,7 @@ func TestStage2ReadbackMismatchDetection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = runIP("netns", "del", nsName) }()
+	stage2Bindings(t, nsName)
 
 	tmpDir := t.TempDir()
 	err := runInNS(nsName, func() error {
@@ -608,6 +663,7 @@ func TestStage2IncrementalAddAndEditNoop(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func(n string) { _ = runIP("netns", "del", n) }(nsName)
+		stage2Bindings(t, nsName)
 
 		tmpDir := t.TempDir()
 		err := runInNS(nsName, func() error {
@@ -775,6 +831,7 @@ func TestStage2Scale1000AndEditLatency(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = runIP("netns", "del", ns) }()
+			stage2Bindings(t, ns)
 			tmp := t.TempDir()
 			err := runInNS(ns, func() error {
 				b, _ := NewLinuxNetlinkBackend()
@@ -804,6 +861,7 @@ func TestStage2Scale1000AndEditLatency(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = runIP("netns", "del", ns) }()
+		stage2Bindings(t, ns)
 
 		tmp := t.TempDir()
 		err := runInNS(ns, func() error {

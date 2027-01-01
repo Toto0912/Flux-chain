@@ -2,7 +2,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const http = require("node:http");
-const dir = process.env.FC_FIXTURES || "springboot-backend/target";
+const dir = process.env.FC_FIXTURES;
+if (!dir) throw new Error("Set FC_FIXTURES to an external directory, then run go test -count=1 ./internal/route from panel");
 const dist = path.resolve(process.env.FC_DIST || "vite-frontend/dist");
 const read = (name) => JSON.parse(fs.readFileSync(path.join(dir, name + ".json"), "utf8"));
 
@@ -95,7 +96,7 @@ function initialSnapshot(d) {
     return { ...d, samples: d.samples.filter((s) => referenced.has(s.edgeId)) };
 }
 
-function start(port = 0) {
+function start(port = 0, identity = () => ({ role_id: 0, sub: "1" })) {
     const fixtures = [
         ["F1 · 双跳线路", read("F1")],
         ["F1-B · 故障切换", read("F1-B")],
@@ -168,11 +169,11 @@ function start(port = 0) {
             res.end(JSON.stringify(data == null ? { code: -1, msg: "只读验收环境" } : { code: 0, data }));
             return;
         }
-        if (route === "/forward-chain" || route === "/forward" || route === "/node" || route === "/config" || route === "/") {
+        if (route === "/forward-chain" || route === "/forward" || route === "/tunnel" || route === "/node" || route === "/limit" || route === "/config" || route === "/") {
             const html = fs.readFileSync(path.join(dist, "index.html"), "utf8");
             // Local fixture identity has no valid signature. It is accepted only by this static preview.
             const payload = Buffer.from(
-                JSON.stringify({ role_id: 0, sub: "1", user: "Demo", exp: 4102444800 }),
+                JSON.stringify({ ...identity(), user: "Demo", exp: 4102444800 }),
             ).toString("base64url");
             const setup =
                 '<script>localStorage.setItem("token","fixture.' +
@@ -180,7 +181,7 @@ function start(port = 0) {
                 '.local");localStorage.setItem("name","只读验收");' +
                 'if(location.search.includes("open=1")){const timer=setInterval(()=>{const b=Array.from(document.querySelectorAll("button")).find(b=>b.textContent==="延迟拓扑");if(b){b.click();clearInterval(timer)}},100)}</script>';
             res.setHeader("Content-Type", "text/html; charset=utf-8");
-            res.end(html.replace("<head>", "<head>" + setup));
+            res.end(route === "/" && url.searchParams.has("guest") ? html : html.replace("<head>", "<head>" + setup));
             return;
         }
         const file = path.resolve(dist, "." + route);

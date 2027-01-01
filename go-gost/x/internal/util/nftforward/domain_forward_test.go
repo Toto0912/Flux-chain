@@ -68,7 +68,7 @@ func checkDeployment(t *testing.T, c *Coordinator, q DomainCheck) PlanRequest {
 	if !check.Success {
 		t.Fatalf("domain check failed: %+v", check)
 	}
-	return PlanRequest{Schema: 2, NodeID: q.NodeID, SessionID: q.SessionID, Owner: q.Owner, OperationID: q.AttemptID, AttemptID: q.AttemptID, ResolutionRef: check.Ref,
+	return PlanRequest{Schema: 2, NodeID: q.NodeID, SessionID: q.SessionID, Owner: q.Owner, OperationID: q.AttemptID, AttemptID: q.AttemptID, ResolutionRef: check.Ref, RecoveryGeneration: q.RecoveryGeneration,
 		Revision: q.Revision, PolicyEpoch: q.PolicyEpoch, Items: q.Items, LeaseVersion: 2, LeaseSeconds: 30, ClockEpoch: c.clockEpoch, NodeMonoDeadlineMs: c.monoNowMs() + 30000}
 }
 func activateDomain(t *testing.T, c *Coordinator, q DomainCheck) PlanRequest {
@@ -955,7 +955,7 @@ func TestDomainScopedSnapshotsAndHistory(t *testing.T) {
 	}
 	p := c.state.Items[q.Items[0].ResourceID]
 	b.flows[p.Token] = []ConntrackFlow{{Token: p.Token, Family: 4, ReplySrc: "192.0.2.7", ReplyPort: 8443}}
-	if c.BusinessTargets(ctx)[source] != "a.test:8443" || c.FIFOTargets()[source] != "a.test:8443" {
+	if targets, readErr := c.BusinessTargets(ctx); readErr != nil || targets[source] != "a.test:8443" || c.FIFOTargets()[source] != "a.test:8443" {
 		t.Fatal("observation lost configured identity")
 	}
 	answers["a.test."] = "192.0.2.9"
@@ -989,12 +989,16 @@ func TestDomainScopedSnapshotsAndHistory(t *testing.T) {
 		t.Fatal("version changed for unrelated slot", v)
 	}
 	b.flows[p.Token] = append(b.flows[p.Token], ConntrackFlow{Token: p.Token, Family: 4, ReplySrc: "192.0.2.9", ReplyPort: 8443})
-	if c.BusinessTargets(ctx)[source] != "a.test:8443" {
+	if targets, readErr := c.BusinessTargets(ctx); readErr != nil || targets[source] != "a.test:8443" {
 		t.Fatal("old and new IP for same target are ambiguous")
 	}
 	answers["b.test."] = "192.0.2.9"
 	c.refreshDomains(ctx, true)
-	if _, ok := c.BusinessTargets(ctx)[source]; ok {
+	targets, readErr := c.BusinessTargets(ctx)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if _, ok := targets[source]; ok {
 		t.Fatal("guessed a target for overlapping endpoints")
 	}
 	if c.FIFOTargets()[source] != "a.test:8443" {
@@ -1038,6 +1042,11 @@ func TestDomainExitActivationPreservesConfirmedCacheUntilRetire(t *testing.T) {
 	retire := PlanRequest{Owner: q.Owner, NodeID: q.NodeID, RecoveryGeneration: 1, DeleteConntrack: true}
 	c.state.keepRecoveryDNS(retire, PersistedItem{Item: confirmed, State: "draining", LeaseVersion: 2, DNS: &DNSData{Addresses: map[string]DNSAddress{"T1": {Version: 3}}}})
 	command := checkDeployment(t, c, q)
+	unbound := command
+	unbound.CommandID, unbound.RecoveryGeneration = "unbound", 0
+	if r := c.PreparePlan(ctx, unbound); r.Success || r.FailureCode != "DNS_CHECK_REQUIRED" || len(c.state.Items) != 0 {
+		t.Fatal("unbound recovery check was accepted or changed the deployment", r)
+	}
 	if r := c.PreparePlan(ctx, command); !r.Success {
 		t.Fatal(r.Message)
 	}

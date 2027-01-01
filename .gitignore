@@ -83,34 +83,13 @@ tramp
 .\#*
 
 # ==========================================
-# Java / Maven / Spring Boot
+# 归档和本机运行状态
 # ==========================================
-
-# Maven
-target/
-pom.xml.tag
-pom.xml.releaseBackup
-pom.xml.versionsBackup
-pom.xml.next
-release.properties
-dependency-reduced-pom.xml
-buildNumber.properties
-.mvn/timing.properties
-.mvn/wrapper/maven-wrapper.jar
-
-# Spring Boot
-*.jar
-*.war
-*.nar
-*.ear
 *.zip
 *.tar.gz
 *.rar
-application-local.properties
-application-dev.properties
-
-# Java编译输出
-*.class
+.fluxchain/
+.initial-admin-password
 
 # 日志文件
 logs/
@@ -274,3 +253,8 @@ logDir_IS_UNDEFINED/
 
 .initial-admin-password
 .initial-admin.*
+/.fluxchain/
+/.resources-*/
+/.database_backup_*
+/.env-*
+/.cutover/

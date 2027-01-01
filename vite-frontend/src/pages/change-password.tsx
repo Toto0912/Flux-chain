@@ -1,21 +1,15 @@
 import { Button } from "@heroui/button";
 import { Input } from "@heroui/input";
 import { Card, CardBody, CardHeader } from "@heroui/card";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import toast from 'react-hot-toast';
 
 import { title } from "@/components/primitives";
 import { updatePassword } from "@/api";
 import DefaultLayout from "@/layouts/default";
+import { passwordErrors, type PasswordForm } from '@/utils/account-password';
 import { safeLogout } from "@/utils/logout";
-
-interface PasswordForm {
-  newUsername: string;
-  currentPassword: string;
-  newPassword: string;
-  confirmPassword: string;
-}
 
 export default function ChangePasswordPage() {
   const [form, setForm] = useState<PasswordForm>({
@@ -25,38 +19,12 @@ export default function ChangePasswordPage() {
     confirmPassword: ''
   });
   const [loading, setLoading] = useState(false);
+  const pending = useRef(false);
   const [errors, setErrors] = useState<Partial<PasswordForm>>({});
   const navigate = useNavigate();
 
   const validateForm = (): boolean => {
-    const newErrors: Partial<PasswordForm> = {};
-
-    if (!form.newUsername.trim()) {
-      newErrors.newUsername = '请输入新用户名';
-    } else if (form.newUsername.length < 3) {
-      newErrors.newUsername = '用户名长度至少3位';
-    } else if (form.newUsername.length > 20) {
-      newErrors.newUsername = '用户名长度不能超过20位';
-    }
-
-    if (!form.currentPassword.trim()) {
-      newErrors.currentPassword = '请输入当前密码';
-    }
-
-    if (!form.newPassword.trim()) {
-      newErrors.newPassword = '请输入新密码';
-    } else if (form.newPassword.length < 6) {
-      newErrors.newPassword = '新密码长度不能少于6位';
-    } else if (form.newPassword.length > 20) {
-      newErrors.newPassword = '新密码长度不能超过20位';
-    }
-
-    if (!form.confirmPassword.trim()) {
-      newErrors.confirmPassword = '请再次输入新密码';
-    } else if (form.confirmPassword !== form.newPassword) {
-      newErrors.confirmPassword = '两次输入密码不一致';
-    }
-
+    const newErrors = passwordErrors(form, localStorage.getItem('name'));
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   };
@@ -69,13 +37,16 @@ export default function ChangePasswordPage() {
   };
 
   const handleSubmit = async () => {
-    if (!validateForm()) return;
+    if (pending.current || !validateForm()) return;
+    pending.current = true;
+    let saved = false;
 
     setLoading(true);
     try {
       const response = await updatePassword(form);
       
       if (response.code === 0) {
+        saved = true;
         toast.success(response.msg || '账号密码修改成功');
         
         // 使用 toast 确认对话框的替代方案
@@ -92,7 +63,10 @@ export default function ChangePasswordPage() {
       console.error('修改账号密码错误:', error);
       toast.error('修改账号密码时发生错误');
     } finally {
-      setLoading(false);
+      if (!saved) {
+        pending.current = false;
+        setLoading(false);
+      }
     }
   };
 
@@ -127,7 +101,7 @@ export default function ChangePasswordPage() {
               <div className="flex flex-col gap-4">
                 <Input
                   label="新用户名"
-                  placeholder="请输入新用户名（至少3位）"
+                  placeholder="请输入新用户名（1～100个字符）"
                   value={form.newUsername}
                   onChange={(e) => handleInputChange('newUsername', e.target.value)}
                   onKeyDown={handleKeyPress}
@@ -152,7 +126,7 @@ export default function ChangePasswordPage() {
                 
                 <Input
                   label="新密码"
-                  placeholder="请输入新密码（至少6位）"
+                  placeholder="请输入新密码（至少6个字符）"
                   type="password"
                   value={form.newPassword}
                   onChange={(e) => handleInputChange('newPassword', e.target.value)}

@@ -28,5 +28,5 @@ func (ln *listener) Accept() (net.Conn, error) {
 		return nil, err
 	}
 
-	return WrapConn(c, ln.stats), nil
+	return wrapConn(c, ln.stats, listenerIO(ln.stats)), nil
 }

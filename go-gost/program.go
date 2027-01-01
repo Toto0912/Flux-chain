@@ -1,6 +1,9 @@
 package main
 
 import (
+	wire "github.com/Toto0912/Flux-chain/shared/protocol"
+	"sync"
+
 	"context"
 	"errors"
 	"github.com/go-gost/core/auth"
@@ -19,14 +22,18 @@ import (
 	"github.com/judwhite/go-svc"
 	"net/http"
 	"os"
-	"os/signal"
+
 	"strings"
-	"syscall"
+
 	"time"
 )
 
 type program struct {
-	startReporter func() func()
+	startReporter func([]string, func(wire.Admission) error) func()
+	mu            sync.Mutex
+	stopped       bool
+	started       bool
+	startErr      error
 	stopReporter  func()
 	srvApi        service.Service
 	srvMetrics    service.Service
@@ -62,34 +69,69 @@ func (p *program) Start() error {
 		os.Exit(0)
 	}
 
-	config.Set(cfg)
+	if p.startReporter == nil {
+		return errors.New("missing panel admission handler")
+	}
+	var names []string
+	for _, svc := range cfg.Services {
+		if svc != nil {
+			names = append(names, svc.Name)
+		}
+	}
+	p.stopReporter = p.startReporter(names, func(a wire.Admission) error {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.stopped {
+			return context.Canceled
+		}
+		if !a.Active {
+			return errors.New("maintenance")
+		}
+		if p.started || p.startErr != nil {
+			return p.startErr
+		}
+		p.startErr = p.activate(cfg, a.Services)
+		p.started = p.startErr == nil
+		return p.startErr
+	})
+	return nil
+}
 
+// Startup authorization is per service. Keep inactive records editable, but
+// never bind a listener simply because a legacy file contains it.
+func (p *program) activate(cfg *config.Config, names []string) error {
+	allowed := make(map[string]bool, len(names))
+	for _, name := range names {
+		allowed[name] = true
+	}
+	for _, svc := range cfg.Services {
+		if svc == nil {
+			return errors.New("invalid service in stored config")
+		}
+		if !allowed[svc.Name] {
+			if svc.Metadata == nil {
+				svc.Metadata = make(map[string]any)
+			}
+			svc.Metadata["paused"] = true
+		}
+	}
+	config.Set(cfg)
 	if err := loader.Load(cfg); err != nil {
 		return err
 	}
-
 	if err := p.run(cfg, registry.ServiceRegistry().GetAll()); err != nil {
 		return err
 	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
-	go p.reload(ctx)
-
 	xservice.StartNftCoordinator(ctx)
-	if p.startReporter != nil {
-		p.stopReporter = p.startReporter()
-	}
-
 	go func() {
 		select {
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Second):
 			xservice.StartConfigReporter(ctx)
 		case <-ctx.Done():
-			return
 		}
 	}()
-
 	return nil
 }
 
@@ -185,12 +227,23 @@ func (p *program) Stop() error {
 	if p.stopReporter != nil {
 		p.stopReporter()
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopped = true
 	if p.cancel != nil {
 		p.cancel()
 	}
-	xservice.StopNftCoordinator()
+	var shutdown error
+	if p.started {
+		shutdown = xservice.StopNftCoordinator()
+	}
 
 	for name, srv := range registry.ServiceRegistry().GetAll() {
+		if owner, ok := srv.(interface {
+			Connections() *xservice.TCPConnections
+		}); ok {
+			owner.Connections().CloseActiveTCP()
+		}
 		srv.Close()
 		logger.Default().Debugf("service %s shutdown", name)
 	}
@@ -208,34 +261,23 @@ func (p *program) Stop() error {
 		logger.Default().Debug("service @profiling shutdown")
 	}
 
-	return nil
-}
-
-func (p *program) reload(ctx context.Context) {
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, syscall.SIGHUP)
-
-	for {
-		select {
-		case <-c:
-			if err := p.reloadConfig(); err != nil {
-				logger.Default().Error(err)
-			} else {
-				logger.Default().Info("config reloaded")
-			}
-
-		case <-ctx.Done():
-			return
+	if c := xservice.CurrentCollector(); c != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		flushErr := c.Flush(ctx)
+		if flushErr == nil {
+			flushErr = c.Book.Compact()
 		}
+		if shutdown == nil && flushErr == nil && c.Seal != nil {
+			shutdown = c.Seal()
+		}
+		shutdown = errors.Join(shutdown, flushErr, c.Book.Close())
+		if c.CloseControl != nil {
+			shutdown = errors.Join(shutdown, c.CloseControl())
+		}
+		xservice.SetCollector(nil)
 	}
-}
-
-func (p *program) reloadConfig() error {
-	cfg, services, err := loader.Reload(parser.Parse)
-	if err != nil {
-		return err
-	}
-	return p.run(cfg, services)
+	return shutdown
 }
 
 func buildApiService(cfg *config.APIConfig) (service.Service, error) {

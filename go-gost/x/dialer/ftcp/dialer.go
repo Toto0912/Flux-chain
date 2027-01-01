@@ -16,7 +16,6 @@ func init() {
 }
 
 type ftcpDialer struct {
-	md     metadata
 	logger logger.Logger
 }
 
@@ -31,8 +30,8 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
 	}
 }
 
-func (d *ftcpDialer) Init(md md.Metadata) (err error) {
-	return d.parseMetadata(md)
+func (*ftcpDialer) Init(md.Metadata) error {
+	return nil
 }
 
 func (d *ftcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {

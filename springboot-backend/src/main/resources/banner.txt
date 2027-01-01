@@ -1,3 +1,0 @@
-FluxChain v1.9.9
-Based on Flux Panel v1.4.3
-Powered by Spring Boot ${spring-boot.version}

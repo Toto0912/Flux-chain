@@ -130,50 +130,6 @@ func (m *cidrMatcher) Match(ip string) bool {
 	return false
 }
 
-type domainMatcher struct {
-	domains map[string]struct{}
-}
-
-// DomainMatcher creates a Matcher for a list of domains,
-// the domain should be a plain domain such as 'example.com',
-// or a special pattern '.example.com' that matches 'example.com'
-// and any subdomain 'abc.example.com', 'def.abc.example.com' etc.
-func DomainMatcher(domains []string) Matcher {
-	matcher := &domainMatcher{
-		domains: make(map[string]struct{}),
-	}
-	for _, domain := range domains {
-		matcher.domains[domain] = struct{}{}
-	}
-	return matcher
-}
-
-func (m *domainMatcher) Match(domain string) bool {
-	if m == nil || len(m.domains) == 0 {
-		return false
-	}
-
-	if _, ok := m.domains[domain]; ok {
-		return true
-	}
-
-	if _, ok := m.domains["."+domain]; ok {
-		return true
-	}
-
-	for {
-		if index := strings.IndexByte(domain, '.'); index > 0 {
-			if _, ok := m.domains[domain[index:]]; ok {
-				return true
-			}
-			domain = domain[index+1:]
-			continue
-		}
-		break
-	}
-	return false
-}
-
 type wildcardMatcherPattern struct {
 	glob glob.Glob
 	pr   *xnet.PortRange

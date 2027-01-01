@@ -20,16 +20,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
-          distribution: temurin
-          java-version: '21'
-          cache: maven
-          cache-dependency-path: springboot-backend/pom.xml
+          fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.23.4'
           cache-dependency-path: |
+            panel/go.sum
             go-gost/go.sum
             go-gost/x/go.sum
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -38,70 +35,81 @@ jobs:
       - name: Check versions and deployment scripts
         run: |
           python3 scripts/check_release.py
+          python3 tests/contracts/check.py
+          python3 tests/contracts/v2.py
+          test -z "$(gofmt -l panel shared)"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then python3 scripts/check_release.py "$GITHUB_REF_NAME"; fi
-          for script in tests/compose-health-order.sh tests/nft-dns-fixture.sh panel_install.sh install.sh tests/independent-update-smoke.sh build_node.sh vite-frontend/public/udp-echo/install-udp-echo.sh; do bash -n "$script"; done
+          for script in tests/*.sh tests/e2e/*.sh panel_install.sh install.sh build_node.sh vite-frontend/public/udp-echo/install-udp-echo.sh; do bash -n "$script"; done
           sh -n vite-frontend/enable-ipv6.sh
           bash tests/local-install-smoke.sh
           bash tests/online-install-smoke.sh
           bash tests/network-mode-smoke.sh
           bash tests/deployment-failure-smoke.sh
-          bash tests/independent-update-smoke.sh
-          python3 tests/upgrade-hangup.py
       - name: Compose startup order
         run: |
           docker pull alpine:3.20
           bash tests/compose-health-order.sh
-      - name: Backend tests with MySQL 5.7
+      - name: Shared protocol and database migration with MySQL 5.7
         env:
-          DB_HOST: 127.0.0.1
-          DB_USER: fixture
-          DB_PASSWORD: fixture-only-password
-          DB_NAME: flux_r3
-          JWT_SECRET: isolated-ci-jwt-secret-only-for-this-test
-          FLUXCHAIN_INTEGRATION_TESTS: 'true'
-          FLUXCHAIN_REMINDER_TEST_DB: flux_tg_accept
+          FC_FIXTURES: ${{ runner.temp }}/topology
         run: |
-          docker run -d --name flux-ci-db -p 127.0.0.1:3306:3306 -e MYSQL_ROOT_PASSWORD=fixture-root -e MYSQL_DATABASE="$DB_NAME" -e MYSQL_USER="$DB_USER" -e MYSQL_PASSWORD="$DB_PASSWORD" mysql:5.7
-          for i in {1..90}; do docker exec flux-ci-db mysql -h127.0.0.1 -u"$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -e 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
-          docker exec -i flux-ci-db mysql -u"$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < gost.sql
-          docker exec flux-ci-db mysql -uroot -pfixture-root -e "CREATE DATABASE flux_tg_accept; GRANT ALL ON flux_tg_accept.* TO 'fixture'@'%';"
-          docker exec -i flux-ci-db mysql -u"$DB_USER" -p"$DB_PASSWORD" "$FLUXCHAIN_REMINDER_TEST_DB" < gost.sql
-          # The direct upgrade must continue to work with the unchanged current v1.2.7 database.
-          git fetch --depth=1 origin refs/tags/v1.2.7
-          git show FETCH_HEAD:gost.sql | cmp - gost.sql
-          # These fixtures exercise the standalone maintenance SQL only.
-          git fetch --depth=1 origin refs/tags/v1.2.2
-          git show FETCH_HEAD:gost.sql > "$RUNNER_TEMP/legacy.sql"
-          git fetch --depth=1 origin refs/tags/v1.2.6
-          git show FETCH_HEAD:gost.sql > "$RUNNER_TEMP/legacy126.sql"
-          python3 tests/verify-nft-upgrade.py flux-ci-db "$RUNNER_TEMP/legacy.sql" "$RUNNER_TEMP/legacy126.sql"
-          mvn -B -f springboot-backend/pom.xml -Dsegment.load=true test
+          set -euo pipefail
+          mkdir -p "$FC_FIXTURES"
+          (cd shared && go vet -mod=readonly ./... && go test -race -mod=readonly -count=1 ./...)
+          bash tests/e2e/verify-mysql.sh
       - name: Frontend production build
         run: |
           corepack enable
           corepack prepare pnpm@9.15.9 --activate
           pnpm --dir vite-frontend install --frozen-lockfile
           pnpm --dir vite-frontend run build
-      - name: Segmented topology browser regression
+      - name: Browser regressions with Go topology snapshots
+        env:
+          FC_FIXTURES: ${{ runner.temp }}/topology
+          FC_EVIDENCE: ${{ runner.temp }}/browser
+          FC_DIST: ${{ github.workspace }}/vite-frontend/dist
         run: |
           npm install --prefix "$RUNNER_TEMP/segment-browser" playwright@1.56.1
           "$RUNNER_TEMP/segment-browser/node_modules/.bin/playwright" install --with-deps chromium
           NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/segmented-browser.cjs
           NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/nft-browser.cjs
           NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/nft-domain-browser.cjs
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/edit-impact-browser.cjs
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/create-request-browser.cjs
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/forward-import-browser.cjs
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/limit-browser.cjs
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/account-edit-browser.cjs
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/account-management-browser.cjs
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/account-expiry-browser.cjs
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/deployment-history-browser.cjs
+          NODE_PATH="$RUNNER_TEMP/segment-browser/node_modules" node tests/settings-edit-browser.cjs
       - name: Node probe tests and compile
         working-directory: go-gost
         run: |
           go test -mod=readonly . -count=1
-          go test -mod=readonly -race github.com/go-gost/x/config github.com/go-gost/x/observer/stats github.com/go-gost/x/limiter/conn/wrapper github.com/go-gost/x/service github.com/go-gost/x/socket github.com/go-gost/x/listener/grpc github.com/go-gost/x/listener/http2 github.com/go-gost/x/listener/http2/h2 -count=1
-          go test -mod=readonly -race github.com/go-gost/x/internal/util/segment github.com/go-gost/x/internal/util/nftforward github.com/go-gost/x/connector/relay github.com/go-gost/x/handler/relay github.com/go-gost/x/handler/stunprobe github.com/go-gost/x/internal/util/stunprobe github.com/go-gost/x/listener/quic -count=1
+          # Include every package with tests in the nested node module, once under -race.
+          (
+            cd x
+            packages=$(go list -mod=readonly -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...)
+            test -n "$packages"
+            go test -mod=readonly -race -count=1 -timeout=30m $packages
+          )
           go test -mod=readonly github.com/go-gost/x/internal/util/forwardhealth github.com/go-gost/x/internal/util/panelurl github.com/go-gost/x/internal/util/stunprobe github.com/go-gost/x/handler/stunprobe github.com/go-gost/x/handler/relay github.com/go-gost/x/connector/relay -count=1
           go test -mod=readonly github.com/go-gost/x/listener/quic -count=1
-          (cd x && go test -mod=readonly -race -count=1 ./internal/util/nftforward ./internal/util/forwardhealth ./internal/util/stunprobe ./socket ./handler/stunprobe)
           (cd ../vite-frontend/udp-echo && GOOS=linux go test -race ./... -count=1)
           CGO_ENABLED=0 go build -mod=readonly -trimpath -o /tmp/fluxchain-node .
           cd /tmp
           ./fluxchain-node -V
+      - name: Test real node startup and rejection of incompatible proxies
+        working-directory: panel
+        run: FC_AGENT=/tmp/fluxchain-node go test -mod=readonly -race -count=1 -tags agent -run '^TestAgent' -v ./internal/session
+      - name: Isolated candidate with MySQL, reverse proxy and real nodes
+        run: |
+          set -euo pipefail
+          docker build -t flux-ci/panel:verify -f panel/Dockerfile .
+          docker build -t flux-ci/frontend:verify vite-frontend
+          docker pull node:20-alpine
+          python3 tests/e2e/same-generation.py /tmp/fluxchain-node flux-ci/panel:verify flux-ci/frontend:verify
 
   kernel:
     name: nftables Linux kernel acceptance
@@ -113,6 +121,7 @@ jobs:
         with:
           go-version: '1.23.4'
           cache-dependency-path: |
+            panel/go.sum
             go-gost/go.sum
             go-gost/x/go.sum
       - name: Verify namespace support and compile outside checkout
@@ -152,12 +161,11 @@ jobs:
         component: [backend, frontend]
         include:
           - component: backend
-            context: springboot-backend
-            build_args: |
-              UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu/
+            context: .
+            dockerfile: panel/Dockerfile
           - component: frontend
             context: vite-frontend
-            build_args: ""
+            dockerfile: vite-frontend/Dockerfile
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -172,7 +180,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ghcr.io/toto0912/flux-chain-${{ matrix.component }}:${{ github.ref_name }}
-          build-args: ${{ matrix.build_args }}
+          file: ${{ matrix.dockerfile }}
           labels: |
             org.opencontainers.image.source=https://github.com/Toto0912/flux-chain
             org.opencontainers.image.version=${{ github.ref_name }}
@@ -194,13 +202,16 @@ jobs:
         with:
           go-version: '1.23.4'
           cache-dependency-path: |
+            panel/go.sum
             go-gost/go.sum
             go-gost/x/go.sum
       - run: bash build_node.sh amd64 && bash build_node.sh arm64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nodes
-          path: artifacts/gost-linux-*
+          path: |
+            artifacts/gost-linux-*
+            artifacts/flux-migrate-linux-*
           if-no-files-found: error
 
   release:
@@ -231,8 +242,14 @@ jobs:
           docker pull "$frontend"
           docker pull --platform linux/amd64 mysql:5.7
           mkdir -p dist
-          docker save mysql:5.7 "$backend" "$frontend" | gzip -1 > "dist/fluxchain-images-amd64-v$version.tar.gz"
+          for img in "$backend" "$frontend"; do
+            tagged="${img%:*}:v$version"
+            docker pull "$tagged"
+            test "$(docker inspect -f '{{.Id}}' "$img")" = "$(docker inspect -f '{{.Id}}' "$tagged")"
+          done
+          docker save mysql:5.7 "$backend" "$frontend" "${backend%:*}:v$version" "${frontend%:*}:v$version" | gzip -1 > "dist/fluxchain-images-amd64-v$version.tar.gz"
           python3 scripts/package_release.py --offline
+          python3 scripts/check_release.py "$GITHUB_REF_NAME" --dist dist
           (cd dist && sha256sum -c SHA256SUMS)
       - name: Install exported offline package on a clean runner
         run: |
@@ -254,18 +271,21 @@ jobs:
           version=$(cat VERSION)
           python3 scripts/check_release.py "$GITHUB_REF_NAME"
           release_notes=$(cat <<'EOF'
-          FluxChain v1.9.9 是 v1 系列迁往 v2 的过渡版本，仍使用 Java 面板、配套 Go 节点和 v1 通信协议。
+          FluxChain v@VERSION@ 将面板后端迁至 Go，面板与节点共享协议、能力定义和回执校验。保留原网页、MySQL 数据、GOST 与 nftables 转发。
 
-          - 仅支持当前 v1.2.7 覆盖版直升。在原安装目录运行本页的 `bash panel_install.sh update`，再到各节点运行新版 `bash install.sh -u`。两者可分批更新，无需配置面板到节点的 SSH 或站点适配器。
-          - 保留数据库、原配置、节点身份和 nftables 计量状态。更新前自动备份，启动失败尝试恢复原程序。建议在低流量时段操作，节点重启可能中断现有连接并漏计少量未上报流量。
+          - 支持按用户和入口节点启用自治。面板离线时，在授权、计量和流量限制内继续转发。新增受控回切在线维护、用量核定和同步进度。
+          - 全新安装可直接使用 v@VERSION@。存量升级仅支持正式版 v1.9.9 → v2.0.0。v1.2.7 请先升至正式版 v1.9.9，逐机验证后再安排维护窗口。
+          - 使用专用迁入包或离线包，每机发起一次，分阶段交接。请保留原机配置、完整备份和独立管理通路，完成整批确认后再分组开放。
+          - 本次跨代迁入只保留冻结库已入账的用量，旧端未入账尾量不追补，差额可能未知。从 v2 试流第一笔开始正常计量。批准后禁止回写旧快照或单台回降。
           EOF
           )
-          release_notes+=$'\n\n'"[安装与更新说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md)"
+          release_notes="${release_notes//@VERSION@/$version}"
+          release_notes+=$'\n\n'"[安装与更新说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) · [现库迁移手册](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/v2-upgrade.md)"
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "FluxChain v$version" --notes "$release_notes"
           fi
           # Publish the checksums after all versioned assets have been replaced.
-          gh release upload "$GITHUB_REF_NAME" dist/*.sh dist/gost-linux-* dist/*.tar.gz --clobber
+          gh release upload "$GITHUB_REF_NAME" dist/*.sh dist/gost-linux-* dist/flux-migrate-linux-* dist/handoff-*.json dist/*.tar.gz --clobber
           gh release upload "$GITHUB_REF_NAME" dist/SHA256SUMS --clobber
           if [[ "$version" == *-* ]]; then
             gh release edit "$GITHUB_REF_NAME" --notes "$release_notes" --draft=false --prerelease --latest=false

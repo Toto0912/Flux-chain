@@ -41,6 +41,10 @@ const (
 
 // PersistedItem wraps a PlanItem with its assigned token and lease expiration timestamp.
 type PersistedItem struct {
+	Yielded           bool           `json:"yielded,omitempty"`
+	CounterIssue      string         `json:"counterIssue,omitempty"`
+	Loop              *LoopGuard     `json:"loopGuard,omitempty"`
+	Archived          bool           `json:"archived,omitempty"`
 	DNS               *DNSData       `json:"dns,omitempty"`
 	ProtocolFenced    bool           `json:"protocolFenced,omitempty"`
 	Finalized         bool           `json:"finalized,omitempty"`
@@ -55,6 +59,7 @@ type PersistedItem struct {
 
 // LocalState is stored atomically in nft-state.json alongside gost.json, completely separate from GOST services.
 type LocalState struct {
+	Legacy            *legacySeal              `json:"legacy,omitempty"`
 	RecoveryDNS       map[string]retiredDNS    `json:"recoveryDns,omitempty"`
 	PendingDNS        map[string]dnsChange     `json:"pendingDns,omitempty"`
 	DNSRefreshSeconds int                      `json:"dnsRefreshSeconds,omitempty"`

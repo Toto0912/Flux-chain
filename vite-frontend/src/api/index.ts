@@ -1,4 +1,18 @@
 import Network from './network';
+import type { PasswordForm } from '@/utils/account-password';
+import type { User, UserTunnel } from '@/types';
+
+type FieldEdit<T> = { original: Partial<T>; changes: Partial<T> };
+type EditRequest = FieldEdit<Record<string, unknown>> & { id: number };
+type AccountEdit = FieldEdit<Record<string, string | number | null>> & { id: number };
+export type ReviewedEdit = EditRequest & {
+  expectedVersion: string;
+  expectedStatus?: number;
+  redeploy?: boolean;
+} & ({ preview: true } | { impactStamp: string; handoffStamp?: string });
+type NodeUpdate = (EditRequest & { impactStamp?: string }) |
+  { id: number; drainOnly: true } | { id: number; retryProtocol: true } | { id: number; rotateSecret: true };
+type LimitUpdate = (EditRequest & { expectedTunnelId?: number; expectedTunnelName?: string }) | { id: number; retry: true };
 
 // 登陆相关接口
 export interface LoginData {
@@ -18,22 +32,21 @@ export const login = (data: LoginData) => Network.post<LoginResponse>("/user/log
 
 // 用户CRUD操作 - 全部使用POST请求
 export const createUser = (data: any) => Network.post("/user/create", data);
-export const getAllUsers = (pageData: any = {}) => Network.post("/user/list", pageData);
-export const updateUser = (data: any) => Network.post("/user/update", data);
-export const deleteUser = (id: number) => Network.post("/user/delete", { id });
-export const getUserPackageInfo = () => Network.post("/user/package");
+export const getAllUsers = (pageData: any = {}, signal?: AbortSignal) => Network.post<User[]>("/user/list", pageData, signal);
+export const updateUser = (data: AccountEdit) => Network.post("/user/update", data);
+interface RevocationReceipt {
+  stopPending: boolean;
+  cleanupPending: boolean;
+}
+export const deleteUser = (id: number) => Network.post<RevocationReceipt>("/user/delete", { id });
+export const getUserPackageInfo = (signal?: AbortSignal) => Network.post("/user/package", {}, signal);
 
 // 节点CRUD操作 - 全部使用POST请求
 export const createNode = (data: any) => Network.post("/node/create", data);
 export const getNodeList = () => Network.post("/node/list");
-export const updateNode = (data: any) => Network.post("/node/update", data);
+export const updateNode = (data: NodeUpdate) => Network.post<{ protocolAttempted?: boolean; reviewAgain?: boolean }>("/node/update", data);
 export const deleteNode = (id: number) => Network.post("/node/delete", { id });
-export const getNodeInstallCommand = (id: number) => Network.post("/node/install", { id });
 export const getNodeInstallCommands = (id: number) => Network.post<{ online: string; offline: string }>("/node/install", { id, includeOffline: true });
-export const checkNodeStatus = (nodeId?: number) => {
-  const params = nodeId ? { nodeId } : {};
-  return Network.post("/node/check-status", params);
-};
 export const verifyNodeNft = (id: number) => Network.post("/node/nft/verify", { id });
 export const getNodeNftImpact = (id: number) => Network.post("/node/nft/impact", { id });
 
@@ -41,24 +54,24 @@ export const getNodeNftImpact = (id: number) => Network.post("/node/nft/impact",
 export const createTunnel = (data: any) => Network.post("/tunnel/create", data);
 export const retryTunnelListeners = (id:number,generation:string) => Network.post("/tunnel/retry-listeners", {id,generation});
 export const getTunnelList = () => Network.post("/tunnel/list");
-export const getTunnelById = (id: number) => Network.post("/tunnel/get", { id });
-export const updateTunnel = (data: any) => Network.post("/tunnel/update", data);
+export const updateTunnel = (data: ReviewedEdit) => Network.post("/tunnel/update", data);
 export const deleteTunnel = (id: number) => Network.post("/tunnel/delete", { id });
 export const diagnoseTunnel = (tunnelId: number) => Network.post("/tunnel/diagnose", { tunnelId });
 
 // 用户隧道权限管理操作 - 全部使用POST请求
 export const assignUserTunnel = (data: any) => Network.post("/tunnel/user/assign", data);
-export const getUserTunnelList = (queryData: any = {}) => Network.post("/tunnel/user/list", queryData);
-export const removeUserTunnel = (params: any) => Network.post("/tunnel/user/remove", params);
+type GrantTarget = { id: number; expectedUserId: number };
+export const getUserTunnelList = (queryData: { userId: number }) => Network.post<UserTunnel[]>("/tunnel/user/list", queryData);
+export const removeUserTunnel = (params: GrantTarget) => Network.post<RevocationReceipt>("/tunnel/user/remove", params);
 export type GrantSpeedSync = { synced: number[]; pending: number[]; paused: number[]; ruleNames?: Record<number, string> };
-export const retryGrantSpeed = (id: number, ruleIds?: number[]) => Network.post<GrantSpeedSync>("/tunnel/user/retry-speed", { id, ruleIds });
-export const updateUserTunnel = (data: any) => Network.post("/tunnel/user/update", data);
+export const retryGrantSpeed = (data: GrantTarget & { ruleIds?: number[] }) => Network.post<GrantSpeedSync>("/tunnel/user/retry-speed", data);
+export const updateUserTunnel = (data: GrantTarget & AccountEdit) => Network.post("/tunnel/user/update", data);
 export const userTunnel = () => Network.post("/tunnel/user/tunnel");
 
 // 转发CRUD操作 - 全部使用POST请求
 export const createForward = (data: any) => Network.post("/forward/create", data);
 export const getForwardList = () => Network.post("/forward/list");
-export const updateForward = (data: any) => Network.post("/forward/update", data);
+export const updateForward = (data: ReviewedEdit) => Network.post("/forward/update", data);
 export const deleteForward = (id: number) => Network.post("/forward/delete", { id });
 export interface CleanupRow {
   id: number;
@@ -67,10 +80,12 @@ export interface CleanupRow {
   nodeNames?: Record<number, string>;
   pendingNodes?: number[];
   retirableNodes: number[];
+  stopPending?: boolean;
+  reviewNodes?: number[];
 }
 export const detachedForwardCount = () => Network.get<number>("/forward/pending-cleanup/count");
 export const detachedForwards = (after: number) => Network.get<CleanupRow[]>("/forward/pending-cleanup", { after });
-export const retireForwardNode = (id:number,nodeId:number) => Network.post("/forward/confirm-retired",{id,nodeId,confirmedRetired:true});
+export const retireForwardNode = (id:number,nodeId:number,reason:string) => Network.post("/forward/confirm-retired",{id,nodeId,reason,confirmedRetired:true});
 export const forceDeleteForward = (id: number) => Network.post("/forward/force-delete", { id });
 
 // 转发服务控制操作 - 通过Java后端接口
@@ -89,26 +104,32 @@ export const updateForwardOrder = (data: { forwards: Array<{ id: number; inx: nu
 // 限速规则CRUD操作 - 全部使用POST请求
 export const createSpeedLimit = (data: any) => Network.post("/speed-limit/create", data);
 export const getSpeedLimitList = () => Network.post("/speed-limit/list");
-export const updateSpeedLimit = (data: any) => Network.post("/speed-limit/update", data);
+export const updateSpeedLimit = (data: LimitUpdate) => Network.post("/speed-limit/update", data);
 export const deleteSpeedLimit = (id: number) => Network.post("/speed-limit/delete", { id });
 
 // 修改密码接口
-export const updatePassword = (data: any) => Network.post("/user/updatePassword", data);
+type CredentialChange = Omit<PasswordForm, "newUsername"> & { newUsername?: string };
+export const updatePassword = (data: CredentialChange) => Network.post("/user/updatePassword", data);
 
 // 重置流量接口
-export const resetUserFlow = (data: { id: number; type: number }) => Network.post("/user/reset", data);
+export const resetUserFlow = (data: { id: number; type: 1 } | (GrantTarget & { type: 2 })) => Network.post("/user/reset", data);
 
 // 网站配置相关接口
+export interface ProtectionStatus {
+  policy: { hours: number; mib: number; revision: number };
+  total: number;
+  pending: { nodeId: number; name: string; online: boolean; retryAt: number; reason: string }[];
+}
+export const getProtection = () => Network.post<ProtectionStatus>("/config/protection");
+export const retryProtection = () => Network.post("/config/protection/retry");
 export const getConfigs = () => Network.post("/config/list");
 export const getConfigByName = (name: string) => Network.post("/config/get", { name });
-export const updateConfigs = (configMap: Record<string, string>) => Network.post("/config/update", configMap);
-export const updateConfig = (name: string, value: string) => Network.post("/config/update-single", { name, value });
-
+export const updateConfigs = (configMap: FieldEdit<Record<string, string>> & { protectionRevision?: string }) => Network.post("/config/update", configMap);
 
 // 验证码相关接口
 export const checkCaptcha = () => Network.post("/captcha/check");
-export const generateCaptcha = () => Network.post(`/captcha/generate`);
-export const verifyCaptcha = (data: { captchaId: string; trackData: string }) => Network.post("/captcha/verify", data); // 管理员转发链
+
+// 管理员转发链
 export const getChainTopology = <T,>(body: { id: number; knownSnapshotId?: string; snapshotId?: string; logicalEdgeId?: string; cursor?: number }, signal: AbortSignal) =>
   Network.post<T>("/forward-chain/topology", body, signal);
 export const getForwardChainList = () => Network.post("/forward-chain/list");
@@ -119,7 +140,7 @@ export type ForwardChainProbeStatus = {
 };
 export const requestForwardChainProbe = (id: number) => Network.post<ForwardChainProbeStatus>("/forward-chain/probe", { id });
 export const createForwardChain = (data: any) => Network.post("/forward-chain/create", data);
-export const updateForwardChain = (data: any) => Network.post("/forward-chain/update", data);
+export const updateForwardChain = (data: ReviewedEdit) => Network.post("/forward-chain/update", data);
 export const deleteForwardChain = (id: number) => Network.post("/forward-chain/delete", { id });
 export const setForwardChainStatus = (id: number, status: number) => Network.post("/forward-chain/set-status", { id, status });
 
@@ -200,6 +221,7 @@ export interface TelegramChannel {
 }
 
 export interface TelegramAdminConfig {
+  updatedTime: number;
   enabled: boolean;
   tokenConfigured: boolean;
   botTokenMask: string;
@@ -250,11 +272,14 @@ export interface TelegramBindCodeResponse {
 }
 
 export const getTelegramAdminConfig = () => Network.post<TelegramAdminConfig>("/telegram/admin/config");
-export const updateTelegramAdminConfig = (data: TelegramAdminConfigUpdate) => Network.post("/telegram/admin/config/update", data);
+export const updateTelegramAdminConfig = (data: {
+  original: Partial<Omit<TelegramAdminConfigUpdate, 'botToken'>> & { updatedTime?: number };
+  changes: Partial<TelegramAdminConfigUpdate>;
+  expectedVersion: number;
+}) => Network.post("/telegram/admin/config/update", data);
 export const testTelegramNotification = (target: "admin" | "alert" = "admin") => Network.post("/telegram/admin/test", { target });
 export const getTelegramStatus = () => Network.post<TelegramUserStatus>("/telegram/status");
 export const createTelegramBindCode = () => Network.post<TelegramBindCodeResponse>("/telegram/bind-code");
-export const bindTelegramChatId = (chatId: string) => Network.post("/telegram/bind", { chatId });
 export const unbindTelegram = () => Network.post("/telegram/unbind");
-export const updateTelegramUserNotify = (data: TelegramUserNotifyUpdate) => Network.post("/telegram/notify/update", data);
+export const updateTelegramUserNotify = (data: FieldEdit<TelegramUserNotifyUpdate> & { expectedChatId: string; expectedBoundTime: number }) => Network.post("/telegram/notify/update", data);
 export const testTelegramUserNotify = () => Network.post("/telegram/notify/test");

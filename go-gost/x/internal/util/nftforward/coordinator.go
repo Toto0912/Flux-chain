@@ -5,8 +5,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+	wire "github.com/Toto0912/Flux-chain/shared/protocol"
+	"github.com/go-gost/x/meter"
+	"log/slog"
+
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,12 +28,16 @@ const (
 	defaultCommitSlack     = 500 * time.Millisecond
 )
 
-// UsageSender delivers immutable usage batches to /flow/usage-v2.
+// UsageSender delivers immutable usage batches to /node/v2/flow/usage.
 type UsageSender func(ctx context.Context, batch UsageBatch) error
 
 // Coordinator serializes all nftables state mutations, token allocations,
 // local journal persistence, lease enforcement, and usage sampling on a node.
 type Coordinator struct {
+	initialDigest    string
+	liveSteps        map[string]string
+	nextSample       time.Time
+	nextEstimate     time.Time
 	dns              domainRuntime
 	protocolMask     int
 	protocolRevision int64
@@ -39,7 +46,9 @@ type Coordinator struct {
 	backend          Backend
 	journal          *JournalStore
 	wal              *WALStore
-	journalCorrupt   bool
+	lastWALWarning   time.Time
+	journalCorrupt   bool // Safety latch for unsafe evidence or an incomplete restore.
+	restoreIssue     string
 	journalErr       error
 	journalExisted   bool
 	state            LocalState
@@ -51,12 +60,18 @@ type Coordinator struct {
 	authNodeID       int64
 	sessionID        string
 	usageSender      UsageSender
+	book             *meter.Book
+	measure          func() (int64, int64)
+	unified          bool
+	sampleError      error
+	streams          map[string]wire.StreamKey
 	usageWake        chan struct{}
 	health           map[string]*targetMonitor
 	flushMu          sync.Mutex
 	cancel           context.CancelFunc
 	started          bool
 	lifecycleMu      sync.Mutex
+	loopsDone        chan struct{}
 	checkpointDirty  bool
 	lastClockSec     int64
 	retryFences      []uint16 // Retry kernel enforcement after a transient error.
@@ -164,6 +179,9 @@ func (c *Coordinator) ownerMeterLocked(monoNow time.Time, wallNow int64, strictM
 		resCount:       make(map[string]int),
 		resOldestAgeMs: make(map[string]int64),
 	}
+	if c.unified {
+		return c.bookViewLocked(v, wallNow)
+	}
 	ownerCounts := make(map[string]int)
 	for _, b := range c.state.PendingBatches {
 		v.resCount[b.ResourceID]++
@@ -257,10 +275,7 @@ func DefaultCoordinator() *Coordinator {
 	defaultCoordMu.Lock()
 	defer defaultCoordMu.Unlock()
 	if defaultCoord == nil {
-		statePath := filepath.Join(".", "nft-state.json")
-		if env := strings.TrimSpace(os.Getenv("FLUXCHAIN_NFT_STATE")); env != "" {
-			statePath = env
-		}
+		statePath := stateFile()
 		b, _ := NewLinuxNetlinkBackend()
 		defaultCoord = NewCoordinator(b, NewJournalStore(statePath), nil)
 	}
@@ -284,6 +299,9 @@ func NewCoordinator(backend Backend, journal *JournalStore, probeSecret []byte) 
 	var err error
 	if journal != nil {
 		st, err = journal.Load()
+		if err == nil && journal.Path() != "" {
+			err = verifyArchive(journal.Path(), st)
+		}
 	}
 	corrupt := false
 	var corruptErr error
@@ -294,36 +312,11 @@ func NewCoordinator(backend Backend, journal *JournalStore, probeSecret []byte) 
 	} else if st.InstanceID == "" {
 		st = newEmptyLocalState()
 	}
-	if !corrupt && wal != nil {
-		if pending, wErr := wal.Replay(); wErr != nil {
-			corrupt = true
-			corruptErr = wErr
-		} else if len(pending) > 0 {
-			if st.PendingIntents == nil {
-				st.PendingIntents = make(map[string]IntentRecord)
-			}
-			for k, rec := range pending {
-				if (!existed && rec.InstanceID == "") || (rec.InstanceID != "" && rec.InstanceID != st.InstanceID) {
-					corrupt, corruptErr = true, errors.New("pending intent without matching instance checkpoint")
-					break
-				}
-				// The durable checkpoint may have completed just before a crash.
-				if done, ok := st.Commands[k]; ok && (done.Success || done.FailureCode == ErrCodeBlocked) && done.RequestDigest == rec.RequestDigest {
-					continue
-				}
-				st.PendingIntents[k] = rec
-			}
-		}
-	}
 	tokens := NewTokenAllocator(st.Tokens)
-	if !corrupt && len(st.PendingIntents) != 0 {
-		for _, rec := range st.PendingIntents {
-			if err := tokens.reserveIntent(rec); err != nil {
-				corrupt, corruptErr = true, err
-				break
-			}
+	if !corrupt {
+		if err = mergePending(&st, wal, existed, tokens); err != nil {
+			corrupt, corruptErr = true, err
 		}
-		st.Tokens = tokens.Snapshot()
 	}
 	if !corrupt && journal != nil && journal.Path() != "" {
 		if err := sealLegacyFiles(journal.Path()); err != nil {
@@ -333,6 +326,7 @@ func NewCoordinator(backend Backend, journal *JournalStore, probeSecret []byte) 
 	nowWall := time.Now().UnixMilli()
 	nowMono := time.Now()
 	c := &Coordinator{
+		initialDigest:  computeStateChecksum(st),
 		usageWake:      make(chan struct{}, 1),
 		dns:            domainRuntime{wake: make(chan struct{}, 1)},
 		backend:        backend,
@@ -391,6 +385,7 @@ func (c *Coordinator) ResetSession(nodeID int64, sessionID string) {
 	}
 	if c.sessionID != sessionID {
 		c.dns.resetSession()
+		c.savedGuardsLocked()
 		c.sessionV2 = false
 		c.tcpProbe.ResetSession(sessionID)
 		c.cap = CapabilityReport{}
@@ -438,10 +433,19 @@ func (c *Coordinator) Start(ctx context.Context) {
 	c.tcpProbe.reopen()
 	runCtx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
+	// Pin a first identity after admission, before any command can be
+	// registered against a volatile instance on an otherwise empty host.
+	if !c.journalCorrupt && !c.journalExisted && c.journal != nil && c.journal.Path() != "" {
+		if err := c.journal.Save(c.state); err != nil {
+			c.blockStartup(recoveryStorage, err)
+		} else {
+			c.journalExisted = true
+		}
+	}
 	if c.journalCorrupt {
 		c.mu.Unlock()
 		_, _ = c.GetCapability(runCtx, false)
-		go c.backgroundLoop(runCtx)
+		c.launchBackground(runCtx)
 		return
 	}
 	now := c.wallNowMs()
@@ -455,23 +459,31 @@ func (c *Coordinator) Start(ctx context.Context) {
 	// Set the expected mask before inspecting existing mappings. With no
 	// families this only configures readback; it does not rewrite the guard.
 	if c.backend != nil {
-		if err := c.configureGuard(runCtx, c.protocolMask, nil); err != nil {
-			c.journalCorrupt, c.journalErr = true, err
+		if err := startupRetry(runCtx, func() error { return c.configureGuard(runCtx, c.protocolMask, nil) }); err != nil {
+			c.blockStartup(recoveryGuard, err)
 			c.mu.Unlock()
 			return
 		}
 	}
 	// A previous fence may have reached the kernel while the checkpoint disk was full.
 	if c.backend != nil && len(c.state.Items) > 0 {
-		snap, err := c.backend.Inspect(runCtx, c.state.InstanceID)
+		var snap InspectSnapshot
+		err := startupRetry(runCtx, func() error {
+			var e error
+			snap, e = c.backend.Inspect(runCtx, c.state.InstanceID)
+			return e
+		})
 		if err != nil {
-			c.journalCorrupt, c.journalErr = true, err
+			c.blockStartup(recoveryKernel, err)
 			c.mu.Unlock()
 			return
 		}
+		if c.unified && c.captureSourcesLocked(snap) {
+			expiredChanged = true
+		}
 		if len(c.state.PendingDNS) > 0 {
 			if err := c.recoverDNSStartLocked(runCtx, snap); err != nil {
-				c.journalCorrupt, c.journalErr = true, err
+				c.blockStartup(recoveryDomain, err)
 				c.mu.Unlock()
 				return
 			}
@@ -533,8 +545,10 @@ func (c *Coordinator) Start(ctx context.Context) {
 	}
 	// Establish the new kernel baseline durably before Apply can admit packets.
 	// A crash after Apply must not subtract the previous namespace's counters.
+	failedPhase := recoveryKernel
 	reset, restoreError := c.rebaseMissingTables(runCtx)
 	if restoreError == nil && (expiredChanged || reset) && c.journal != nil && c.journal.Path() != "" {
+		failedPhase = recoveryStorage
 		restoreError = c.journal.SaveWithBackup(c.state)
 	}
 	if restoreError == nil && c.protocolMask != 0 {
@@ -542,7 +556,7 @@ func (c *Coordinator) Start(ctx context.Context) {
 		if len(families) > 0 {
 			rep, err := c.backend.ProbeCapabilities(runCtx, c.state.InstanceID, true)
 			for _, f := range families {
-				if err != nil || !rep.ActiveVerified || !rep.Features.protocolReady(f) {
+				if err != nil || !rep.ActiveVerified || !rep.Features.ProtocolReady(f) {
 					c.failProtocol(f)
 				}
 			}
@@ -551,11 +565,16 @@ func (c *Coordinator) Start(ctx context.Context) {
 	}
 	// A reconnect cannot publish a newer generation until restoration is finished.
 	for _, pp := range probePorts {
-		if err := c.tcpProbe.EnsureListener(pp.ip, pp.port); err != nil {
+		if restoreError != nil {
+			break
+		}
+		failedPhase = recoveryListener
+		if err := startupRetry(runCtx, func() error { return c.tcpProbe.EnsureListener(pp.ip, pp.port) }); err != nil {
 			restoreError = err
 		}
 	}
 	if restoreError == nil && (len(c.state.Items) > 0 || len(c.state.PendingIntents) > 0) && c.backend != nil {
+		failedPhase = recoveryApply
 		// A broken optional hook is not a broken journal. Isolate only its TCP
 		// items, then restore healthy families and UDP with the same counters.
 		for {
@@ -571,14 +590,13 @@ func (c *Coordinator) Start(ctx context.Context) {
 	if restoreError != nil {
 		c.tcpProbe.Close()
 		// Retain the journal for recovery and prevent optimistic renewals.
-		c.journalCorrupt = true
-		c.journalErr = restoreError
+		c.blockStartup(failedPhase, restoreError)
 	}
 	c.mu.Unlock()
 
 	_, _ = c.GetCapability(runCtx, false)
 
-	go c.backgroundLoop(runCtx)
+	c.launchBackground(runCtx)
 }
 
 // rebaseMissingTables runs only at startup. A missing counter within an
@@ -587,7 +605,8 @@ func (c *Coordinator) rebaseMissingTables(ctx context.Context) (bool, error) {
 	if len(c.state.MeterBaselines) == 0 || c.backend == nil {
 		return false, nil
 	}
-	snap, err := c.backend.Inspect(ctx, c.state.InstanceID)
+	var snap InspectSnapshot
+	err := startupRetry(ctx, func() error { var e error; snap, e = c.backend.Inspect(ctx, c.state.InstanceID); return e })
 	if err != nil {
 		return false, fmt.Errorf("inspect meters before restore: %w", err)
 	}
@@ -614,9 +633,51 @@ func (c *Coordinator) rebaseMissingTables(ctx context.Context) (bool, error) {
 	return changed, nil
 }
 
+// Shutdown fences the leases of this admitted, running instance. A new
+// process must remain read-only until the panel has authorized takeover.
+func (c *Coordinator) Shutdown(ctx context.Context) error {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	waitErr := c.quiesce(ctx)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.started || c.journalCorrupt {
+		if c.journalCorrupt && c.unified {
+			return errors.New("kernel journal not verified at shutdown")
+		}
+		return nil
+	}
+	var tokens []uint16
+	for id, pi := range c.state.Items {
+		if pi.LeaseVersion >= 2 && !pi.Item.Paused && (pi.State == "active" || pi.State == "draining") {
+			c.expireItemLocked(id, pi, PauseReasonRestartUnverified)
+			tokens = append(tokens, pi.Token)
+		}
+	}
+	if c.unified {
+		// Drain pending fences now rather than racing the periodic retry.
+		for _, pi := range c.state.Items {
+			if pi.Item.Paused && slices.Contains(c.retryFences, pi.Token) {
+				tokens = addFence(tokens, pi.Token)
+			}
+		}
+		c.retryFences = nil
+	}
+	if len(tokens) > 0 || c.checkpointDirty {
+		if e := c.enforceFencesLocked(ctx, tokens); e != nil {
+			return e
+		}
+	}
+	if c.unified && (len(c.retryFences) > 0 || len(c.state.PendingIntents) > 0 || len(c.state.PendingDNS) > 0 || c.checkpointDirty) {
+		return errors.New("kernel shutdown pending")
+	}
+	return errors.Join(waitErr, c.checkpointBookLocked(ctx))
+}
+
 func (c *Coordinator) Stop() {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
+	_ = c.quiesce(context.Background())
 	c.mu.Lock()
 	cancel := c.cancel
 	c.cancel = nil
@@ -631,10 +692,35 @@ func (c *Coordinator) Stop() {
 	}
 }
 
+func (c *Coordinator) launchBackground(ctx context.Context) {
+	done := make(chan struct{})
+	c.loopsDone = done
+	go func() { defer close(done); c.backgroundLoop(ctx) }()
+}
+
+// Caller holds lifecycleMu. Do not wait with the kernel mutex held.
+func (c *Coordinator) quiesce(ctx context.Context) error {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.loopsDone == nil {
+		return nil
+	}
+	select {
+	case <-c.loopsDone:
+		c.loopsDone = nil
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 func (c *Coordinator) backgroundLoop(ctx context.Context) {
 	// An HTTP sender waiting for an ACK must not delay local lease expiry.
-	go c.periodic(ctx, c.usageWake, c.SampleAndFlushUsage)
-	go c.dnsRefreshLoop(ctx)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); c.sampleClock(ctx) }()
+	go func() { defer wg.Done(); c.dnsRefreshLoop(ctx) }()
+	defer wg.Wait()
 	c.periodic(ctx, nil, func(ctx context.Context) {
 		c.EnforceLocalLeases(ctx)
 		c.recoverSwitches(ctx)
@@ -664,6 +750,9 @@ func (c *Coordinator) GetCapability(ctx context.Context, activeVerify bool) (Cap
 	sessionID := c.sessionID
 	prevRev := c.capRevision
 	previous := c.cap
+	if c.journalCorrupt {
+		activeVerify = false
+	}
 	c.mu.Unlock()
 
 	rep, err := c.backend.ProbeCapabilities(ctx, instanceID, activeVerify)
@@ -703,7 +792,12 @@ func (c *Coordinator) GetCapability(ctx context.Context, activeVerify bool) (Cap
 	}
 	c.capRevision++
 	rep.CapabilityRevision = c.capRevision
-	if activeVerify && !c.journalCorrupt {
+	if c.journalCorrupt {
+		rep.State = CapUnavailable
+		rep.ActiveVerified = false
+		rep.VerifiedAt = 0
+		rep.Reasons = []string{c.recoveryReason()}
+	} else if activeVerify {
 		c.cap = rep
 		c.ensureProtocols(ctx)
 	}
@@ -821,47 +915,57 @@ func (c *Coordinator) executePlanOp(ctx context.Context, req PlanRequest, action
 		SnapshotGeneration: c.state.SnapshotGen,
 	}
 	if !c.acceptsLeaseVersion(req) || req.ExpireOnly || (req.LeaseVersion == 2 && (req.PolicyEpoch <= 0 || req.Revision <= 0)) {
-		receipt.reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "unsupported lease version or grant mode")
+		receipt.Reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "unsupported lease version or grant mode")
 		return receipt
 	}
 	for _, item := range req.Items {
 		if err := wireTargetCheck(item); err != nil {
-			receipt.reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, err.Error())
+			receipt.Reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, err.Error())
 			return receipt
 		}
 	}
 	if !c.checkPlanRevision(ctx, req, &receipt) || !c.validatePlanItems(req, &receipt) {
 		return receipt
 	}
+	if !c.boundHere(req.Items) {
+		category := ErrCatDefiniteNotApplied
+		if _, ok := c.state.PendingIntents[receipt.CommandID]; ok {
+			category = ErrCatUnconfirmed
+		}
+		receipt.Reject(ErrCodePolicyConflict, category, "listen or SNAT address no longer assigned")
+		return receipt
+	}
 	if c.protocolMask != 0 {
 		for _, it := range req.Items {
-			if it.Transport == "tcp" && !it.Paused && (!c.cap.ActiveVerified || !c.cap.Features.protocolReady(it.Family) || c.protocolFailed[it.Family]) {
-				receipt.reject(ErrCodePolicyConflict, ErrCatDefiniteNotApplied, "protocol guard requires active verification")
+			if it.Transport == "tcp" && !it.Paused && (!c.cap.ActiveVerified || !c.cap.Features.ProtocolReady(it.Family) || c.protocolFailed[it.Family]) {
+				receipt.Reject(ErrCodePolicyConflict, ErrCatDefiniteNotApplied, "protocol guard requires active verification")
 				return receipt
 			}
 		}
 	}
 	c.sessionV2 = c.sessionV2 || req.LeaseVersion == 2
-	if !c.resolvePlanLocked(&req, activate, &receipt) {
+	resolved := make(map[string]*DNSData)
+	if !c.resolvePlanLocked(&req, activate, &receipt, resolved) {
 		return receipt
 	}
-	plan := c.stagePlan(req, activate, &receipt)
-	if plan == nil {
-		return receipt
-	}
-	if pending, ok := c.state.PendingIntents[receipt.CommandID]; ok {
-		// Compare the staged items too. The caller supplies requestDigest.
-		if len(pending.NewItems) != len(plan.intent.NewItems) {
-			receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "pending resource count changed")
-			return receipt
-		}
-		for i, old := range pending.NewItems {
-			it := plan.intent.NewItems[i]
-			if old.Token != it.Token || ComputePlanDigest([]PlanItem{old.Item}) != ComputePlanDigest([]PlanItem{it.Item}) {
-				receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "pending resource changed")
+	if host, ok := c.backend.(interface{ checkHostPort(PlanItem) error }); ok {
+		for _, it := range req.Items {
+			if it.Paused || it.Draining {
+				continue
+			}
+			if err := host.checkHostPort(it); err != nil {
+				category := ErrCatDefiniteNotApplied
+				if _, ok := c.state.PendingIntents[receipt.CommandID]; ok {
+					category = ErrCatUnconfirmed
+				}
+				receipt.Reject(ErrCodePortInUse, category, fmt.Sprintf("host listener %s/%d unavailable: %v", it.Transport, it.Listen.Port, err))
 				return receipt
 			}
 		}
+	}
+	plan := c.stagePlan(req, activate, &receipt, resolved)
+	if plan == nil {
+		return receipt
 	}
 	result := c.applyStaged(ctx, plan, receipt)
 	if result.Success && activate && req.ResolutionRef != "" {
@@ -875,23 +979,46 @@ func (c *Coordinator) executePlanOp(ctx context.Context, req PlanRequest, action
 	return result
 }
 
-func (receipt *PlanReceipt) reject(code, category, message string) bool {
-	receipt.FailureCode, receipt.ErrorCategory, receipt.Message = code, category, message
-	return false
+// All steps of executePlanOp run under c.mu, including replay and checkpoint.
+// The local address set in a capability report can be older than a DNS
+// lookup or health probe. Never switch to a different SNAT implicitly.
+// Only check the new endpoints. Stale rules still need to be fenced,
+// accounted for and removed even after their interface disappeared.
+func (c *Coordinator) boundHere(items []PlanItem) bool {
+	source, ok := c.backend.(interface{ bindingAddresses() []string })
+	if !ok {
+		return true
+	}
+	have := map[string]bool{}
+	for _, addr := range source.bindingAddresses() {
+		have[NormalizeAddr(addr)] = true
+	}
+	for _, it := range items {
+		if it.Paused || it.Draining {
+			continue
+		}
+		listen := NormalizeAddr(it.Listen.IP)
+		if listen != "" && listen != "0.0.0.0" && listen != "::" && !have[listen] {
+			return false
+		}
+		if snat := NormalizeAddr(it.SNAT); snat != "" && !have[snat] {
+			return false
+		}
+	}
+	return true
 }
 
-// All steps of executePlanOp run under c.mu, including replay and checkpoint.
 func (c *Coordinator) checkPlanRevision(ctx context.Context, req PlanRequest, receipt *PlanReceipt) bool {
 	cmdKey, reqDigest := receipt.CommandID, receipt.RequestDigest
 	if c.journalCorrupt {
-		return receipt.reject(ErrCodeJournalFailed, ErrCatDefiniteNotApplied, fmt.Sprintf("local journal/wal corrupted: %v", c.journalErr))
+		return receipt.Reject(ErrCodeJournalFailed, ErrCatDefiniteNotApplied, c.recoveryReason())
 	}
 	c.checkWallClockLocked()
 	if c.rollbackPending || receipt.ObservedAt/1000 < c.lastClockSec-5 {
-		return receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "clock rollback detected")
+		return receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "clock rollback detected")
 	}
 	if c.authNodeID > 0 && (req.Schema >= 2 || req.NodeID > 0) && req.NodeID != c.authNodeID {
-		return receipt.reject(ErrCodeAuthError, ErrCatAuthError, fmt.Sprintf("nodeId mismatch: authenticated=%d request=%d", c.authNodeID, req.NodeID))
+		return receipt.Reject(ErrCodeAuthError, ErrCatAuthError, fmt.Sprintf("nodeId mismatch: authenticated=%d request=%d", c.authNodeID, req.NodeID))
 	}
 	if !c.sessionMatches(req) {
 		receipt.FailureCode = ErrCodeSessionMismatch
@@ -907,28 +1034,40 @@ func (c *Coordinator) checkPlanRevision(ctx context.Context, req PlanRequest, re
 	receipt.ObservedRevision = curFloor
 
 	if req.PolicyEpoch > 0 && req.PolicyEpoch < curPolicyEpoch && req.Revision >= curFloor {
-		return receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "operation superseded by newer policy")
+		return receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "operation superseded by newer policy")
 	}
 	if cmdKey != "" {
+		// A routing decision may only repoint an already serving pair.
+		if req.RequireActive {
+			if req.Owner.Kind != "chain" || req.Action != "activate" || len(req.Items) != 2 || req.Revision != curFloor || req.PolicyEpoch != curPolicyEpoch {
+				return receipt.Reject(ErrCodePolicyConflict, ErrCatDefiniteNotApplied, "route scope changed")
+			}
+			for _, it := range req.Items {
+				live, ok := c.state.Items[it.ResourceID]
+				if !ok || it.Role != "entry" || live.Item.Generation != req.Revision || live.State != "active" || live.Item.Paused || live.ProtocolFenced || c.leaseLeftLocked(live, receipt.ObservedAt, c.monoNow()) <= 0 {
+					return receipt.Reject(ErrCodePolicyConflict, ErrCatDefiniteNotApplied, "route is no longer active")
+				}
+			}
+		}
 		if intent, ok := c.state.PendingIntents[cmdKey]; ok && (intent.RequestDigest != reqDigest ||
 			intent.Owner != req.Owner || intent.OperationID != req.OperationID || intent.Action != receipt.Action ||
 			intent.Revision != req.Revision || intent.PolicyEpoch != req.PolicyEpoch) {
-			return receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "pending command does not match original plan")
+			return receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "pending command does not match original plan")
 		}
 		if prev, ok := c.state.Commands[cmdKey]; ok {
 			if prev.RequestDigest != "" && prev.RequestDigest != reqDigest {
-				return receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "commandId reused with different request content")
+				return receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "commandId reused with different request content")
 			}
 			if prev.FailureCode == ErrCodeBlocked {
-				return receipt.reject(ErrCodeBlocked, ErrCatConflict, "pending command has been fenced")
+				return receipt.Reject(ErrCodeBlocked, ErrCatConflict, "pending command has been fenced")
 			}
 			if prev.Success {
 				if prev.Phase != receipt.Phase || prev.OperationID != req.OperationID || prev.Owner != req.Owner ||
 					prev.Revision != req.Revision || prev.PolicyEpoch != req.PolicyEpoch || len(prev.ResourceResults) != len(req.Items) {
-					return receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "cached command scope changed")
+					return receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "cached command scope changed")
 				}
 				if ownerKey != "" && curFloor > req.Revision && req.Revision > 0 {
-					return receipt.reject(ErrCodeStaleRevision, ErrCatConflict, "cached command superseded")
+					return receipt.Reject(ErrCodeStaleRevision, ErrCatConflict, "cached command superseded")
 				}
 				c.recheckReplay(ctx, req, receipt)
 				return false
@@ -938,13 +1077,13 @@ func (c *Coordinator) checkPlanRevision(ctx context.Context, req PlanRequest, re
 
 	if ownerKey != "" {
 		if req.Revision > 0 && curFloor > 0 && req.Revision < curFloor {
-			return receipt.reject(ErrCodeStaleRevision, ErrCatConflict, fmt.Sprintf("stale revision %d < floor %d", req.Revision, curFloor))
+			return receipt.Reject(ErrCodeStaleRevision, ErrCatConflict, fmt.Sprintf("stale revision %d < floor %d", req.Revision, curFloor))
 		}
 		if req.ExpectedRevision > 0 && curFloor != req.ExpectedRevision {
-			return receipt.reject(ErrCodeStaleRevision, ErrCatConflict, fmt.Sprintf("expectedRevision %d != observed %d", req.ExpectedRevision, curFloor))
+			return receipt.Reject(ErrCodeStaleRevision, ErrCatConflict, fmt.Sprintf("expectedRevision %d != observed %d", req.ExpectedRevision, curFloor))
 		}
 		if req.PolicyEpoch > 0 && curPolicyEpoch > 0 && req.PolicyEpoch < curPolicyEpoch {
-			return receipt.reject(ErrCodePolicyConflict, ErrCatConflict, fmt.Sprintf("stale policyEpoch %d < current %d", req.PolicyEpoch, curPolicyEpoch))
+			return receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, fmt.Sprintf("stale policyEpoch %d < current %d", req.PolicyEpoch, curPolicyEpoch))
 		}
 	}
 	return true
@@ -960,10 +1099,14 @@ func (c *Coordinator) sessionMatches(req PlanRequest) bool {
 // A replay must not grant a fresh lease or reuse evidence from before a fence,
 // target change or loss of the table. Read current state without applying it.
 func (c *Coordinator) recheckReplay(ctx context.Context, req PlanRequest, receipt *PlanReceipt) {
+	if !c.boundHere(req.Items) {
+		receipt.Reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "listen or SNAT address no longer assigned")
+		return
+	}
 	if failed := c.ensureProtocols(ctx); len(failed) > 0 {
 		for _, it := range req.Items {
 			if it.Transport == "tcp" && failed[it.Family] {
-				receipt.reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "protocol guard mismatch")
+				receipt.Reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "protocol guard mismatch")
 				return
 			}
 		}
@@ -978,7 +1121,7 @@ func (c *Coordinator) recheckReplay(ctx context.Context, req PlanRequest, receip
 	for _, it := range req.Items {
 		pi, ok := c.state.Items[it.ResourceID]
 		if pi.DNS != nil && (!c.dns.guards[scopeFor(pi.Item)].Complete || c.blockedDomainLocked(pi)) {
-			receipt.reject(ErrCodePolicyConflict, ErrCatUnconfirmed, "domain deployment requires verification")
+			receipt.Reject(ErrCodePolicyConflict, ErrCatUnconfirmed, "domain deployment requires verification")
 			return
 		}
 		left := c.leaseLeftLocked(pi, receipt.ObservedAt, monoNow)
@@ -986,7 +1129,7 @@ func (c *Coordinator) recheckReplay(ctx context.Context, req PlanRequest, receip
 		if !ok || pi.Item.Generation != it.Generation || pi.Item.Draining ||
 			(receipt.Phase == "PREPARED" && pi.State != "prepared") ||
 			(receipt.Phase == "ACTIVE" && (pi.State != "active" || expired)) {
-			receipt.reject(ErrCodeStaleRevision, ErrCatConflict, "cached resource is no longer in the requested phase")
+			receipt.Reject(ErrCodeStaleRevision, ErrCatConflict, "cached resource is no longer in the requested phase")
 			return
 		}
 		if it.Engine == "" {
@@ -997,7 +1140,7 @@ func (c *Coordinator) recheckReplay(ctx context.Context, req PlanRequest, receip
 			it.Paused = true
 		}
 		if ComputePlanDigest([]PlanItem{it}) != ComputePlanDigest([]PlanItem{pi.Item}) {
-			receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "cached resource configuration changed")
+			receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "cached resource configuration changed")
 			return
 		}
 		intent.NewItems = append(intent.NewItems, pi)
@@ -1008,20 +1151,20 @@ func (c *Coordinator) recheckReplay(ctx context.Context, req PlanRequest, receip
 	}
 	snap, err := c.backend.Inspect(ctx, c.state.InstanceID)
 	if err != nil {
-		receipt.reject(ErrCodeApplyUnconfirmed, ErrCatUnconfirmed, err.Error())
+		receipt.Reject(ErrCodeApplyUnconfirmed, ErrCatUnconfirmed, err.Error())
 		receipt.Retryable = true
 		return
 	}
 	rows, verified := snap.checkApplied(intent, leases)
 	receipt.ResourceResults = rows
 	if !verified {
-		receipt.reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "replay readback mismatch")
+		receipt.Reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "replay readback mismatch")
 		receipt.Retryable = true
 		return
 	}
 	receipt.ActualDigest = snap.Digest
 	if receipt.ActualDigest == "" {
-		receipt.reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "missing kernel digest")
+		receipt.Reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "missing kernel digest")
 		return
 	}
 	receipt.Success, receipt.Complete = true, true
@@ -1029,7 +1172,7 @@ func (c *Coordinator) recheckReplay(ctx context.Context, req PlanRequest, receip
 
 func (c *Coordinator) validatePlanItems(req PlanRequest, receipt *PlanReceipt) bool {
 	if len(req.Items) == 0 {
-		return receipt.reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "plan items must not be empty")
+		return receipt.Reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "plan items must not be empty")
 	}
 
 	seenIDs := make(map[string]bool)
@@ -1045,19 +1188,19 @@ func (c *Coordinator) validatePlanItems(req PlanRequest, receipt *PlanReceipt) b
 		existing, ok := c.state.Items[rawItem.ResourceID]
 		if seenIDs[rawItem.ResourceID] || (req.Owner.ID > 0 && (rawItem.OwnerID != req.Owner.ID || rawItem.OwnerKind != req.Owner.Kind)) ||
 			(ok && (existing.Item.OwnerID != rawItem.OwnerID || existing.Item.OwnerKind != rawItem.OwnerKind)) {
-			return receipt.reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "duplicate resource or owner mismatch")
+			return receipt.Reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "duplicate resource or owner mismatch")
 		}
 		seenIDs[rawItem.ResourceID] = true
 		if ok {
 			if rawItem.Generation > 0 && existing.Item.Generation > rawItem.Generation {
-				return receipt.reject(ErrCodeStaleRevision, ErrCatConflict, fmt.Sprintf("stale generation %d < existing %d for %s", rawItem.Generation, existing.Item.Generation, rawItem.ResourceID))
+				return receipt.Reject(ErrCodeStaleRevision, ErrCatConflict, fmt.Sprintf("stale generation %d < existing %d for %s", rawItem.Generation, existing.Item.Generation, rawItem.ResourceID))
 			}
 		}
 		if _, err := healthMonitor(rawItem); err != nil {
-			return receipt.reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, err.Error())
+			return receipt.Reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, err.Error())
 		}
 		if code, err := ValidatePlanItem(rawItem); err != nil {
-			return receipt.reject(code, ErrCatDefiniteNotApplied, err.Error())
+			return receipt.Reject(code, ErrCatDefiniteNotApplied, err.Error())
 		}
 	}
 	return true
@@ -1096,17 +1239,22 @@ func leaseDeadline(it *PlanItem, req PlanRequest, now int64) int64 {
 	return until
 }
 
-func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanReceipt) *stagedPlan {
+func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanReceipt, resolved map[string]*DNSData) *stagedPlan {
 	c.checkWallClockLocked()
 	monoNow := c.monoNow()
 	wallNow := c.wallNowMs()
 	receipt.LeaseVersion = req.LeaseVersion
 	receipt.NodeMonoMs = c.monoNowMs()
 	receipt.ClockEpoch = c.clockEpoch
-
+	for _, it := range req.Items {
+		if c.state.Legacy.reserved(it.ResourceID) {
+			receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "retired legacy generation")
+			return nil
+		}
+	}
 	isV2 := req.LeaseVersion >= 2
 	if isV2 && req.ClockEpoch != c.clockEpoch {
-		receipt.reject(ErrCodeClockEpochStale, ErrCatConflict, "clock epoch stale")
+		receipt.Reject(ErrCodeClockEpochStale, ErrCatConflict, "clock epoch stale")
 		return nil
 	}
 	var ownerMeter ownerMeterView
@@ -1150,14 +1298,14 @@ func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanRec
 		}
 		if prev, hadPrev := nextState.Items[it.ResourceID]; hadPrev {
 			if it.Family != prev.Item.Family || it.Transport != prev.Item.Transport || it.MeterEpoch != prev.Item.MeterEpoch || it.BindingID != prev.Item.BindingID {
-				receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "resource replacement requires a new resource id")
+				receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "resource replacement requires a new resource id")
 				return nil
 			}
 			prevItems[it.ResourceID] = prev
 		}
 		tok, err := tokCopy.Allocate(it)
 		if err != nil {
-			receipt.reject(ErrCodeInsufficientPort, ErrCatDefiniteNotApplied, err.Error())
+			receipt.Reject(ErrCodeInsufficientPort, ErrCatDefiniteNotApplied, err.Error())
 			return nil
 		}
 		allocatedTokens[it.ResourceID] = tok
@@ -1178,7 +1326,7 @@ func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanRec
 			it.LeaseSeconds = leaseSec
 			monoEnd := monoNow.Add(time.Duration(leaseSec) * time.Second)
 			if activate && !it.Paused && req.NodeMonoDeadlineMs <= 0 {
-				receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "missing monotonic deadline for v2 activation")
+				receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "missing monotonic deadline for v2 activation")
 				return nil
 			}
 			if req.NodeMonoDeadlineMs > 0 {
@@ -1190,7 +1338,7 @@ func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanRec
 			if activate && !it.Paused && (it.Billing == "account" || it.Billing == "chain") && it.OwnerID > 0 {
 				oKey := ownerKeyOf(OwnerRef{Kind: it.OwnerKind, ID: it.OwnerID})
 				if ownerMeter.ownerBlocked[oKey] {
-					receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "USAGE_PENDING: unacknowledged usage blocks activation")
+					receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "USAGE_PENDING: unacknowledged usage blocks activation")
 					return nil
 				}
 				if mEnd, ok := ownerMeter.ownerMinMono[oKey]; ok && mEnd.Before(monoEnd) {
@@ -1198,7 +1346,7 @@ func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanRec
 				}
 			}
 			if activate && !it.Paused && monoEnd.Sub(monoNow) < time.Second+defaultCommitSlack {
-				receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "activation deadline already expired")
+				receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "activation deadline already expired")
 				return nil
 			}
 			if activate && !it.Paused {
@@ -1208,7 +1356,7 @@ func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanRec
 		} else {
 			leaseUntil = leaseDeadline(&it, req, receipt.ObservedAt)
 			if activate && !it.Paused && leaseUntil < receipt.ObservedAt+1000 {
-				receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "activation deadline already expired")
+				receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "activation deadline already expired")
 				return nil
 			}
 		}
@@ -1216,7 +1364,7 @@ func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanRec
 		pauseReason := ""
 		if !activate {
 			if old, ok := nextState.Items[it.ResourceID]; ok && old.State == "active" {
-				receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "prepare requires a new resource generation")
+				receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "prepare requires a new resource generation")
 				return nil
 			}
 			it.Paused = true
@@ -1239,7 +1387,13 @@ func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanRec
 			LeaseVersion: req.LeaseVersion,
 			LeaseUntil:   leaseUntil,
 		}
-		pi.DNS = req.resolved[it.ResourceID]
+		pi.DNS = resolved[it.ResourceID]
+		if pi.DNS != nil && c.unified {
+			g := c.dns.guards[scopeFor(it)]
+			if g.Complete {
+				pi.Loop = &g
+			}
+		}
 
 		if prev, ok := prevItems[it.ResourceID]; ok {
 			pi.rememberDestinations(c.state.withPendingDestinations(prev))
@@ -1282,6 +1436,12 @@ func (c *Coordinator) stagePlan(req PlanRequest, activate bool, receipt *PlanRec
 		AllocatedTokens: allocatedTokens,
 		NewItems:        newItems,
 		PrevItems:       prevItems,
+	}
+	// Both the panel and the authority activation path must bind retries to
+	// the original staged resources, even when the caller supplies a digest.
+	if previous, ok := c.state.PendingIntents[intentKey]; ok && !previous.samePlan(intent) {
+		receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "pending command or resource changed")
+		return nil
 	}
 	return &stagedPlan{state: nextState, tokens: tokCopy, intent: intent, monoDeadlines: stagedMono, leaseVersion: req.LeaseVersion}
 }
@@ -1337,7 +1497,7 @@ func (c *Coordinator) buildLeaseGrantsLocked(st LocalState, wallNow int64, repla
 			continue
 		}
 		maxSec := defaultChainLeaseSec
-		if pi.Item.Billing == "account" {
+		if !c.unified && pi.Item.Billing == "account" {
 			maxSec = v2QuotaLeaseSec
 		}
 		grants[a.Token] = LeaseGrant{MonoDeadline: end, MaxSec: maxSec}
@@ -1387,7 +1547,7 @@ func (c *Coordinator) abortStaged(intent IntentRecord, openedPorts []int) {
 	}
 	if _, retry := c.state.PendingIntents[intent.CommandID]; c.wal != nil && !retry {
 		intent.State = "ABORTED"
-		_ = c.wal.Append(intent)
+		c.warnWAL(c.wal.Append(intent))
 	}
 }
 
@@ -1412,7 +1572,7 @@ func (c *Coordinator) applyStaged(ctx context.Context, plan *stagedPlan, receipt
 		// Bind even the first uncertain operation to a durable instance identity.
 		if !c.journalExisted {
 			if err := c.journal.Save(c.state); err != nil {
-				receipt.reject(ErrCodeJournalFailed, ErrCatDefiniteNotApplied, err.Error())
+				receipt.Reject(ErrCodeJournalFailed, ErrCatDefiniteNotApplied, err.Error())
 				return receipt
 			}
 			c.journalExisted = true
@@ -1508,7 +1668,7 @@ func (c *Coordinator) applyStaged(ctx context.Context, plan *stagedPlan, receipt
 	receipt.ResourceResults = results
 	if !ok || snap.Digest == "" {
 		c.keepPending(intent)
-		receipt.reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "kernel readback did not confirm all requested resources")
+		receipt.Reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "kernel readback did not confirm all requested resources")
 		receipt.Retryable = true
 		return receipt
 	}
@@ -1583,7 +1743,7 @@ func (c *Coordinator) commitStaged(plan *stagedPlan, receipt PlanReceipt, digest
 	if digest != "" {
 		receipt.ActualDigest = digest
 	} else {
-		receipt.reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "missing kernel digest")
+		receipt.Reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "missing kernel digest")
 		return receipt
 	}
 	receipt.SnapshotGeneration = nextState.SnapshotGen
@@ -1605,15 +1765,8 @@ func (c *Coordinator) commitStaged(plan *stagedPlan, receipt PlanReceipt, digest
 		}
 	}
 	if c.wal != nil {
-		if len(nextState.PendingIntents) == 0 {
-			_ = c.wal.Truncate()
-		} else {
-			commitRec := intent
-			commitRec.State = "COMMITTED"
-			_ = c.wal.Append(commitRec)
-		}
+		c.warnWAL(c.wal.checkpoint(nextState.PendingIntents))
 	}
-
 	c.state = nextState
 	c.tokens = plan.tokens
 	if c.monoDeadlines == nil {
@@ -1677,14 +1830,14 @@ func (c *Coordinator) InspectPlan(ctx context.Context, req PlanRequest) PlanRece
 		SnapshotGeneration: c.state.SnapshotGen,
 	}
 	if c.journalCorrupt || !c.sessionMatches(req) || (req.NodeID != 0 && c.nodeID != 0 && req.NodeID != c.nodeID) {
-		receipt.reject(ErrCodeApplyUnconfirmed, ErrCatUnconfirmed, "inspection identity or local state unavailable")
+		receipt.Reject(ErrCodeApplyUnconfirmed, ErrCatUnconfirmed, "inspection identity or local state unavailable")
 		return receipt
 	}
 
 	sampledBeforeInspect := false
 	if req.SampleBeforeInspect {
 		if err := c.sampleCountersLocked(ctx, now); err != nil {
-			receipt.reject(ErrCodeApplyUnconfirmed, ErrCatUnconfirmed, "sample before inspect failed: "+err.Error())
+			receipt.Reject(ErrCodeApplyUnconfirmed, ErrCatUnconfirmed, "sample before inspect failed: "+err.Error())
 			receipt.Retryable = true
 			return receipt
 		}
@@ -1763,13 +1916,13 @@ func (c *Coordinator) InspectPlan(ctx context.Context, req PlanRequest) PlanRece
 	totalCount := len(targetIDs)
 	start := 0
 	if (req.SnapshotGeneration != 0 || req.Cursor != "") && req.SnapshotGeneration != c.state.SnapshotGen {
-		receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "inspection snapshot changed")
+		receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "inspection snapshot changed")
 		return receipt
 	}
 	if req.Cursor != "" {
 		idx, parseErr := strconv.Atoi(req.Cursor)
 		if parseErr != nil || idx < 0 || idx > totalCount {
-			receipt.reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "invalid inspection cursor")
+			receipt.Reject(ErrCodeInvalidPlan, ErrCatDefiniteNotApplied, "invalid inspection cursor")
 			return receipt
 		}
 		start = idx
@@ -1861,7 +2014,7 @@ func (c *Coordinator) InspectPlan(ctx context.Context, req PlanRequest) PlanRece
 	receipt.NextCursor = nextCursor
 	receipt.Complete = complete
 	if !snap.StructuredReadback || snap.Digest == "" {
-		receipt.reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "missing structured inspection or kernel digest")
+		receipt.Reject(ErrCodeReadbackMismatch, ErrCatUnconfirmed, "missing structured inspection or kernel digest")
 		return receipt
 	}
 	receipt.ActualDigest = snap.Digest
@@ -1964,16 +2117,18 @@ func cancelPending(st *LocalState, key string, intent IntentRecord, now int64) {
 	delete(st.PendingIntents, key)
 }
 
+// A cleanup failure must not turn a durable acknowledgement into a failure.
+// The next operation retries maintenance without a per-attempt warning storm.
+func (c *Coordinator) warnWAL(err error) {
+	if err != nil && time.Since(c.lastWALWarning) >= time.Minute {
+		c.lastWALWarning = time.Now()
+		slog.Warn("nftables recovery log cleanup deferred", "error", err)
+	}
+}
+
 func (c *Coordinator) finishCancelled(cancelled []IntentRecord) {
-	if c.wal == nil || len(cancelled) == 0 {
-		return
-	}
-	for _, intent := range cancelled {
-		intent.State = "ABORTED"
-		_ = c.wal.Append(intent)
-	}
-	if len(c.state.PendingIntents) == 0 {
-		_ = c.wal.Truncate()
+	if c.wal != nil && len(cancelled) != 0 {
+		c.warnWAL(c.wal.checkpoint(c.state.PendingIntents))
 	}
 }
 
@@ -2076,7 +2231,7 @@ func (c *Coordinator) AbortPlan(ctx context.Context, req PlanRequest) PlanReceip
 		}
 		for _, batch := range c.state.PendingBatches {
 			if batch.ResourceID == rid {
-				receipt.reject(ErrCodeCleanupPending, ErrCatCleanupPending, "awaiting usage before abort")
+				receipt.Reject(ErrCodeCleanupPending, ErrCatCleanupPending, "awaiting usage before abort")
 				return receipt
 			}
 		}
@@ -2190,7 +2345,7 @@ func (pi PersistedItem) cleanupItem() PlanItem {
 
 // cleanupFlows runs under c.mu after admission has stopped. Never authorize
 // release from a pre-delete dump or from a partially failed cleanup.
-func (c *Coordinator) cleanupFlows(ctx context.Context, req PlanRequest) (map[uint16]int64, error) {
+func (c *Coordinator) cleanupFlows(ctx context.Context, req PlanRequest) (map[uint16]int64, string) {
 	items := make(map[uint16]PlanItem, len(req.ResourceIDs))
 	for _, rid := range req.ResourceIDs {
 		if pi, ok := c.state.Items[rid]; ok {
@@ -2198,16 +2353,16 @@ func (c *Coordinator) cleanupFlows(ctx context.Context, req PlanRequest) (map[ui
 		}
 	}
 	if len(items) == 0 {
-		return nil, nil
+		return nil, ""
 	}
 	if req.DeleteConntrack {
 		if err := c.backend.DeleteConntrack(ctx, items); err != nil {
-			return nil, fmt.Errorf("CONNTRACK_DELETE_FAILED: %w", err)
+			return nil, CleanupDeleteFailed
 		}
 	}
 	flows, err := c.backend.ListConntrack(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("CONNTRACK_LIST_FAILED: %w", err)
+		return nil, CleanupListFailed
 	}
 	remaining := make(map[uint16]int64)
 	for _, f := range flows {
@@ -2215,7 +2370,7 @@ func (c *Coordinator) cleanupFlows(ctx context.Context, req PlanRequest) (map[ui
 			remaining[f.Token]++
 		}
 	}
-	return remaining, nil
+	return remaining, ""
 }
 
 // FenceService immediately stops new inbound connections AND drops established flows (original & reply)
@@ -2223,6 +2378,9 @@ func (c *Coordinator) cleanupFlows(ctx context.Context, req PlanRequest) (map[ui
 func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanReceipt {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.fenceLocked(ctx, req, false)
+}
+func (c *Coordinator) fenceLocked(ctx context.Context, req PlanRequest, local bool) PlanReceipt {
 
 	now := c.wallNowMs()
 	receipt := PlanReceipt{
@@ -2241,11 +2399,11 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 	}
 
 	nextState := cloneLocalState(c.state)
-	if !c.checkResourceScope(req, &receipt) {
+	if !c.checkScope(req, &receipt, local) {
 		return receipt
 	}
 	if epoch := c.state.OwnerPolicyEpochs[ownerKeyOf(req.Owner)]; epoch > req.PolicyEpoch && (req.Schema >= 2 || req.PolicyEpoch > 0) {
-		receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "superseded policy epoch")
+		receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "superseded policy epoch")
 		return receipt
 	}
 	// A revocation can race the ACK of a deployment. Adopt the entire
@@ -2322,7 +2480,7 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 		// The apply may have stopped before creating all counters. Restore
 		// the objects without a lease so they can be settled and retired.
 		if _, err := c.applyStateLocked(ctx, nextState, now, "", nil); err != nil {
-			receipt.reject(classifyBackendErr(err), ErrCatUnconfirmed, err.Error())
+			receipt.Reject(classifyBackendErr(err), ErrCatUnconfirmed, err.Error())
 			receipt.Retryable = true
 			return receipt
 		}
@@ -2336,24 +2494,44 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 	}
 
 	if checkpointErr != nil {
-		receipt.reject(ErrCodeJournalFailed, ErrCatUnconfirmed, checkpointErr.Error())
+		receipt.Reject(ErrCodeJournalFailed, ErrCatUnconfirmed, checkpointErr.Error())
 		receipt.Retryable = true
 		return receipt
 	}
 	snapshot, err := c.backend.Inspect(ctx, nextState.InstanceID)
 	if err == nil {
 		for _, tok := range fenceTokens {
-			if !snapshot.FencedTokens[tok] {
+			if !snapshot.FencedTokens[tok] || snapshot.LeasedTokens[tok] {
 				err = errors.New("fence readback mismatch")
 				break
 			}
 		}
 	}
 	if err == nil && req.DeleteConntrack {
-		var remaining map[uint16]int64
-		remaining, err = c.cleanupFlows(ctx, req)
-		if err == nil && len(remaining) > 0 {
+		remaining, cause := c.cleanupFlows(ctx, req)
+		for i, row := range results {
+			if !row.Present {
+				continue
+			}
+			switch {
+			case cause != "":
+				results[i].Reason = cause
+				results[i].ActiveFlows = -1
+			case remaining[row.Token] > 0:
+				results[i].Reason = CleanupFlows
+				results[i].ActiveFlows = remaining[row.Token]
+			}
+		}
+		if cause != "" {
+			err = errors.New(cause)
+		} else if len(remaining) > 0 {
 			err = errors.New("active flows after fence")
+		}
+	} else if err != nil {
+		for i, row := range results {
+			if row.Present {
+				results[i].Reason = ErrCodeReadbackMismatch
+			}
 		}
 	}
 	receipt.ResourceResults = results
@@ -2364,6 +2542,9 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 		receipt.Retryable = true
 		return receipt
 	}
+	// This exact set was read back. A later unrelated stop must not
+	// inherit a spurious pending retry for already-confirmed tokens.
+	c.retryFences = slices.DeleteFunc(c.retryFences, func(t uint16) bool { return slices.Contains(fenceTokens, t) })
 	// A prompt resume must still wait for the final usage ACK. Wake the
 	// existing worker on the first fence instead of waiting for its next
 	// five-second tick. Never block a control command on the HTTP sender.
@@ -2379,12 +2560,15 @@ func (c *Coordinator) FenceService(ctx context.Context, req PlanRequest) PlanRec
 
 // Validate the entire list before the first kernel mutation.
 func (c *Coordinator) checkResourceScope(req PlanRequest, receipt *PlanReceipt) bool {
+	return c.checkScope(req, receipt, false)
+}
+func (c *Coordinator) checkScope(req PlanRequest, receipt *PlanReceipt, local bool) bool {
 	if c.journalCorrupt {
-		return receipt.reject(ErrCodeJournalFailed, ErrCatUnconfirmed, "local journal unavailable")
+		return receipt.Reject(ErrCodeJournalFailed, ErrCatUnconfirmed, c.recoveryReason())
 	}
 	bad := len(req.ResourceIDs) == 0 || (req.NodeID != 0 && c.nodeID != 0 && req.NodeID != c.nodeID) ||
-		!c.sessionMatches(req) ||
-		(req.Schema >= 2 && c.authNodeID > 0 && (req.SessionID == "" || req.Owner.ID <= 0 || req.NodeID != c.authNodeID))
+		!local && (!c.sessionMatches(req) ||
+			(req.Schema >= 2 && c.authNodeID > 0 && (req.SessionID == "" || req.Owner.ID <= 0 || req.NodeID != c.authNodeID)))
 	seen := make(map[string]bool)
 	for _, rid := range req.ResourceIDs {
 		pi, exists := c.state.Items[rid]
@@ -2403,13 +2587,13 @@ func (c *Coordinator) checkResourceScope(req PlanRequest, receipt *PlanReceipt) 
 					req.Owner.ID > 0 && req.PolicyEpoch >= intent.PolicyEpoch {
 					for _, item := range intent.NewItems {
 						if !seen[item.Item.ResourceID] {
-							return receipt.reject(ErrCodePolicyConflict, ErrCatConflict, "cannot partially fence a pending batch")
+							return receipt.Reject(ErrCodePolicyConflict, ErrCatConflict, "cannot partially fence a pending batch")
 						}
 					}
 					break
 				}
 				receipt.Retryable = true
-				return receipt.reject(ErrCodeApplyUnconfirmed, ErrCatUnconfirmed, "pending resource must be reconciled first")
+				return receipt.Reject(ErrCodeApplyUnconfirmed, ErrCatUnconfirmed, "pending resource must be reconciled first")
 			}
 		}
 	}
@@ -2435,6 +2619,15 @@ func addFence(tokens []uint16, token uint16) []uint16 {
 func (c *Coordinator) RetirePlan(ctx context.Context, req PlanRequest) PlanReceipt {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.retireLocked(ctx, req)
+}
+func (c *Coordinator) retireLocked(ctx context.Context, req PlanRequest) PlanReceipt {
+	return c.retireConfirmedLocked(ctx, req, nil)
+}
+
+// released names only a permanently missing meter for which the matching
+// physical release was explicitly requested. Its journal remains unsettled.
+func (c *Coordinator) retireConfirmedLocked(ctx context.Context, req PlanRequest, released map[string]bool) PlanReceipt {
 
 	now := c.wallNowMs()
 	receipt := PlanReceipt{
@@ -2502,13 +2695,17 @@ func (c *Coordinator) RetirePlan(ctx context.Context, req PlanRequest) PlanRecei
 	// Check the last connection before the final counters. Packets can still
 	// arrive on an established flow while the listener is draining.
 	remaining, cleanupErr := c.cleanupFlows(ctx, req)
-	if err := c.sampleCountersLocked(ctx, now); err != nil {
-		receipt.FailureCode = ErrCodeCleanupPending
-		receipt.ErrorCategory = ErrCatCleanupPending
-		receipt.Message = err.Error()
-		return receipt
-	}
+	// In unified mode finalBookLocked reads the exact ending stream, not
+	// unrelated owners that might be under investigation.
+	if !c.unified {
+		if err := c.sampleCountersLocked(ctx, now); err != nil {
+			receipt.FailureCode = ErrCodeCleanupPending
+			receipt.ErrorCategory = ErrCatCleanupPending
+			receipt.Message = err.Error()
+			return receipt
+		}
 
+	}
 	nextState := cloneLocalState(c.state)
 	tokCopy := c.tokens.Clone()
 
@@ -2524,26 +2721,29 @@ func (c *Coordinator) RetirePlan(ctx context.Context, req PlanRequest) PlanRecei
 		activeFlows := remaining[pi.Token]
 		base := c.state.MeterBaselines[fmt.Sprintf("%s:%d", rid, pi.Item.MeterEpoch)]
 		unsettled := base.AckedSeq < base.LastSeq || base.Gap
+		if c.unified && pi.metered() && (pi.Item.Role == "forward" || pi.Item.Role == "entry") {
+			unsettled = cleanupErr != "" || activeFlows > 0 || (!released[rid] && !c.finalBookLocked(ctx, pi, req.OperationID))
+		}
 		for _, b := range nextState.PendingBatches {
 			if b.ResourceID == rid {
 				unsettled = true
 				break
 			}
 		}
-		if cleanupErr != nil || activeFlows > 0 || unsettled {
+		if cleanupErr != "" || activeFlows > 0 || unsettled {
 			cleanupPending = true
 			pi.Item.Draining = true
 			if pi.State != "prepared" {
 				pi.State = "draining"
 			}
 			nextState.Items[rid] = pi
-			reason := "ACTIVE_FLOWS_REMAINING"
+			reason := CleanupFlows
 			if unsettled {
-				reason = "USAGE_PENDING"
+				reason = CleanupUsage
 			}
-			if cleanupErr != nil {
+			if cleanupErr != "" {
 				activeFlows = -1
-				reason = cleanupErr.Error()
+				reason = cleanupErr
 			}
 			results = append(results, ResourceStatus{
 				ResourceID:  rid,
@@ -2601,7 +2801,7 @@ func (c *Coordinator) RetirePlan(ctx context.Context, req PlanRequest) PlanRecei
 		checkpoint.SnapshotGen++
 		if c.journal != nil && c.journal.Path() != "" {
 			if err := c.journal.SaveWithBackup(checkpoint); err != nil {
-				receipt.reject(ErrCodeJournalFailed, ErrCatUnconfirmed, err.Error())
+				receipt.Reject(ErrCodeJournalFailed, ErrCatUnconfirmed, err.Error())
 				receipt.Retryable = true
 				return receipt
 			}
@@ -2755,6 +2955,16 @@ func (c *Coordinator) stopRenewalsLocked(ctx context.Context, stop map[string]bo
 func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) (out PlanReceipt) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.unified {
+		out.Reject(ErrCodePolicyConflict, ErrCatDefiniteNotApplied, "renewal requires scoped authorization")
+		return out
+	}
+	return c.renewLocked(ctx, req, nil)
+}
+
+// The public request path cannot supply a local deadline. The authority
+// adapter derives these independently for the validated local token set.
+func (c *Coordinator) renewLocked(ctx context.Context, req PlanRequest, local map[string]time.Time) (out PlanReceipt) {
 	c.checkWallClockLocked()
 	monoNow := c.monoNow()
 	now := c.wallNowMs()
@@ -2777,13 +2987,19 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) (out Plan
 		out.Retryable = true
 		return out
 	}
+	for _, rid := range req.ResourceIDs {
+		if !req.ExpireOnly && c.state.Legacy.reserved(rid) {
+			out.Reject(ErrCodePolicyConflict, ErrCatConflict, "legacy resource cannot renew")
+			return out
+		}
+	}
 	if len(req.ResourceIDs) == 0 || c.journalCorrupt || c.rollbackPending || now/1000 < c.lastClockSec-5 ||
-		(req.NodeID != 0 && c.nodeID != 0 && req.NodeID != c.nodeID) || !c.sessionMatches(req) {
+		(req.NodeID != 0 && c.nodeID != 0 && req.NodeID != c.nodeID) || local == nil && !c.sessionMatches(req) {
 		out.FailureCode = ErrCodePolicyConflict
 		out.Message = "invalid renewal scope, clock or deadline"
 		return out
 	}
-	if !c.acceptsLeaseVersion(req) {
+	if local == nil && !c.acceptsLeaseVersion(req) {
 		out.FailureCode = ErrCodeInvalidPlan
 		out.Message = "unsupported lease version"
 		return out
@@ -2802,7 +3018,7 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) (out Plan
 			out.Retryable = true
 			return out
 		}
-		if req.SessionID == "" || req.NodeID != c.nodeID || (!req.ExpireOnly && req.NodeMonoDeadlineMs <= 0) {
+		if local == nil && (req.SessionID == "" || req.NodeID != c.nodeID || (!req.ExpireOnly && req.NodeMonoDeadlineMs <= 0)) {
 			out.FailureCode = ErrCodePolicyConflict
 			out.Message = "invalid v2 renewal scope or monotonic deadline"
 			return out
@@ -2866,7 +3082,7 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) (out Plan
 			requested = val
 		}
 		capSec := defaultChainLeaseSec
-		if pi.Item.Billing == "account" {
+		if local == nil && pi.Item.Billing == "account" {
 			if isV2 {
 				capSec = v2QuotaLeaseSec
 			} else {
@@ -2886,6 +3102,9 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) (out Plan
 		if isV2 {
 			monoEnd = monoNow.Add(time.Duration(sec) * time.Second)
 			reqEnd := c.procStart.Add(time.Duration(req.NodeMonoDeadlineMs) * time.Millisecond)
+			if local != nil {
+				reqEnd = local[rid]
+			}
 			if reqEnd.Before(monoEnd) {
 				monoEnd = reqEnd
 			}
@@ -2921,7 +3140,7 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) (out Plan
 			st.Reason = "PROTOCOL_GUARD_UNCONFIRMED"
 		case pendingIDs[rid]:
 			st.Reason = "APPLY_UNCONFIRMED"
-		case (isV2 && requested <= 0) || ((req.Schema >= 2 || requested > 0) && requested != epoch):
+		case (isV2 && requested <= 0) || ((req.Schema >= 2 || requested > 0) && requested != epoch && !(local != nil && requested > epoch)):
 			st.Reason = "STALE_POLICY"
 		case pi.Item.Draining != req.DrainOnly[rid]:
 			st.Reason = "DRAIN_SCOPE_MISMATCH"
@@ -3079,6 +3298,10 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) (out Plan
 			st.Present = snap.TokensPresent[st.Token]
 			continue
 		}
+		if _, why := snap.verify(c.state.Items[st.ResourceID], true); local != nil && why != "" {
+			st.Reason = why
+			continue
+		}
 		if !snap.TokensPresent[st.Token] || !snap.LeasedTokens[st.Token] || snap.FencedTokens[st.Token] {
 			st.Reason = "LEASE_READBACK_MISMATCH"
 			st.Fenced = snap.FencedTokens[st.Token]
@@ -3087,6 +3310,11 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) (out Plan
 		}
 		verified++
 		pi := next.Items[st.ResourceID]
+		if local != nil {
+			owner := ownerKeyOf(OwnerRef{Kind: pi.Item.OwnerKind, ID: pi.Item.OwnerID})
+			next.OwnerPolicyEpochs[owner] = max(next.OwnerPolicyEpochs[owner], req.LeaseEpochs[st.ResourceID])
+			st.PolicyEpoch = next.OwnerPolicyEpochs[owner]
+		}
 		if isV2 {
 			effUntil := afterWall + int64(actualSec)*1000
 			pi.LeaseUntil = effUntil
@@ -3117,7 +3345,7 @@ func (c *Coordinator) RenewLease(ctx context.Context, req PlanRequest) (out Plan
 		return fail(errors.New("lease readback mismatch"))
 	}
 	next.SnapshotGen++
-	if c.journal != nil && c.journal.Path() != "" {
+	if (local == nil || req.OperationID != "") && c.journal != nil && c.journal.Path() != "" {
 		if err := c.journal.SaveWithBackup(next); err != nil {
 			return fail(err)
 		}
@@ -3274,6 +3502,10 @@ func (c *Coordinator) SampleAndFlushUsage(ctx context.Context) {
 		c.mu.Unlock()
 		return
 	}
+	if c.unified {
+		c.mu.Unlock()
+		return
+	}
 	pending := append([]UsageBatch(nil), c.state.PendingBatches...)
 	// A legacy gap marker may be acknowledged only after another healthy
 	// reading. The panel independently requires zero delta against its cursor.
@@ -3363,10 +3595,13 @@ func (c *Coordinator) checkpointUsage(sent map[string]bool) bool {
 }
 
 func (pi *PersistedItem) metered() bool {
-	return !pi.Finalized && pi.State != "prepared" && pi.Item.Billing != "" && pi.Item.Billing != "diagnostic"
+	return !pi.Archived && !pi.Finalized && pi.State != "prepared" && pi.Item.Billing != "" && pi.Item.Billing != "diagnostic"
 }
 
 func (c *Coordinator) sampleCountersLocked(ctx context.Context, now int64) error {
+	if c.unified && c.backend != nil && len(c.state.Items) > 0 {
+		return c.sampleBookLocked(ctx, now, now, false)
+	}
 	if c.backend == nil || len(c.state.Items) == 0 {
 		return nil
 	}
@@ -3509,67 +3744,6 @@ func (c *Coordinator) Inventory() ([]InventoryEntry, string, bool) {
 	return out, c.state.InstanceID, c.started && !c.journalCorrupt && len(c.state.PendingIntents) == 0
 }
 
-// FIFOTargets reports only the selected target for new connections.
-func (c *Coordinator) FIFOTargets() map[string]string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	out := map[string]string{}
-	now := c.wallNowMs()
-	for _, pi := range c.state.Items {
-		it := pi.Item
-		if pi.State != "active" || c.leaseLeftLocked(pi, now, c.monoNow()) <= 0 || it.Role != "exit" || it.Strategy != "fifo" || it.ServiceName == "" {
-			continue
-		}
-		if targets := activeTargets(it); len(targets) > 0 {
-			if pi.DNS == nil || c.readyDNSLocked(pi) {
-				out[it.ServiceName] = configuredDestination(targets[0])
-			}
-		}
-	}
-	return out
-}
-
-// BusinessTargets reports observed conntrack destinations, including old flows.
-func (c *Coordinator) BusinessTargets(ctx context.Context) map[string]string {
-	c.mu.Lock()
-	exits := make([]PersistedItem, 0)
-	for _, pi := range c.state.Items {
-		if pi.Item.Role == "exit" && (pi.DNS == nil || c.readyDNSLocked(pi)) && pi.Item.ServiceName != "" && pi.State == "active" && c.leaseLeftLocked(pi, c.wallNowMs(), c.monoNow()) > 0 {
-			exits = append(exits, pi)
-		}
-	}
-	c.mu.Unlock()
-
-	out := make(map[string]string)
-	if len(exits) == 0 {
-		return out
-	}
-	flows, err := c.backend.ListConntrack(ctx)
-	if err != nil {
-		return out
-	}
-	services := make(map[uint16]PersistedItem, len(exits))
-	for _, pi := range exits {
-		services[pi.Token] = pi
-	}
-	ambiguous := make(map[string]bool)
-	for _, f := range flows {
-		pi := services[f.Token]
-		svc := strings.TrimSuffix(pi.Item.ServiceName, "_udp")
-		if svc == "" || f.ReplySrc == "" || f.ReplyPort == 0 || ambiguous[svc] {
-			continue
-		}
-		dst := businessDestination(pi, f)
-		if prior, ok := out[svc]; dst == "" || ok && prior != dst {
-			delete(out, svc)
-			ambiguous[svc] = true
-			continue
-		}
-		out[svc] = dst
-	}
-	return out
-}
-
 // A whole-table diff must retain counters and deny traffic for every unresolved
 // intent, including the case where only the WAL survived. Only its own replay
 // is allowed to replace that provisional view.
@@ -3602,7 +3776,7 @@ func buildAppliedList(items map[string]PersistedItem, now int64) ([]AppliedItem,
 		if pi.Finalized {
 			continue
 		}
-		applied = append(applied, AppliedItem{Item: pi.Item, Token: pi.Token})
+		applied = append(applied, AppliedItem{Item: pi.Item, Token: pi.Token, Yielded: pi.Yielded})
 		if pi.Item.Paused || pi.State == "prepared" || pi.State == "paused" {
 			leaseMap[pi.Token] = 0
 			continue

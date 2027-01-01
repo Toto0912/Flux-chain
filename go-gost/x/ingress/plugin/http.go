@@ -11,10 +11,6 @@ import (
 	"github.com/go-gost/x/internal/plugin"
 )
 
-type httpPluginGetRuleRequest struct {
-	Host string `json:"host"`
-}
-
 type httpPluginGetRuleResponse struct {
 	Endpoint string `json:"endpoint"`
 }

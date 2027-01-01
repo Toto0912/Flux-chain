@@ -1,8 +1,11 @@
 package relay
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,5 +35,26 @@ func TestTunnelProbeRequiresExplicitExitAcknowledgement(t *testing.T) {
 	}
 	if err := <-served; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProbeUnreachableReply(t *testing.T) {
+	for _, tc := range []struct {
+		status uint8
+		cause  error
+	}{
+		{relay.StatusNetworkUnreachable, syscall.ENETUNREACH},
+		{relay.StatusHostUnreachable, syscall.EHOSTUNREACH},
+		{relay.StatusUnauthorized, nil},
+		{relay.StatusBadRequest, nil},
+	} {
+		var w bytes.Buffer
+		if _, err := (&relay.Response{Version: relay.Version1, Status: tc.status}).WriteTo(&w); err != nil {
+			t.Fatal(err)
+		}
+		err := readResponse(&w)
+		if err == nil || errors.Unwrap(err) != tc.cause {
+			t.Fatalf("relay status %d: %v", tc.status, err)
+		}
 	}
 }

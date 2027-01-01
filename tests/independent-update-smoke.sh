@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Test the local v1.2.7 -> v1.9.9 installers without contacting Docker, systemd or GitHub.
 set -euo pipefail
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
+repo=${FC_V199_ROOT:-}
+if [[ -z $repo ]]; then
+  repo="$scratch/v199"
+  mkdir "$repo"
+  git -C "$(dirname "${BASH_SOURCE[0]}")" archive v1.9.9 -- panel_install.sh install.sh docker-compose-v4.yml docker-compose-v6.yml VERSION | tar -x -C "$repo"
+fi
+[[ $(cat "$repo/VERSION") == 1.9.9 ]]
 (
   source "$repo/panel_install.sh"
   SCRIPT_DIR="$scratch/site"

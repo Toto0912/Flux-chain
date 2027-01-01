@@ -84,12 +84,8 @@ func (e Endpoint) buildURL(scheme, endpointPath, rawQuery string) string {
 	return u
 }
 
-func (e Endpoint) NewReportRequest(ctx context.Context, endpointPath string, body []byte, secret, userAgent string, allowQueryFallback bool) (*http.Request, error) {
-	rawQuery := ""
-	if !e.IsTLS && allowQueryFallback && secret != "" {
-		rawQuery = "secret=" + url.QueryEscape(secret)
-	}
-	targetURL := e.HTTPURL(endpointPath, rawQuery)
+func (e Endpoint) NewReportRequest(ctx context.Context, endpointPath string, body []byte, secret, userAgent string) (*http.Request, error) {
+	targetURL := e.HTTPURL(endpointPath, "")
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewBuffer(body))
 	if err != nil {
 		return nil, err
@@ -183,13 +179,11 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 				return fmt.Errorf("拒绝变更请求方法的重定向: %s -> %s", via[0].Method, req.Method)
 			}
 			if len(via) > 0 {
-				if origSecret := via[0].URL.Query().Get("secret"); origSecret != "" {
-					nextSecrets := req.URL.Query()["secret"]
-					if len(nextSecrets) != 1 || nextSecrets[0] != origSecret {
-						return errors.New("拒绝丢失 Query 鉴权参数的重定向，请直接配置最终面板地址")
-					}
+				if req.URL.RawQuery != "" || strings.HasPrefix(via[0].URL.Path, "/node/v2/") || strings.Contains(via[0].URL.Path, "/node/v2/") {
+					return errors.New("拒绝上报重定向，请直接配置最终面板地址")
 				}
 			}
+
 			return nil
 		},
 	}

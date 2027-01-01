@@ -1,13 +1,48 @@
 package stats
 
 import (
+	"sync"
 	"sync/atomic"
 
 	"github.com/go-gost/core/observer"
 	"github.com/go-gost/core/observer/stats"
 )
 
+// Only listener sockets take this fence. Closing a listener interrupts
+// blocked I/O independently of the fence. Do not hold it across the
+// outer rate limiter, the handler or a meter journal transaction.
+type SocketIO struct {
+	mu     sync.RWMutex
+	closed bool
+}
+
+func (s *SocketIO) Begin() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return false
+	}
+	return true
+}
+func (s *SocketIO) End() {
+	if s != nil {
+		s.mu.RUnlock()
+	}
+}
+
+// Seal is only called after the listener and handlers have stopped.
+// A peer can receive data before the successful Write updates the counter.
+func (s *SocketIO) Seal() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+}
+
 type Stats struct {
+	Socket         SocketIO
 	WithheldInput  atomic.Uint64
 	WithheldOutput atomic.Uint64
 	updated        atomic.Bool
@@ -16,13 +51,11 @@ type Stats struct {
 	inputBytes     atomic.Uint64
 	outputBytes    atomic.Uint64
 	totalErrs      atomic.Uint64
-	resetTraffic   bool
 }
 
-func NewStats(resetTraffic bool) stats.Stats {
-	return &Stats{
-		resetTraffic: resetTraffic,
-	}
+// NewStats keeps the legacy argument for callers. Reading traffic counters never resets them.
+func NewStats(_ bool) stats.Stats {
+	return &Stats{}
 }
 
 func (s *Stats) Add(kind stats.Kind, n int64) {
