@@ -210,7 +210,11 @@ async function exercise(browser, origin, mode) {
         assert.equal(posts[1].tunnelName, mode === "rename" ? "新隧道" : "原隧道");
         assert.notEqual(posts[1].requestId, posts[0].requestId);
       } else {
+        // The first response can still be pending. Editing an inert number input
+        // silently keeps its old value and would retry the original request.
+        await page.locator("button:enabled").filter({ hasText: "核实上次创建" }).waitFor({ state: "attached" });
         await speed.fill("105");
+        assert.equal(await speed.inputValue(), "105");
         await create.click();
         await page.getByText(/上次创建结果待核实/).first().waitFor();
         assert.equal(posts.length, 1);
