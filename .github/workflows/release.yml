@@ -90,7 +90,14 @@ jobs:
           # Include every package with tests in the nested node module, once under -race.
           (
             cd x
-            packages=$(go list -mod=readonly -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...)
+            # Migration evidence must be owned by UID 0. Run just this test
+            # binary as container root without granting it host privileges.
+            migrate=$(go list -mod=readonly ./cmd/flux-migrate)
+            go test -mod=readonly -race -c -o "$RUNNER_TEMP/flux-migrate.test" "$migrate"
+            docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges \
+              --mount "type=bind,src=$RUNNER_TEMP/flux-migrate.test,dst=/flux-migrate.test,readonly" \
+              ubuntu:24.04 /flux-migrate.test -test.v -test.timeout=30m
+            packages=$(go list -mod=readonly -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... | grep -Fvx "$migrate")
             test -n "$packages"
             go test -mod=readonly -race -count=1 -timeout=30m $packages
           )
