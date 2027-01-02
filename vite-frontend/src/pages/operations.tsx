@@ -5,6 +5,7 @@ import { Chip } from "@heroui/chip";
 import { Modal, ModalContent, ModalHeader, ModalBody, ModalFooter } from "@heroui/modal";
 import toast from "react-hot-toast";
 import Network from "@/api/network";
+import MaintenanceGuide from "@/components/maintenance-guide";
 import { RuleState, RuntimeDetail, runLabel, timeLabel } from "@/components/rule-status";
 
 type Mode = "online" | "autonomous";
@@ -244,8 +245,13 @@ export default function OperationsPage() {
           onPress={previewReplacement}>预览换机影响</Button>
       </div>
     </details>
-    {jobs.length > 0 && <section className={panel}>
-      <h2 className="font-semibold">维护进度</h2>
+    <section className={panel}>
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <h2 className="font-semibold">维护进度</h2>
+        <span className="text-xs text-default-600">已完成的记录显示 24 小时，数据库不会自动清理。</span>
+      </div>
+      <MaintenanceGuide />
+      {snapshot && !error && jobs.length === 0 && <p className="text-sm text-default-500">暂无进行中或最近 24 小时完成的维护任务。</p>}
       {jobs.map(p => <div key={p.requestId} className="border-t border-divider pt-3 text-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="break-all">{p.nodeId ? `${p.nodeName} · 计划换机` : `${p.rules[0]?.userName ? p.rules[0].userName + " · " : ""}转为${labelMode(p.to)}`} · {p.status}</span>
@@ -263,7 +269,7 @@ export default function OperationsPage() {
           <PlanDetail plan={p} />
         </details>
       </div>)}
-    </section>}
+    </section>
     <div className="flex flex-wrap justify-between gap-2">
       <h2 className="font-semibold">规则与许可 {snapshot ? `· ${visible.length}` : ""}</h2>
       <Link className="text-sm text-primary" to="/user">计量核实与清零归属</Link>
