@@ -75,6 +75,8 @@ v1.9.9 仍在转发
 
 ### 五轮文件交接速查
 
+**JSON 放在哪里？** 推荐在每台节点的 `/root/fluxchain-requests/` 存放面板发来的指令，五轮共用一个文件夹。面板收到的回执另放在 `/root/fluxchain-receipts/批次号/轮次/`。详见[创建收件目录和上传示例](#2-把第一轮指令发到对应节点)。
+
 | 轮次 | 面板发给节点 | 节点完成什么后回传 | 客户流量 |
 | --- | --- | --- | --- |
 | 1 | `ready` | 核实原版本、身份、服务和资源 | 正常运行 |
@@ -279,7 +281,23 @@ flux-migrate panel>
 
 ### 2. 把第一轮指令发到对应节点
 
-面板生成的第一轮文件位于 `/var/lib/fluxchain-migration/panel/批次号/outbox/ready/`。用 SSH、SFTP 等可信方式，按节点编号逐一传送。
+**在每台节点上**，推荐直接在 root 用户的主目录下创建 `/root/fluxchain-requests/`。用与 Xftp 或 SFTP 相同的账号登录，在普通终端执行一次以下命令，第二行会打印上传路径。
+
+```bash
+mkdir -p -m 700 "$HOME/fluxchain-requests"
+echo "$HOME/fluxchain-requests/"
+```
+
+**在面板主机上**，另开一个普通 Bash 终端，将「批次号」替换为刚才记下的完整编号，按轮次创建回执目录。
+
+```bash
+umask 077
+mkdir -p "$HOME/fluxchain-receipts/批次号"/{ready,freeze,activate,commit,complete,cancel}
+```
+
+下文以 root 登录为例。如果某台机器用 `admin` 登录，上述命令会在该账号的主目录下建文件夹。只需将这台机器示例中的 `/root/` 换成实际主目录（如 `/home/admin/`），无需放宽 `/root/` 的权限。已有收件目录也可继续使用，向迁入工具输入实际绝对路径即可。
+
+在面板的 `/var/lib/fluxchain-migration/panel/批次号/outbox/ready/` 找到第一轮指令。**每台节点只上传与其 ID 对应的那一份 JSON**，保留原文件名，直接放进节点的 `/root/fluxchain-requests/`，无需再建子目录。
 
 | 面板生成的文件 | 应送达的原主机 |
 | --- | --- |
@@ -289,21 +307,21 @@ flux-migrate panel>
 | `批次号-ready-4.json` | 节点 4，西雅图 B1 |
 | `批次号-ready-5.json` | 节点 5，西雅图 B2 |
 
-**同一轮、同一节点的指令和回执文件名相同，内容不同。** 建议提前建好独立的收件目录，限制为管理员可访问。下面是节点 1 的完整往返示例，后四轮沿用这个目录约定。
+**同一轮、同一节点的指令和回执文件名相同，内容不同。** 用电脑中转时也请分开存放，避免互相覆盖。下面是节点 1 的完整往返示例，后四轮沿用这个目录约定。
 
 ```text
 面板发出的指令
 /var/lib/fluxchain-migration/panel/批次号/outbox/ready/批次号-ready-1.json
   ↓ 传到节点 1
-/srv/fluxchain-requests/批次号/批次号-ready-1.json
+/root/fluxchain-requests/批次号-ready-1.json
 
 节点 1 核实后生成的回执
 /var/lib/fluxchain-migration/node/批次号/outbox/ready/批次号-ready-1.json
   ↓ 传回面板
-/srv/fluxchain-receipts/批次号/ready/批次号-ready-1.json
+/root/fluxchain-receipts/批次号/ready/批次号-ready-1.json
 ```
 
-`/srv/fluxchain-requests/` 和 `/srv/fluxchain-receipts/` 是管理员自选的收件位置，需自行创建。工具生成的文件以终端打印的路径为准。只传本轮指定的 JSON，切勿把回执写回面板的 `outbox/`，也不要传密钥、配置、数据库、备份或整个批次目录。
+工具生成的文件以终端打印的路径为准。只传本轮指定的 JSON，切勿把回执写回面板的 `outbox/`，也不要传密钥、配置、数据库、备份或整个批次目录。
 
 ### 3. 在每台节点启动迁入工具
 
@@ -311,7 +329,7 @@ flux-migrate panel>
 
 ```bash
 sudo bash /srv/fluxchain-v2-migration/install.sh migrate \
-  --request /srv/fluxchain-requests/批次号/批次号-ready-1.json
+  --request /root/fluxchain-requests/批次号-ready-1.json
 ```
 
 节点会检查磁盘程序、当前主进程、服务定义、自启策略、实例身份、已有资源和备份空间。通过后，终端会打印本机回执路径，并等待下一轮。
@@ -323,14 +341,14 @@ sudo bash /srv/fluxchain-v2-migration/install.sh migrate \
 flux-migrate node>
 ```
 
-将节点生成的回执传回面板的 `ready/` 收件目录。其余四台分别执行同样的操作。**保留节点终端，正常情况下后四轮直接输入文件路径，无需再次运行安装脚本。**
+将节点生成的回执传回面板的 `/root/fluxchain-receipts/批次号/ready/`。其余四台分别执行同样的操作。**保留节点终端，后四轮仍将指令上传到同一个文件夹，在 `flux-migrate node>` 下输入文件的绝对路径即可。** 无需再次运行安装脚本。
 
 ### 4. 在面板一次导入本轮回执
 
 确认 `ready/` 下只有本批各节点返回的就绪回执。在 **`flux-migrate panel>`** 输入以下两行，每次输入一行并查看结果。
 
 ```text
-import /srv/fluxchain-receipts/批次号/ready/
+import /root/fluxchain-receipts/批次号/ready/
 status
 ```
 
@@ -366,7 +384,7 @@ isolate MIG2027-ISO-01
 在节点 1 的 **`flux-migrate node>`** 提示符下，直接输入收到的文件路径。
 
 ```text
-/srv/fluxchain-requests/批次号/批次号-freeze-1.json
+/root/fluxchain-requests/批次号-freeze-1.json
 ```
 
 工具重新核实原实例，记录自启策略，关闭自启并停止旧 GOST 服务。随后备份原程序、配置、系统服务和已有运行状态，核实旧 nftables 内核路径已经停止，必要时执行阻断。
@@ -378,7 +396,7 @@ isolate MIG2027-ISO-01
 在面板交互终端输入以下指令。
 
 ```text
-import /srv/fluxchain-receipts/批次号/freeze/
+import /root/fluxchain-receipts/批次号/freeze/
 ```
 
 **收齐最后一份停机回执后，工具会继续停止旧面板并备份数据库。** 它会依次取消旧前端和后端容器的自动重启、停止两个容器，保留 MySQL 容器和数据卷，再检查数据库连接、事件及未结束事务，导出一致的数据库快照。
@@ -457,7 +475,7 @@ migrate <冻结备份清单摘要>
 从面板批次的 `outbox/activate/` 取出各机指令。节点 1 收到文件后，在 **`flux-migrate node>`** 输入以下路径。
 
 ```text
-/srv/fluxchain-requests/批次号/批次号-activate-1.json
+/root/fluxchain-requests/批次号-activate-1.json
 ```
 
 节点先核实备份、原机身份并归档已有的旧版 nftables 状态，再将 `/etc/gost/gost` 替换为本机架构的 v2.0.0 程序，启动服务并检查实际进程。新版节点以受限方式接入面板。
@@ -465,7 +483,7 @@ migrate <冻结备份清单摘要>
 将各机 `outbox/activate/` 中的回执传回面板，在 **`flux-migrate panel>`** 逐行输入以下指令。
 
 ```text
-import /srv/fluxchain-receipts/批次号/activate/
+import /root/fluxchain-receipts/批次号/activate/
 status
 ```
 
@@ -579,13 +597,13 @@ finish <最新核验摘要> MIG2027-TEST-01
 面板仍处于 `taking`。把面板的 `outbox/commit/` 下各份指令发给对应节点。在节点 1 的交互终端输入文件路径。
 
 ```text
-/srv/fluxchain-requests/批次号/批次号-commit-1.json
+/root/fluxchain-requests/批次号-commit-1.json
 ```
 
 节点会重新核对本机 v2 版本、实际主进程、当前接管决定和自启策略。将各机生成的 `commit` 回执传回面板。先在面板交互终端导入并逐项核对来源。
 
 ```text
-import /srv/fluxchain-receipts/批次号/commit/
+import /root/fluxchain-receipts/批次号/commit/
 status
 ```
 
@@ -610,7 +628,7 @@ complete <最新核验摘要>
 将面板的 `outbox/complete/` 下各份指令发给对应节点。以节点 1 为例，在节点交互终端输入以下路径。
 
 ```text
-/srv/fluxchain-requests/批次号/批次号-complete-1.json
+/root/fluxchain-requests/批次号-complete-1.json
 ```
 
 看到「本机交接完毕」后，节点工具会退出。把它最后打印的 `outbox/complete/` 回执传回面板。节点终端已经退出，也可以直接取这份已保存的回执。
@@ -618,7 +636,7 @@ complete <最新核验摘要>
 在面板交互终端导入最后一轮回执。
 
 ```text
-import /srv/fluxchain-receipts/批次号/complete/
+import /root/fluxchain-receipts/批次号/complete/
 ```
 
 直到**面板工具**明确显示以下消息，整批交接才完成。
@@ -708,7 +726,7 @@ cancel <当前批次号>
 3. 将各机取消回执传回面板。存在回执时，按下例导入本轮目录。
 
 ```text
-import /srv/fluxchain-receipts/批次号/cancel/
+import /root/fluxchain-receipts/批次号/cancel/
 ```
 
 核实没有重复进程或监听，暂停项没有被开启。用受控客户端验证旧版 TCP、UDP、实际目标和新增入账。确认所有参与机器都恢复后，输入以下指令。
@@ -890,7 +908,7 @@ sudo docker inspect --format '{{.Name}} {{.Config.Image}}{{range .Mounts}}{{prin
 | 旧离线包解压出的 `README.md`、`docs/` 旧说明和 `docs/images/forward-chain-*.jpg` | 旧文档及截图 | 只删除已确认的旧副本，保留自有文档、现行指南和随软件分发的许可文件 |
 | 下载目录或 `artifacts/` 中的 `gost-linux-amd64`、`gost-linux-arm64`，脚本旁的旧 `gost` 和 `-b` 指定的本地文件 | 复制到节点的安装源 | 无后续用途时可删安装源。`/etc/gost/gost` 已换成 v2 程序，必须保留 |
 | 原面板目录和各节点 `/etc/gost/` 下的 `.backup-1.2.7-*` | 从 v1.2.7 过渡时保存的配置、数据库或节点程序、运行状态和回退记录 | 按主机成套归档并验证，只整理多余副本，勿拆删原件 |
-| `/srv/fluxchain-v2-migration/` 以及自建的 `/srv/fluxchain-requests/`、`/srv/fluxchain-receipts/` | 本次解压的工具、收到的指令和回执传输副本 | 确认本批原包、摘要和完整交接记录已保全，且没有任务仍需使用后，可整理重复的解压和传输副本。保留下方的正式批次目录 |
+| `/srv/fluxchain-v2-migration/` 以及自建的 `/root/fluxchain-requests/`、`/root/fluxchain-receipts/` | 本次解压的工具、收到的指令和回执传输副本 | 确认本批原包、摘要和完整交接记录已保全，且没有任务仍需使用后，可整理重复的解压和传输副本。保留下方的正式批次目录 |
 
 ### 异常中断后可能留下的暂存文件
 
