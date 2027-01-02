@@ -12,7 +12,11 @@ async function exercise(browser, origin, kind) {
   const url = origin + "/" + kind;
   const dialog = page.getByRole("dialog");
   const button = (root, name) => root.getByRole("button", { name, exact: typeof name === "string" });
-  const open = () => button(page, add).first().click();
+  const open = async () => {
+    // The create button is enabled before the initial chain and node queries settle.
+    if (chain) await page.getByText("还没有转发链，创建一条链路开始配置。").waitFor();
+    await button(page, add).first().click();
+  };
   const reply = (r, data, code = 0, msg = "ok") => r.fulfill({ json: { code, data, ts: Date.now(), msg } });
   async function select(label, key, multi = false) {
     await button(dialog, label).click();
@@ -27,7 +31,11 @@ async function exercise(browser, origin, kind) {
   async function fill(name, target) {
     if (chain) {
       await dialog.getByLabel("转发链名称").first().fill(name);
+      // Move focus out of the name field before opening the portalled listbox.
+      const entry = button(dialog, /入口服务器/);
+      await entry.focus();
       await select(/入口服务器/, 1);
+      await entry.filter({ hasText: "Node 1 · 192.0.2.1" }).waitFor();
       await select(/第 1 跳候选服务器/, 2, true);
       await select(/第 2 跳候选服务器/, 3, true);
     } else {
