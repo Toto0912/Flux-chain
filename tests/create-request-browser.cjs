@@ -30,10 +30,18 @@ async function exercise(browser, origin, kind) {
   }
   async function fill(name, target) {
     if (chain) {
-      await dialog.getByLabel("转发链名称").first().fill(name);
-      // Move focus out of the name field before opening the portalled listbox.
+      // Filling during the modal's entrance can scroll the form after the
+      // entry list opens. HeroUI dismisses the list on that scroll.
+      const nameField = dialog.getByLabel("转发链名称").first();
+      await nameField.waitFor();
+      await page.waitForFunction(() => {
+        const wrapper = document.querySelector('[role="dialog"]')?.closest('[data-slot="wrapper"]');
+        if (!wrapper) return false;
+        const { opacity, transform } = getComputedStyle(wrapper);
+        return opacity === "1" && (transform === "none" || new DOMMatrixReadOnly(transform).isIdentity);
+      });
+      await nameField.fill(name);
       const entry = button(dialog, /入口服务器/);
-      await entry.focus();
       await select(/入口服务器/, 1);
       await entry.filter({ hasText: "Node 1 · 192.0.2.1" }).waitFor();
       await select(/第 1 跳候选服务器/, 2, true);
